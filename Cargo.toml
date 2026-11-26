@@ -38,6 +38,9 @@ winit = [
 ]
 # The `markdown` element, parsed by pulldown-cmark.
 markdown = ["dep:pulldown-cmark"]
+# Hot patching of `View::render` under `dx serve --hotpatch` (ADR 0003). Off by
+# default; without the dx devserver running it changes nothing at run time.
+hot-reload = ["dep:subsecond", "dep:dioxus-cli-config", "dep:tungstenite", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 # Math and geometry
@@ -99,6 +102,14 @@ harfrust = "0.16"
 skrifa = "0.50"
 ab_glyph_rasterizer = "0.1.10"
 pulldown-cmark = { version = "0.13", default-features = false, optional = true }
+# Feature `hot-reload`: the jump-table patcher, the dx devserver's address and
+# build id, and its websocket. Versions must match the dioxus-cli (`dx`) that
+# builds the patches. dioxus-devtools is not used: it pulls in dioxus-core.
+subsecond = { version = "0.7.10", optional = true }
+dioxus-cli-config = { version = "0.7.10", optional = true }
+tungstenite = { version = "0.27", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
 
 # build.rs compiles the shaders on the build machine's Metal device.
 # The local date (`localtime_r`) for the date picker's "today"; already built

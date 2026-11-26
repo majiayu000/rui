@@ -101,7 +101,8 @@ These share one data model and should be designed together.
 
 ### Later
 
-Not scheduled: hot reload, inspector, container queries, accesskit, momentum
+Hot reload: prototype behind the `hot-reload` feature, see
+`docs/adr/0003-hot-reload.md`. Not scheduled: inspector, container queries, accesskit, momentum
 scrolling, and a wgpu backend for other platforms.
 
 ## Order

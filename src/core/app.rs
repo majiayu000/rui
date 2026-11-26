@@ -15,6 +15,8 @@ use crate::core::view::{
 mod clipboard;
 mod devtools;
 mod focus;
+#[cfg(feature = "hot-reload")]
+mod hot_reload;
 mod images;
 mod listener_updates;
 mod menus;
@@ -543,6 +545,10 @@ impl<V: View> RuntimeView<V> {
     pub(crate) fn render(&mut self, app: &mut AppContext) -> V::Element {
         self.apply_updates(app);
         let mut view_cx = self.context(app);
+        // Under `dx serve --hotpatch` this calls the latest patched `render`.
+        #[cfg(feature = "hot-reload")]
+        return subsecond::HotFn::current(V::render).call((&mut self.view, &mut view_cx));
+        #[cfg(not(feature = "hot-reload"))]
         self.view.render(&mut view_cx)
     }
 
@@ -598,6 +604,8 @@ impl App {
         #[cfg(any(all(target_os = "macos", feature = "metal"), feature = "winit"))]
         {
             self.context.running = true;
+            #[cfg(feature = "hot-reload")]
+            hot_reload::connect(&self.context);
 
             // Create the main window
             let window_options = WindowOptions::default().title("RUI Application");
@@ -637,6 +645,8 @@ impl App {
         #[cfg(any(all(target_os = "macos", feature = "metal"), feature = "winit"))]
         {
             self.context.running = true;
+            #[cfg(feature = "hot-reload")]
+            hot_reload::connect(&self.context);
 
             let _window_id = open_main_window(&mut self.context, options.clone());
 
@@ -663,6 +673,8 @@ impl App {
         #[cfg(any(all(target_os = "macos", feature = "metal"), feature = "winit"))]
         {
             self.context.running = true;
+            #[cfg(feature = "hot-reload")]
+            hot_reload::connect(&self.context);
 
             let window_id = open_main_window(&mut self.context, options.clone());
             let view_marker = self.context.create(());
