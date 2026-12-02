@@ -51,6 +51,17 @@ impl RetainedFrame {
         }
     }
 
+    /// Advance a texture that already shows this exact paint.
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    pub(crate) fn keep_same_paint(&mut self, scene: &Scene) -> bool {
+        if self.frame != 0 && self.frame == scene.previous_frame() && scene.has_same_paint() {
+            self.drew(scene);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Record that the texture now shows `scene`.
     pub(crate) fn drew(&mut self, scene: &Scene) {
         self.frame = scene.frame();

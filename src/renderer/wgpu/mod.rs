@@ -31,6 +31,8 @@ use std::sync::atomic::AtomicU64;
 /// sRGB-encoded bytes, as Metal's `BGRA8Unorm_sRGB` does.
 pub const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
+const FRAME_UPLOAD_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
 /// What the last rendered frame asked of the GPU.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WgpuFrameStats {
@@ -130,6 +132,7 @@ pub struct WgpuRenderer {
     adapter_info: wgpu::AdapterInfo,
     layouts: Layouts,
     sprite_pipeline: wgpu::RenderPipeline,
+    solid_quad_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
     copy_pipeline: wgpu::RenderPipeline,
     clear_pipeline: wgpu::RenderPipeline,
@@ -149,6 +152,7 @@ pub struct WgpuRenderer {
     /// The frame's uniforms and instance data, written into `frame_buffer`.
     frame_bytes: Vec<u8>,
     frame_buffer: Option<wgpu::Buffer>,
+    frame_staging: wgpu::util::StagingBelt,
     /// Shared picture quads already uploaded at this byte offset.
     kept_quad_offset: usize,
     uploaded_quads: Vec<Arc<[crate::renderer::primitives::GpuQuad]>>,
@@ -228,6 +232,15 @@ impl WgpuRenderer {
             ("sprite_vertex", "sprite_fragment"),
             &[&layouts.sprites, &layouts.pages],
             blend,
+            wgpu::PrimitiveTopology::TriangleList,
+        );
+        let solid_quad_pipeline = pipeline(
+            &device,
+            &sprite,
+            ("solid_quad_vertex", "solid_quad_fragment"),
+            &[&layouts.sprites, &layouts.pages],
+            blend,
+            wgpu::PrimitiveTopology::TriangleStrip,
         );
         let image_pipeline = pipeline(
             &device,
@@ -235,6 +248,7 @@ impl WgpuRenderer {
             ("image_vertex", "image_fragment"),
             &[&layouts.images, &layouts.image],
             blend,
+            wgpu::PrimitiveTopology::TriangleList,
         );
         let copy_pipeline = pipeline(
             &device,
@@ -242,6 +256,7 @@ impl WgpuRenderer {
             ("fullscreen_vertex", "copy_fragment"),
             &[&layouts.copy],
             None,
+            wgpu::PrimitiveTopology::TriangleList,
         );
         let clear_pipeline = pipeline(
             &device,
@@ -249,6 +264,7 @@ impl WgpuRenderer {
             ("fullscreen_vertex", "clear_fragment"),
             &[&layouts.clear],
             None,
+            wgpu::PrimitiveTopology::TriangleList,
         );
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("rui sampler"),
@@ -282,12 +298,15 @@ impl WgpuRenderer {
             )));
         }
 
+        let frame_staging =
+            wgpu::util::StagingBelt::new(device.clone(), FRAME_UPLOAD_CHUNK_BYTES as u64);
         Ok(Self {
             device,
             queue,
             adapter_info,
             layouts,
             sprite_pipeline,
+            solid_quad_pipeline,
             image_pipeline,
             copy_pipeline,
             clear_pipeline,
@@ -302,6 +321,7 @@ impl WgpuRenderer {
             frame: FrameData::default(),
             frame_bytes: Vec::new(),
             frame_buffer: None,
+            frame_staging,
             kept_quad_offset: 0,
             uploaded_quads: Vec::new(),
             submitted_frame: 0,
@@ -444,6 +464,7 @@ fn pipeline(
     (vertex, fragment): (&str, &str),
     layouts: &[&wgpu::BindGroupLayout],
     blend: Option<wgpu::BlendState>,
+    topology: wgpu::PrimitiveTopology,
 ) -> wgpu::RenderPipeline {
     let layouts: Vec<_> = layouts.iter().map(|layout| Some(*layout)).collect();
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -460,7 +481,10 @@ fn pipeline(
             compilation_options: Default::default(),
             buffers: &[],
         },
-        primitive: wgpu::PrimitiveState::default(),
+        primitive: wgpu::PrimitiveState {
+            topology,
+            ..Default::default()
+        },
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
         fragment: Some(wgpu::FragmentState {

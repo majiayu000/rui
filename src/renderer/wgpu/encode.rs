@@ -1,6 +1,6 @@
 //! Encoding a planned frame into one render pass, and the retained copy.
 
-use super::ImageTexture;
+use super::{FRAME_UPLOAD_CHUNK_BYTES, ImageTexture};
 use super::{WgpuFrameStats, WgpuRenderer};
 use crate::core::geometry::{Bounds, Size};
 use crate::renderer::plan::{Draw, FrameData, ScissorRect, clear_linear};
@@ -143,15 +143,11 @@ impl WgpuRenderer {
             for part in &frame.kept_quads {
                 bytes.extend_from_slice(bytemuck::cast_slice(part.as_ref()));
             }
-            self.kept_quad_offset = kept_at;
-            self.uploaded_quads.clone_from(&frame.kept_quads);
         }
         if frame.quad_count() == 0 {
             bytes.resize(binding_end, 0);
         }
 
-        self.queue.write_buffer(&buffer, 0, &bytes);
-        self.frame_bytes = bytes;
         let quads = (quads_at as u64, quad_bytes as u64);
 
         let sprites = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -192,6 +188,19 @@ impl WgpuRenderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rui") });
+        // A fixed-size belt can reuse up to three mapped chunks. Let the queue
+        // handle unusually large writes or a caller submitting faster than
+        // those chunks can come back, so the renderer does not retain more.
+        let pending = self.submitted_frame - self.completed_frame.load(Ordering::Acquire);
+        if pending < 3 && bytes.len() <= FRAME_UPLOAD_CHUNK_BYTES {
+            let size = wgpu::BufferSize::new(bytes.len() as u64).expect("frame contains uniforms");
+            self.frame_staging
+                .write_buffer(&mut encoder, &buffer, 0, size)
+                .copy_from_slice(&bytes);
+        } else {
+            self.queue.write_buffer(&buffer, 0, &bytes);
+        }
+        self.frame_bytes = bytes;
         let mut stats = WgpuFrameStats::default();
         {
             // A retained frame keeps what the target shows outside the damage.
@@ -246,20 +255,30 @@ impl WgpuRenderer {
                 count(&mut stats, 1);
             }
             let mut clip = 0;
-            let mut sprites_bound = false;
+            let mut sprites_bound = None;
+            // The planner checks alignment using the horizontal scale for
+            // both axes. It guarantees device-pixel edges when the scales match.
+            let uniform_scale = drawable_size.width / viewport_size.width.max(1.0)
+                == drawable_size.height / viewport_size.height
+                && viewport_size.width >= 1.0;
             for &draw in &frame.plan.draws {
                 match draw {
-                    // One pipeline draws every sprite here, simple or not.
                     Draw::Sprites {
                         pages,
                         start,
                         count: instances,
-                        ..
+                        simple,
                     } => {
-                        if !sprites_bound {
-                            pass.set_pipeline(&self.sprite_pipeline);
+                        // In a simple draw, only glyphs have an atlas page.
+                        let solid = simple && pages == Default::default() && uniform_scale;
+                        if sprites_bound != Some(solid) {
+                            pass.set_pipeline(if solid {
+                                &self.solid_quad_pipeline
+                            } else {
+                                &self.sprite_pipeline
+                            });
                             pass.set_bind_group(0, &sprites, &[]);
-                            sprites_bound = true;
+                            sprites_bound = Some(solid);
                         }
                         if clip != 0 {
                             scissor(&mut pass, full);
@@ -270,7 +289,8 @@ impl WgpuRenderer {
                             &self.page_groups[&(pages.coverage, pages.color)],
                             &[],
                         );
-                        pass.draw(0..6, start..start + instances);
+                        let vertices = if solid { 4 } else { 6 };
+                        pass.draw(0..vertices, start..start + instances);
                         count(&mut stats, instances);
                     }
                     Draw::Image(index) => {
@@ -286,7 +306,7 @@ impl WgpuRenderer {
                         pass.set_bind_group(1, &image.texture.bind_group, &[]);
                         pass.draw(0..6, index..index + 1);
                         count(&mut stats, 1);
-                        sprites_bound = false;
+                        sprites_bound = None;
                     }
                 }
             }
@@ -327,7 +347,13 @@ impl WgpuRenderer {
             copy.set_bind_group(0, &source, &[]);
             copy.draw(0..3, 0..1);
         }
+        self.frame_staging.finish();
         self.queue.submit([encoder.finish()]);
+        self.frame_staging.recall();
+        if !same_quads {
+            self.kept_quad_offset = kept_at;
+            self.uploaded_quads.clone_from(&frame.kept_quads);
+        }
         let submitted = self.planner.text_cache.frame();
         self.submitted_frame = submitted;
         let completed = self.completed_frame.clone();
@@ -372,7 +398,7 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    /// The frame buffer, grown to hold at least `bytes`. Queue writes are
+    /// The frame buffer, grown to hold at least `bytes`. Each frame's copy is
     /// ordered after earlier submissions, so one buffer serves every frame.
     fn frame_buffer(&mut self, bytes: usize) -> wgpu::Buffer {
         match &self.frame_buffer {

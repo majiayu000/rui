@@ -2,6 +2,43 @@
 
 use super::*;
 
+/// A window-sized first sprite can supply the attachment's initial color.
+fn opaque_base(frame: &FrameData<Texture>, viewport: Size) -> Option<MTLClearColor> {
+    let &Draw::Sprites { start: 0, .. } = frame.plan.draws.first()? else {
+        return None;
+    };
+    let first = frame.plan.refs.first()?;
+    if first.clip != 0 || first.index >> 29 != 0 {
+        return None;
+    }
+    let mut index = first.index as usize;
+    let quad = frame.quad_parts().find_map(|part| {
+        if index < part.len() {
+            return part.get(index);
+        }
+        index -= part.len();
+        None
+    })?;
+    let [x, y, width, height] = quad.bounds;
+    let [red, green, blue, alpha] = quad.background;
+    if !quad.is_plain()
+        || quad.gradient_params[2] < 0.5
+        || alpha != 1.0
+        || !(x <= 0.0 && y <= 0.0 && x + width >= viewport.width && y + height >= viewport.height)
+    {
+        return None;
+    }
+    let linear = |channel: f32| {
+        let c = channel.clamp(0.0, 1.0) as f64;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    Some(MTLClearColor::new(linear(red), linear(green), linear(blue), 1.0))
+}
+
 impl MetalRenderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_frame(
@@ -59,11 +96,16 @@ impl MetalRenderer {
         let clear = clear_linear();
         // A retained frame keeps what the target shows outside the damage.
         let damage = frame.damage;
+        let base = if damage.is_none() {
+            opaque_base(frame, viewport_size)
+        } else {
+            None
+        };
         if damage.is_some() {
             color_attachment.set_load_action(MTLLoadAction::Load);
         } else {
             color_attachment.set_load_action(MTLLoadAction::Clear);
-            color_attachment.set_clear_color(MTLClearColor::new(clear, clear, clear, 1.0));
+            color_attachment.set_clear_color(base.unwrap_or(MTLClearColor::new(clear, clear, clear, 1.0)));
         }
 
         let encoder = command_buffer.new_render_command_encoder(render_pass_desc);
@@ -144,6 +186,12 @@ impl MetalRenderer {
                     count,
                     simple,
                 } => {
+                    let skip = u32::from(base.is_some() && start == 0);
+                    let start = start + skip;
+                    let count = count - skip;
+                    if count == 0 {
+                        continue;
+                    }
                     if sprites_bound.is_none() {
                         encoder.set_vertex_buffer(0, Some(&instances), refs_at as u64);
                         bind_vertex_value(encoder, 1, &uniforms);

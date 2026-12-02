@@ -314,6 +314,10 @@ pub struct FrameOutcome {
 pub enum FramePresentation {
     Presented(Option<RendererDiagnostics>),
     Deferred,
+    /// The runner will be woken by the platform when the frame can be presented.
+    Scheduled,
+    /// The existing pixels still show this frame.
+    Unchanged,
 }
 
 /// What a runner wants to happen when [`FrameStage::Prepare`] leaves nothing to
@@ -491,6 +495,7 @@ impl FramePipeline {
                             presented = true;
                         }
                         Some(FramePresentation::Deferred) => context.preserve_frame_work(),
+                        Some(FramePresentation::Scheduled | FramePresentation::Unchanged) => {},
                         None => {
                             return Err(FramePipelineError::layout(
                                 "present stage did not report an outcome",
@@ -656,6 +661,16 @@ mod tests {
             !context.has_frame_work(),
             "the Finish stage should close out the redraw request"
         );
+    }
+
+    #[test]
+    fn a_scheduled_presentation_can_wait_for_its_wake() {
+        let (outcome, _, context, recorded) =
+            run_recording_frame(IdlePolicy::AlwaysDraw, |_| {}, FramePresentation::Scheduled);
+
+        assert!(!outcome.expect("the frame ran").presented);
+        assert!(!recorded, "only a submitted frame is recorded");
+        assert!(!context.has_frame_work(), "a scheduled wake drives the next frame");
     }
 
     #[test]

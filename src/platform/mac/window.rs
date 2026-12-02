@@ -26,7 +26,7 @@ use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2_app_kit::{
     NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSWindow,
-    NSWindowStyleMask,
+    NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::CAMetalLayer;
@@ -96,6 +96,10 @@ impl MacWindow {
         unsafe { msg_send![&*self.window, isVisible] }
     }
 
+    pub(crate) fn has_visible_content(&self) -> bool {
+        self.window.occlusionState().contains(NSWindowOcclusionState::Visible)
+    }
+
     pub(crate) fn is_miniaturized(&self) -> bool {
         self.window.isMiniaturized()
     }
@@ -139,6 +143,11 @@ impl MacWindow {
         // +1 retain so ownership outlives the autorelease pool for this frame.
         let retained: *mut objc2::runtime::AnyObject = unsafe { msg_send![drawable, retain] };
         Some(unsafe { metal::MetalDrawable::from_ptr(retained.cast()) })
+    }
+
+    pub(crate) fn drawable_extent(&self) -> (u64, u64) {
+        let size: NSSize = unsafe { msg_send![&*self.metal_layer, drawableSize] };
+        (size.width as u64, size.height as u64)
     }
 
     fn scale_factor(&self) -> f32 {
@@ -570,6 +579,26 @@ pub(crate) fn poll_windows(
         append_platform_events(events, lifecycle_events);
     }
     Ok(polled)
+}
+
+/// Whether AppKit already has another mouse event for this window.
+pub(crate) fn has_queued_pointer_event(app: &NSApplication, window: &MacWindow) -> bool {
+    app.nextEventMatchingMask_untilDate_inMode_dequeue(
+        platform_event_mask(),
+        Some(&NSDate::distantPast()),
+        unsafe { NSDefaultRunLoopMode },
+        false,
+    )
+    .is_some_and(|event| {
+        event.windowNumber() == window.window_number()
+            && matches!(
+                event.r#type(),
+                NSEventType::MouseMoved
+                    | NSEventType::LeftMouseDown
+                    | NSEventType::LeftMouseUp
+                    | NSEventType::LeftMouseDragged
+            )
+    })
 }
 
 /// Whether an event the windows handle is waiting, without taking it.

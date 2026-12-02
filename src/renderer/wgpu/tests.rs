@@ -233,10 +233,12 @@ fn wgpu_draws_the_fixture_as_metal_does() {
             );
         }
     }
+    let metal_stats = metal.last_frame_stats();
+    let wgpu_stats = wgpu.last_frame_stats();
     assert_eq!(
-        metal.last_frame_stats().draw_calls,
-        wgpu.last_frame_stats().draw_calls,
-        "both backends encode the planned draws"
+        (metal_stats.draw_calls + 1, metal_stats.instances + 1),
+        (wgpu_stats.draw_calls, wgpu_stats.instances),
+        "Metal clears with the opaque background quad that wgpu draws"
     );
 }
 
@@ -395,6 +397,7 @@ fn wgpu_keeps_picture_quads_across_uploads_and_replaces_them_after_growth() {
         (&first, 0),
         (&first, 700),
         (&first, 700),
+        (&first, 16_000),
         (&second, 700),
         (&first, 0),
     ]
@@ -409,7 +412,7 @@ fn wgpu_keeps_picture_quads_across_uploads_and_replaces_them_after_growth() {
         for index in 0..dynamic_quads {
             let cell = Bounds::from_xywh(
                 (index % 80) as f32 * 2.0,
-                (index / 80) as f32 * 2.0,
+                ((index / 80) as f32 * 2.0) % HEIGHT,
                 1.0,
                 1.0,
             );
@@ -440,5 +443,62 @@ fn wgpu_keeps_picture_quads_across_uploads_and_replaces_them_after_growth() {
                 "the static suffix moved"
             );
         }
+        if dynamic_quads == 16_000 {
+            assert!(wgpu.frame_bytes.len() > super::FRAME_UPLOAD_CHUNK_BYTES);
+        }
+    }
+}
+
+#[test]
+fn aligned_solid_quads_match_the_general_pipeline() {
+    let Some((_, mut renderer)) = renderers() else {
+        return;
+    };
+    let fill = |bounds, background| Primitive::Quad {
+        bounds,
+        background,
+        border_color: Rgba::TRANSPARENT,
+        border_widths: Edges::ZERO,
+        corner_radii: Corners::ZERO,
+    };
+    let mut scene = Scene::new();
+    scene.insert(fill(Bounds::from_xywh(1.0, 2.0, 12.0, 8.0), Rgba::WHITE));
+    scene.insert(fill(
+        Bounds::from_xywh(7.0, 6.0, 12.0, 8.0),
+        Rgba::new(1.0, 0.3, 0.2, 0.5),
+    ));
+    scene.insert(Primitive::PushClip {
+        bounds: Bounds::from_xywh(18.0, 2.0, 6.0, 6.0),
+        corner_radii: Corners::ZERO,
+    });
+    scene.insert(fill(Bounds::from_xywh(20.0, 3.0, 7.0, 7.0), Rgba::WHITE));
+    scene.insert(Primitive::PopClip);
+    // Both endpoints are close to integers, but the width itself is not.
+    scene.insert(fill(
+        Bounds::from_xywh(3.0008, 18.0, 6.9984, 5.0),
+        Rgba::WHITE,
+    ));
+    let mut general = Scene::new();
+    // Once open, the general draw can take all the subsequent simple quads.
+    // A transparent quad starts it without affecting the rendered pixels.
+    general.insert(fill(
+        Bounds::from_xywh(27.25, 27.25, 2.0, 2.0),
+        Rgba::TRANSPARENT,
+    ));
+    for primitive in scene.primitives() {
+        general.insert(primitive.clone());
+    }
+    for (viewport, scale) in [
+        (Size::new(32.0, 32.0), 1.0),
+        (Size::new(32.0, 32.0), 2.0),
+        (Size::new(32.0, 32.25), 2.0),
+    ] {
+        let actual = renderer
+            .capture_frame_pixels_at_scale(&scene, viewport, scale)
+            .expect("solid quad pipeline capture");
+        let expected = renderer
+            .capture_frame_pixels_at_scale(&general, viewport, scale)
+            .expect("general pipeline capture");
+        assert!(actual == expected, "solid quads at {viewport:?}, {scale}x");
     }
 }

@@ -13,6 +13,7 @@ pub(crate) trait NativeWindowDriver {
     fn id(&self) -> WindowId;
     fn mac_window(&self) -> &MacWindow;
     fn mac_window_mut(&mut self) -> &mut MacWindow;
+    fn presentation_deadline(&self) -> Option<Instant>;
     /// Handle this window's events and draw it if it has work. `context` has
     /// this window active. `held_since` is when the first of `events` arrived,
     /// if they were held for this frame.
@@ -21,6 +22,7 @@ pub(crate) trait NativeWindowDriver {
         context: &mut AppContext,
         events: Vec<MacWindowEvent>,
         held_since: Option<Instant>,
+        can_defer: bool,
     ) -> WindowRequests;
 }
 
@@ -32,6 +34,8 @@ pub(super) struct NativeWindow<F, E> {
     pending_renderer: Option<PendingMetalRenderer>,
     /// This window's last frame, so each frame redraws only what changed.
     retained: RetainedTarget,
+    pointer_deferred_at: Option<Instant>,
+    presentation_deadline: Option<Instant>,
     presenter: Presenter<E>,
     build_root: F,
     last_viewport_size: Size,
@@ -63,6 +67,8 @@ where
         renderer: None,
         pending_renderer: Some(parts.pending_renderer),
         retained: RetainedTarget::new(),
+        pointer_deferred_at: None,
+        presentation_deadline: None,
         presenter,
         build_root,
         last_viewport_size: parts.viewport_size,
@@ -89,17 +95,24 @@ where
         &mut self.window
     }
 
+    fn presentation_deadline(&self) -> Option<Instant> {
+        self.presentation_deadline
+    }
+
     fn run_iteration(
         &mut self,
         context: &mut AppContext,
         mut platform_events: Vec<MacWindowEvent>,
         held_since: Option<Instant>,
+        can_defer: bool,
     ) -> WindowRequests {
         let NativeWindow {
             window,
             renderer,
             pending_renderer,
             retained,
+            pointer_deferred_at,
+            presentation_deadline,
             presenter,
             build_root,
             last_viewport_size,
@@ -108,6 +121,10 @@ where
             ime_state: native_ime_state,
             ..
         } = self;
+        if presentation_deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            *presentation_deadline = None;
+            context.mark_redraw_from(RedrawSource::PlatformInput);
+        }
         let mut requests = WindowRequests::default();
         let mut phases = RendererFramePhaseDurations::default();
         let mut viewport_size = match window.content_size() {
@@ -134,6 +151,18 @@ where
             (recorder.next_frame_index(), event_observed_at)
         });
 
+        // A mouse move can wake a clean window to update hit-testing and the
+        // cursor. Keep the normal submission path when another source has work.
+        let mouse_moves_only = !context.has_frame_work()
+            && !platform_events.is_empty()
+            && platform_events.iter().all(|event| {
+                matches!(
+                    event,
+                    MacWindowEvent::Platform(PlatformWindowEvent::Input(
+                        crate::platform::window::PlatformInputEvent::Mouse(mouse)
+                    )) if mouse.kind == crate::platform::window::PlatformMouseEventKind::Move
+                )
+            });
         for event in platform_events {
             match event {
                 MacWindowEvent::Accessibility(request) => {
@@ -185,7 +214,7 @@ where
         let viewport_changed =
             synchronize_viewport_after_platform_events(context, viewport_size, *last_viewport_size);
         if viewport_changed {
-            schedule_platform_redraw(&*window, context, RedrawSource::PlatformResize);
+            context.mark_redraw_from(RedrawSource::PlatformResize);
         }
 
         let frame_events = NativeFrameEvents {
@@ -196,7 +225,19 @@ where
             automation_focused_element,
             ordered_input_events,
         };
+        let pointer_only = !frame_events.ordered_input_events.is_empty()
+            && frame_events
+                .ordered_input_events
+                .iter()
+                .all(|event| matches!(event, OrderedInputEvent::Pointer(..)));
         let mut resize_applied = false;
+        let mut skip_platform_retry = false;
+        let can_coalesce = !viewport_changed
+            && !frame_events.close_requested
+            && frame_events.focus_changed.is_none()
+            && native_dogfood_automation.is_none()
+            && pointer_deferred_at
+                .is_none_or(|first| first.elapsed() < context.frame_interval());
 
         // The stage order lives in FrameStage::ORDER, shared with the
         // headless runner. This runner only supplies the two stages that
@@ -218,7 +259,46 @@ where
                 );
                 Ok(())
             },
-            |presenter, _context| {
+            |presenter, context| {
+                if !window.has_visible_content() {
+                    *presentation_deadline = None;
+                    *pointer_deferred_at = None;
+                    skip_platform_retry = true;
+                    // AppKit's visibility callback requests a frame when any
+                    // pixels become visible again. Input and the accessibility
+                    // tree still advance through the normal stages.
+                    return Ok(FramePresentation::Scheduled);
+                }
+                let next_rebuild = context.frame.needs_rebuild
+                    && !frame_events.ordered_input_events.is_empty();
+                if can_coalesce && renderer.is_some() {
+                    // Apply the notification in the next loop turn, then give work it
+                    // starts half a refresh to land in the same Metal submission.
+                    if pointer_only && next_rebuild && presentation_deadline.is_none() {
+                        *presentation_deadline = Some(Instant::now() + context.idle_budget());
+                    }
+                    if presentation_deadline.is_some()
+                        && (pointer_only || frame_events.ordered_input_events.is_empty())
+                    {
+                        skip_platform_retry = true;
+                        return Ok(FramePresentation::Scheduled);
+                    }
+                    if can_defer {
+                        skip_platform_retry = true;
+                        pointer_deferred_at.get_or_insert_with(Instant::now);
+                        return Ok(FramePresentation::Deferred);
+                    }
+                }
+                *presentation_deadline = None;
+                if mouse_moves_only
+                    && !viewport_changed
+                    && native_dogfood_automation.is_none()
+                    && retained.keep_same_paint(presenter.scene(), window.drawable_extent())
+                {
+                    *pointer_deferred_at = None;
+                    skip_platform_retry = true;
+                    return Ok(FramePresentation::Unchanged);
+                }
                 let renderer = match (&mut *renderer, pending_renderer.take()) {
                     (Some(renderer), _) => renderer,
                     (slot @ None, Some(pending)) => {
@@ -262,6 +342,7 @@ where
                                     err.to_string(),
                                 )
                             })?;
+                        *pointer_deferred_at = None;
                         FramePresentation::Presented(Some(renderer.diagnostics()))
                     }
                     None => FramePresentation::Deferred,
@@ -377,7 +458,7 @@ where
             eprintln!("{}", telemetry.to_json_line());
         }
 
-        if mark_deferred_frame_for_retry(context, frame_committed) {
+        if !skip_platform_retry && mark_deferred_frame_for_retry(context, frame_committed) {
             request_automation_redraw(&*window);
         }
         requests

@@ -13,6 +13,33 @@ pub(super) struct InPlaceSource {
 }
 
 impl Scene {
+    /// Whether the new scene paints the same commands in the same order.
+    ///
+    /// A replay can consume the previous command. Count only replays at the
+    /// same indices as identical so a moved clip or translucent layer still
+    /// goes through the renderer.
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    pub(crate) fn has_same_paint(&self) -> bool {
+        if self.primitives.len() != self.previous_primitives.len() {
+            return false;
+        }
+        let same_range = |start, end| {
+            self.primitives[start..end]
+                .iter()
+                .zip(&self.previous_primitives[start..end])
+                .all(|(current, previous)| same_paint_command(current, previous))
+        };
+        let (mut cursor, mut replayed) = (0, 0);
+        for source in &self.in_place_sources {
+            if source.start != source.previous_start || !same_range(cursor, source.start) {
+                return false;
+            }
+            replayed += source.previous_end - source.previous_start;
+            cursor = source.previous_end;
+        }
+        replayed == self.replayed && same_range(cursor, self.primitives.len())
+    }
+
     /// [`Self::damage`] counting only the previous frame's primitives before
     /// `end`, to leave out content drawn over the frame after its paint.
     pub(crate) fn damage_before_previous(&self, visible: Bounds, end: usize) -> Reach {
@@ -140,6 +167,63 @@ fn draws_the_same(a: &Primitive, b: &Primitive) -> bool {
     }
 }
 
+// The caller has already checked the renderer resources for the previous
+// frame. Repainted commands with external resources keep the normal path.
+#[cfg(all(target_os = "macos", feature = "metal"))]
+fn same_paint_command(current: &Primitive, previous: &Primitive) -> bool {
+    match (current, previous) {
+        (
+            Primitive::PushClip {
+                bounds,
+                corner_radii,
+            },
+            Primitive::PushClip {
+                bounds: b_bounds,
+                corner_radii: b_corner_radii,
+            },
+        ) => bounds == b_bounds && corner_radii == b_corner_radii,
+        (
+            Primitive::Text {
+                bounds,
+                content,
+                color,
+                font_size,
+                font_weight,
+                font_family,
+                font_features,
+                line_height,
+                align,
+                direction,
+            },
+            Primitive::Text {
+                bounds: b_bounds,
+                content: b_content,
+                color: b_color,
+                font_size: b_font_size,
+                font_weight: b_font_weight,
+                font_family: b_font_family,
+                font_features: b_font_features,
+                line_height: b_line_height,
+                align: b_align,
+                direction: b_direction,
+            },
+        ) => {
+            bounds == b_bounds
+                && content == b_content
+                && color == b_color
+                && font_size == b_font_size
+                && font_weight == b_font_weight
+                && font_family == b_font_family
+                && font_features == b_font_features
+                && line_height == b_line_height
+                && align == b_align
+                && direction == b_direction
+        }
+        (Primitive::PopClip, Primitive::PopClip) => true,
+        _ => draws_the_same(current, previous),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +243,60 @@ mod tests {
 
     fn window() -> Bounds {
         Bounds::from_xywh(0.0, 0.0, 1_000.0, 100.0)
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[test]
+    fn identical_clipped_text_and_an_in_place_replay_have_the_same_paint() {
+        let mut scene = Scene::new();
+        let clipped_text = |scene: &mut Scene, width, content: &str| {
+            scene.insert(Primitive::PushClip {
+                bounds: Bounds::from_xywh(0.0, 0.0, width, 50.0),
+                corner_radii: Corners::ZERO,
+            });
+            scene.insert(Primitive::Text {
+                bounds: Bounds::from_xywh(4.0, 4.0, 120.0, 20.0),
+                content: content.into(),
+                color: Rgba::WHITE,
+                font_size: 14.0,
+                font_weight: 400,
+                font_family: None,
+                font_features: Default::default(),
+                line_height: 1.2,
+                align: crate::elements::text::TextAlign::Left,
+                direction: crate::renderer::text::BaseDirection::Auto,
+            });
+            scene.insert(Primitive::PopClip);
+        };
+
+        scene.insert(quad(0.0, 160.0));
+        clipped_text(&mut scene, 100.0, "same label");
+        scene.clear();
+        assert_eq!(scene.replay(0..1, 0.0, 0.0), Some(0..1));
+        clipped_text(&mut scene, 100.0, "same label");
+        assert!(scene.has_same_paint());
+
+        scene.clear();
+        scene.insert(quad(0.0, 160.0));
+        clipped_text(&mut scene, 100.0, "changed label");
+        assert!(!scene.has_same_paint());
+
+        scene.clear();
+        scene.insert(quad(0.0, 160.0));
+        clipped_text(&mut scene, 90.0, "changed label");
+        assert!(!scene.has_same_paint());
+    }
+
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[test]
+    fn a_replay_at_a_different_index_is_not_the_same_paint() {
+        let mut scene = Scene::new();
+        scene.insert(quad(0.0, 100.0));
+        scene.insert(quad(10.0, 30.0));
+        scene.clear();
+        assert_eq!(scene.replay(1..2, 0.0, 0.0), Some(0..1));
+        scene.insert(quad(0.0, 100.0));
+        assert!(!scene.has_same_paint());
     }
 
     #[test]
