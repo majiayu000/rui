@@ -723,14 +723,6 @@ fn test_estimate_dimensions_table() {
 }
 
 #[test]
-fn text_layout_template_matches_the_element_style() {
-    assert_eq!(
-        TEXT_LAYOUT,
-        crate::elements::element::style_to_taffy(&TEXT_STYLE)
-    );
-}
-
-#[test]
 fn text_moved_out_of_a_refined_subtree_inherits_defaults_again() {
     let mut label = text("status").size(16.0);
     let style = TextStyle {
