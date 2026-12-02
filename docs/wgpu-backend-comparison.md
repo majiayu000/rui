@@ -11,7 +11,8 @@ RUI_COMPARE_BACKEND=wgpu cargo bench --bench compare_frame --features wgpu -- li
 ```
 
 Both runs are macOS: wgpu draws through Metal underneath, so the difference is wgpu's
-own work plus RUI's wgpu encoder. Linux and Windows (Vulkan, DX12) are not measured.
+own work plus RUI's wgpu encoder. Linux on a software Vulkan driver is in
+[linux-measurement.md](linux-measurement.md); Windows (DX12) is not measured.
 The wgpu side draws into a kept offscreen texture per size and redraws all of it each
 frame, and once three frames are in flight waits for the oldest, as the Metal side's
 `render_offscreen` does. `WgpuRenderer::render` keeps its submission index, so the
