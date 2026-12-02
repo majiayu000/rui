@@ -3,7 +3,7 @@
 use super::{FRAME_UPLOAD_CHUNK_BYTES, ImageTexture};
 use super::{WgpuFrameStats, WgpuRenderer};
 use crate::core::geometry::{Bounds, Size};
-use crate::renderer::plan::{Draw, FrameData, ScissorRect, clear_linear};
+use crate::renderer::plan::{ArenaMark, Draw, FrameData, GpuPathTile, ScissorRect, clear_linear};
 use crate::renderer::primitives::GpuQuad;
 use crate::renderer::{RendererError, RendererResourceError, RendererResourceKind};
 use bytemuck::{Pod, Zeroable};
@@ -23,6 +23,18 @@ const MIN_FRAME_BUFFER_BYTES: usize = 64 * 1024;
 struct Uniforms {
     viewport_size: [f32; 2],
     drawable_size: [f32; 2],
+}
+
+/// Path tiles, then path edges, kept from one frame to the next. The tiles
+/// and edges of kept paths stay at the start of each, as the planner keeps
+/// them in its arena, so a frame writes only what follows them.
+pub(super) struct PathBuffer {
+    buffer: wgpu::Buffer,
+    tiles: usize,
+    edges_at: u64,
+    edges: usize,
+    /// The arena this buffer holds.
+    kept: ArenaMark,
 }
 
 /// A frame drawn into a kept texture and copied to `copy_to`.
@@ -117,8 +129,6 @@ impl WgpuRenderer {
             reserve(&mut bytes, &frame.shadows),
             reserve(&mut bytes, &frame.glyphs),
             reserve(&mut bytes, &frame.clip_edges),
-            reserve(&mut bytes, &frame.path_tiles),
-            reserve(&mut bytes, &frame.path_edges),
         ];
         let instances: Vec<_> = frame.images.iter().map(|image| image.instance).collect();
         let images_at = reserve(&mut bytes, &instances);
@@ -149,17 +159,20 @@ impl WgpuRenderer {
         }
 
         let quads = (quads_at as u64, quad_bytes as u64);
+        let (paths, path_data) = self.write_paths(frame);
 
         let sprites = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rui sprites"),
             layout: &self.layouts.sprites,
-            entries: &std::iter::once(uniforms_at)
-                .chain([refs_at, quads])
+            entries: &[uniforms_at, refs_at, quads]
+                .into_iter()
                 .chain(other_sprites)
+                .map(|at| (&buffer, at))
+                .chain(path_data.map(|at| (&paths, at)))
                 .enumerate()
-                .map(|(index, at)| wgpu::BindGroupEntry {
+                .map(|(index, (buffer, at))| wgpu::BindGroupEntry {
                     binding: index as u32,
-                    resource: binding(&buffer, at),
+                    resource: binding(buffer, at),
                 })
                 .collect::<Vec<_>>(),
         });
@@ -396,6 +409,69 @@ impl WgpuRenderer {
         });
         self.page_groups.insert((coverage, color), group);
         Ok(())
+    }
+
+    /// Writes the frame's path tiles and edges into the path buffer, all but
+    /// the arena it already holds, and returns it with their bindings.
+    fn write_paths(&mut self, frame: &FrameData<ImageTexture>) -> (wgpu::Buffer, [(u64, u64); 2]) {
+        const TILE: usize = std::mem::size_of::<GpuPathTile>();
+        const EDGE: usize = std::mem::size_of::<[f32; 4]>();
+        // A binding may not be empty.
+        let (tiles, edges) = (frame.path_tiles.len().max(1), frame.path_edges.len().max(1));
+        let paths = match self.paths.take() {
+            Some(paths) if paths.tiles >= tiles && paths.edges >= edges => paths,
+            _ => {
+                let (tiles, edges) = (tiles.next_power_of_two(), edges.next_power_of_two());
+                let edges_at = (tiles * TILE).next_multiple_of(OFFSET_ALIGNMENT);
+                PathBuffer {
+                    buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("rui paths"),
+                        size: (edges_at + edges * EDGE) as u64,
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    tiles,
+                    edges_at: edges_at as u64,
+                    edges,
+                    kept: ArenaMark::default(),
+                }
+            }
+        };
+        let mark = frame.kept_paths();
+        let kept = paths.kept;
+        let (from_tiles, from_edges) =
+            if kept.id == mark.id && kept.tiles <= mark.tiles && kept.edges <= mark.edges {
+                (kept.tiles, kept.edges)
+            } else {
+                (0, 0)
+            };
+        // Queue writes are ordered after earlier submissions, which may still
+        // read what follows the arena.
+        let written = [
+            (
+                (from_tiles * TILE) as u64,
+                bytemuck::cast_slice(&frame.path_tiles[from_tiles..]),
+            ),
+            (
+                paths.edges_at + (from_edges * EDGE) as u64,
+                bytemuck::cast_slice(&frame.path_edges[from_edges..]),
+            ),
+        ];
+        for (offset, bytes) in written {
+            if !bytes.is_empty() {
+                self.queue.write_buffer(&paths.buffer, offset, bytes);
+            }
+        }
+        let bindings = [
+            (0, (tiles * TILE) as u64),
+            (paths.edges_at, (edges * EDGE) as u64),
+        ];
+        let buffer = paths.buffer.clone();
+        self.paths = Some(PathBuffer {
+            kept: mark,
+            ..paths
+        });
+        (buffer, bindings)
     }
 
     /// The frame buffer, grown to hold at least `bytes`. Each frame's copy is

@@ -14,12 +14,14 @@ use super::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Tells apart the arenas of different caches, so a cache never reads one it
-/// did not fill.
+/// did not fill, and an arena before and after packing.
 static NEXT_ARENA: AtomicU64 = AtomicU64::new(1);
 
-/// The kept prefix of a frame's tile and edge buffers.
+/// The kept prefix of a frame's tile and edge buffers. Under one `id` the
+/// prefix only grows: what it held stays as it was, so a backend that keeps
+/// the buffers on the GPU uploads only what follows.
 #[derive(Clone, Copy, Default)]
-pub(super) struct ArenaMark {
+pub(crate) struct ArenaMark {
     pub id: u64,
     pub tiles: usize,
     pub edges: usize,
@@ -155,5 +157,7 @@ impl PathCache {
         frame.path_tiles = packed_tiles;
         frame.path_edges = packed_edges;
         self.arena.garbage = 0;
+        // Tiles moved, so the packed arena is a new one.
+        self.arena.id = NEXT_ARENA.fetch_add(1, Ordering::Relaxed);
     }
 }
