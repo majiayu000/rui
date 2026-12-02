@@ -1,0 +1,15 @@
+[package]
+name = "freya_compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Kept out of RUI's build: Freya and Skia are only this harness's.
+[workspace]
+
+[dependencies]
+freya = "=0.5.4"
+freya-testing = "=0.5.4"
+
+[profile.release]
+debug = "line-tables-only"
