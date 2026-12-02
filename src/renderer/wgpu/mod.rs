@@ -156,6 +156,8 @@ pub struct WgpuRenderer {
     /// Shared picture quads already uploaded at this byte offset.
     kept_quad_offset: usize,
     uploaded_quads: Vec<Arc<[crate::renderer::primitives::GpuQuad]>>,
+    /// Path tiles and edges, kept across frames with the planner's arena.
+    paths: Option<encode::PathBuffer>,
     /// Text cache frame of the last frame submitted, and of the last one the
     /// GPU finished, which a queue callback records.
     submitted_frame: u64,
@@ -324,6 +326,7 @@ impl WgpuRenderer {
             frame_staging,
             kept_quad_offset: 0,
             uploaded_quads: Vec::new(),
+            paths: None,
             submitted_frame: 0,
             completed_frame: Arc::new(AtomicU64::new(0)),
             frame_stats: WgpuFrameStats::default(),

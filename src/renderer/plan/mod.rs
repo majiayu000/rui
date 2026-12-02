@@ -36,7 +36,7 @@ use crate::renderer::{
 };
 use frame::FramePlan;
 use path::PathGeometry;
-use path_arena::ArenaMark;
+pub(crate) use path_arena::ArenaMark;
 use path_cache::PathCache;
 use path_tiles::PathTiles;
 use picture::PictureCache;
@@ -179,6 +179,12 @@ impl<T> FrameData<T> {
     /// Every quad of the frame in buffer order: its own, then the kept ones.
     pub(crate) fn quad_parts(&self) -> impl Iterator<Item = &[GpuQuad]> {
         std::iter::once(self.quads.as_slice()).chain(self.kept_quads.iter().map(|quads| &quads[..]))
+    }
+
+    /// The tiles and edges of kept paths at the start of `path_tiles` and
+    /// `path_edges`.
+    pub(crate) fn kept_paths(&self) -> ArenaMark {
+        self.arena
     }
 
     /// How many quads [`Self::quad_parts`] holds.
