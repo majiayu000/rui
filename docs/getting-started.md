@@ -161,3 +161,21 @@ usability, native IME behavior, or what the Metal-rendered window looks like.
 Your application chooses how to handle RUI's `log` output. To enable
 `RUST_LOG` with `env_logger`, add the dependency to your application and call
 `env_logger::init()` in `main`.
+
+## Hot reload
+
+With the opt-in `hot-reload` feature, edits to a `View::render` body show up in
+the running window without a restart, and every view keeps its state. It uses
+the Dioxus `dx` CLI, whose version must match rui's `subsecond` dependency:
+
+```bash
+cargo install dioxus-cli@0.7.10 --locked
+dx serve --hot-patch --platform macos --example counter --features hot-reload
+```
+
+Change the title or a color in `examples/counter.rs` and save; the patch
+arrives in a few seconds and the count stays. Only your own binary crate is
+patched: edits to rui, to other crates, or to a view struct's fields need a
+restart. Listener closures and spawned tasks keep their old code until they are
+created again. Without the feature, or without `dx serve`, nothing changes.
+See `docs/adr/0003-hot-reload.md` for the design and its limits.
