@@ -23,7 +23,7 @@ pub struct LayoutContext<'a> {
     pub(super) retained: Option<RetainedPass<'a>>,
     /// Text style inherited by the element being laid out. Shared, so layout
     /// records can keep the one they were laid out with cheaply.
-    pub(super) text_style: Rc<TextStyle>,
+    pub(super) text_style: Option<Rc<TextStyle>>,
     /// Wrapped text in this pass, measured by taffy in [`Self::compute_layout`].
     pub(super) measured_text: FastMap<NodeId, MeasuredText>,
     /// Wrapped text of the previous retained pass, to dirty nodes whose text
@@ -166,6 +166,8 @@ pub struct LayoutNodes {
     /// tree was changed outside a retained pass and the kept ids are stale.
     tree_node_count: usize,
     measured_text: FastMap<NodeId, MeasuredText>,
+    /// Inputs of the last completed root layout, including whether its pixels were rounded.
+    last_root_layout: Option<(NodeId, taffy::Size<AvailableSpace>, bool)>,
 }
 
 impl Default for LayoutNodes {
@@ -178,6 +180,7 @@ impl Default for LayoutNodes {
             epoch: next_layout_epoch(),
             tree_node_count: 0,
             measured_text: FastMap::default(),
+            last_root_layout: None,
         }
     }
 }
@@ -216,8 +219,7 @@ pub(super) struct RetainedPass<'a> {
 impl<'a> RetainedPass<'a> {
     fn new(kept: &'a mut LayoutNodes) -> Self {
         let previous = std::mem::replace(&mut kept.nodes, std::mem::take(&mut kept.spare_nodes));
-        let mut claimed = std::mem::take(&mut kept.spare_claimed);
-        claimed.resize(previous.len(), false);
+        let claimed = std::mem::take(&mut kept.spare_claimed);
         let owners = std::mem::take(&mut kept.spare_owners);
         Self {
             kept,
@@ -237,28 +239,43 @@ impl<'a> RetainedPass<'a> {
     /// The first node `owner` made in the previous pass that this pass has not
     /// reused yet.
     fn take_previous(&mut self, owner: ElementId) -> Option<NodeId> {
-        let index = match self.previous.get(self.next) {
-            Some((made_by, _)) if *made_by == owner && !self.claimed[self.next] => self.next,
-            _ => self.find(owner)?,
-        };
+        let next = self.next;
+        if let Some(&(made_by, node)) = self.previous.get(next)
+            && made_by == owner
+            && (!self.owners_built || !self.claimed[next])
+        {
+            if self.owners_built {
+                self.claimed[next] = true;
+            }
+            self.next += 1;
+            return Some(node);
+        }
+        if !self.owners_built && next == self.previous.len() {
+            return None;
+        }
+        self.index_previous();
+        let index = self
+            .owners
+            .get(&owner)?
+            .iter()
+            .map(|index| *index as usize)
+            .find(|index| !self.claimed[*index])?;
         self.claimed[index] = true;
         self.next = index + 1;
         Some(self.previous[index].1)
     }
 
-    fn find(&mut self, owner: ElementId) -> Option<usize> {
-        if !self.owners_built {
-            self.owners_built = true;
-            for (index, (made_by, _)) in self.previous.iter().enumerate() {
-                self.owners.entry(*made_by).or_default().push(index as u32);
-            }
+    /// Until the pass goes out of order, every node before `next` is claimed.
+    fn index_previous(&mut self) {
+        if self.owners_built {
+            return;
         }
-        let claimed = &self.claimed;
-        self.owners
-            .get(&owner)?
-            .iter()
-            .map(|index| *index as usize)
-            .find(|index| !claimed[*index])
+        self.owners_built = true;
+        self.claimed.resize(self.previous.len(), false);
+        self.claimed[..self.next].fill(true);
+        for (index, (made_by, _)) in self.previous.iter().enumerate() {
+            self.owners.entry(*made_by).or_default().push(index as u32);
+        }
     }
 
     fn push(&mut self, owner: ElementId, node: NodeId) {
@@ -270,15 +287,24 @@ impl<'a> RetainedPass<'a> {
     /// root's last, so they are when `last` still sits at the end. Not when one
     /// was reused already. Returns `last`.
     pub(super) fn keep_range(&mut self, start: usize, end: usize, last: NodeId) -> Option<NodeId> {
-        let claimed = self.claimed.get(start..end)?;
-        if start == end
-            || self.previous[end - 1].1 != last
-            || claimed.iter().any(|claimed| *claimed)
-        {
+        let range = self.previous.get(start..end)?;
+        if range.last()?.1 != last {
             return None;
         }
-        self.claimed[start..end].fill(true);
-        self.kept.nodes.extend_from_slice(&self.previous[start..end]);
+        if self.owners_built || start != self.next {
+            if !self.owners_built && start < self.next {
+                return None;
+            }
+            self.index_previous();
+            let claimed = &mut self.claimed[start..end];
+            if claimed.iter().any(|claimed| *claimed) {
+                return None;
+            }
+            claimed.fill(true);
+        }
+        self.kept
+            .nodes
+            .extend_from_slice(&self.previous[start..end]);
         self.next = end;
         Some(self.previous[end - 1].1)
     }
@@ -290,10 +316,17 @@ impl<'a> RetainedPass<'a> {
             mut previous,
             mut claimed,
             mut owners,
-            ..
+            owners_built,
+            next,
         } = self;
-        for ((_, node), claimed) in previous.iter().zip(&claimed) {
-            if !claimed {
+        if owners_built {
+            for ((_, node), claimed) in previous.iter().zip(&claimed) {
+                if !claimed {
+                    let _ = taffy.remove(*node);
+                }
+            }
+        } else {
+            for (_, node) in &previous[next..] {
                 let _ = taffy.remove(*node);
             }
         }
@@ -340,7 +373,7 @@ impl<'a> LayoutContext<'a> {
             focused: None,
             text_measurer,
             retained,
-            text_style: Rc::default(),
+            text_style: None,
             measured_text: FastMap::default(),
             previous_measured_text: FastMap::default(),
             identity_parent: ElementId::ROOT,
@@ -360,6 +393,7 @@ impl<'a> LayoutContext<'a> {
             taffy.clear();
             kept.nodes.clear();
             kept.measured_text.clear();
+            kept.last_root_layout = None;
             kept.epoch = next_layout_epoch();
         }
         let previous_measured_text = std::mem::take(&mut kept.measured_text);
@@ -381,7 +415,9 @@ impl<'a> LayoutContext<'a> {
     /// finishes the pass.
     pub fn finish(mut self) {
         if let Some(pass) = self.retained.take() {
-            pass.finish(self.taffy).measured_text = std::mem::take(&mut self.measured_text);
+            let kept = pass.finish(self.taffy);
+            kept.last_root_layout = None;
+            kept.measured_text = std::mem::take(&mut self.measured_text);
         }
     }
 
@@ -393,7 +429,33 @@ impl<'a> LayoutContext<'a> {
         available_space: taffy::Size<AvailableSpace>,
     ) -> taffy::TaffyResult<()> {
         let kept = self.retained.take().map(|pass| pass.finish(self.taffy));
-        self.compute_subtree(root, available_space)?;
+        let root_layout = if let Some(kept) = &kept {
+            // Taffy's layout accessor reads either the rounded result or the raw result.
+            let rounded =
+                !std::ptr::eq(self.taffy.layout(root)?, self.taffy.unrounded_layout(root));
+            let inputs = (root, available_space, rounded);
+            // Even a cache hit in Taffy normally repeats the rounding walk for the
+            // entire subtree. If the same root already finished at this size and
+            // its final layout is still cached, the rounded result is ready too.
+            let unchanged = kept.last_root_layout == Some(inputs)
+                // Block roots resolve extra known dimensions before consulting the cache.
+                && self.taffy.style(root)?.display != taffy::Display::Block
+                && taffy::CacheTree::cache_get(
+                    self.taffy,
+                    root,
+                    taffy::Size::NONE,
+                    available_space,
+                    taffy::RunMode::PerformLayout,
+                )
+                .is_some();
+            if !unchanged {
+                self.compute_subtree(root, available_space)?;
+            }
+            Some(inputs)
+        } else {
+            self.compute_subtree(root, available_space)?;
+            None
+        };
         let measurer = match &mut self.text_measurer {
             LayoutTextMeasurer::Owned(cache) => cache,
             LayoutTextMeasurer::Borrowed(cache) => &mut **cache,
@@ -402,6 +464,7 @@ impl<'a> LayoutContext<'a> {
             text.break_lines(measurer, self.taffy.unrounded_layout(*node).size.width);
         }
         if let Some(kept) = kept {
+            kept.last_root_layout = root_layout;
             kept.measured_text = std::mem::take(&mut self.measured_text);
         }
         Ok(())
@@ -414,6 +477,11 @@ impl<'a> LayoutContext<'a> {
         root: NodeId,
         available_space: taffy::Size<AvailableSpace>,
     ) -> taffy::TaffyResult<()> {
+        if let Some(pass) = self.retained.as_mut() {
+            // The preliminary layout can overwrite geometry of a clean subtree
+            // using different constraints or a different origin for rounding.
+            pass.kept.last_root_layout = None;
+        }
         let measured = &self.measured_text;
         if measured.is_empty() {
             self.taffy.compute_layout(root, available_space)?;
@@ -447,7 +515,11 @@ impl<'a> LayoutContext<'a> {
 
     /// Text style the element being laid out inherits.
     pub fn text_style(&self) -> &TextStyle {
-        &self.text_style
+        self.inherited_text_style().unwrap_or(&TextStyle::DEFAULT)
+    }
+
+    pub(crate) fn inherited_text_style(&self) -> Option<&TextStyle> {
+        self.text_style.as_deref()
     }
 
     /// Run `f` with `refinement` applied over the inherited text style.
@@ -459,8 +531,8 @@ impl<'a> LayoutContext<'a> {
         if refinement.is_empty() {
             return f(self);
         }
-        let inherited = Rc::new(self.text_style.refined(refinement));
-        let parent = std::mem::replace(&mut self.text_style, inherited);
+        let inherited = Rc::new(self.text_style().refined(refinement));
+        let parent = self.text_style.replace(inherited);
         let result = f(self);
         self.text_style = parent;
         result
@@ -474,6 +546,7 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// A layout node without children.
+    #[inline]
     pub fn new_leaf(&mut self, style: taffy::Style) -> taffy::TaffyResult<NodeId> {
         self.new_with_children(style, &[])
     }
@@ -517,6 +590,7 @@ impl<'a> LayoutContext<'a> {
     }
 
     /// A layout node with `children`, reused from the previous pass when retained.
+    #[inline]
     pub fn new_with_children(
         &mut self,
         style: taffy::Style,
@@ -532,6 +606,7 @@ impl<'a> LayoutContext<'a> {
         Ok(node)
     }
 
+    #[inline]
     fn reuse_or_create(
         &mut self,
         style: taffy::Style,
@@ -556,11 +631,8 @@ impl<'a> LayoutContext<'a> {
         if *self.taffy.style(node)? != style {
             self.taffy.set_style(node, style)?;
         }
-        let same_children = self.taffy.child_count(node) == children.len()
-            && children
-                .iter()
-                .enumerate()
-                .all(|(index, child)| self.taffy.child_at_index(node, index).ok() == Some(*child));
+        use taffy::TraversePartialTree as _;
+        let same_children = self.taffy.child_ids(node).eq(children.iter().copied());
         if !same_children {
             self.taffy.set_children(node, children)?;
         }

@@ -49,15 +49,13 @@ impl PaintSlot {
 /// small: every element carries one, and containers hold children inline.
 struct LayoutRecord {
     epoch: u64,
-    /// Identity the subtree was laid out under.
-    id: ElementId,
     /// The subtree's last node, its root's.
     last: NodeId,
     /// The subtree's nodes, in creation order, in [`LayoutNodes`]; its own node
     /// comes last.
     start: u32,
     end: u32,
-    text_style: Rc<TextStyle>,
+    text_style: Option<Rc<TextStyle>>,
     /// No element in the subtree reacts to pointer moves, releases or scrolls,
     /// so dispatch can pass it by.
     pointer_inert: bool,
@@ -214,10 +212,12 @@ impl AnyElement {
             Some(id) if !id.is_ephemeral() => id,
             _ => ElementId::derived(cx.identity_parent, index, self.kind()),
         };
-        self.stable_id = Some(id);
-        if let Some(node) = self.keep_layout(cx) {
+        if self.stable_id == Some(id)
+            && let Some(node) = self.keep_layout(cx)
+        {
             return node;
         }
+        self.stable_id = Some(id);
         // Laid out again, so what it paints may have changed.
         self.paint_record.set(None);
         if let Some(slot) = self.inner.stable_id_mut() {
@@ -236,11 +236,10 @@ impl AnyElement {
                 (capabilities.pure && children.iter().all(|child| child.layout_record.is_some()))
                     .then(|| LayoutRecord {
                         epoch: pass.kept.epoch,
-                        id,
                         last: node,
                         start: start as u32,
                         end: pass.cursor() as u32,
-                        text_style: Rc::clone(&cx.text_style),
+                        text_style: cx.text_style.clone(),
                         pointer_inert: capabilities.pointer_inert
                             && children.iter().all(|child| {
                                 child
@@ -260,13 +259,16 @@ impl AnyElement {
     /// be the ones this pass reaches next, so the pass keeps them.
     fn keep_layout(&mut self, cx: &mut LayoutContext) -> Option<NodeId> {
         let record = self.layout_record.as_mut()?;
+        let current_style = cx.text_style();
+        let previous_style = record.text_style.as_deref().unwrap_or(&TextStyle::DEFAULT);
+        if !std::ptr::eq(previous_style, current_style) && previous_style != current_style {
+            self.layout_record = None;
+            return None;
+        }
         let pass = cx.retained.as_mut()?;
         let (start, end) = (record.start as usize, record.end as usize);
         let kept_start = pass.cursor();
-        let node = (pass.kept.epoch == record.epoch
-            && Some(record.id) == self.stable_id
-            && (Rc::ptr_eq(&cx.text_style, &record.text_style)
-                || *cx.text_style == *record.text_style))
+        let node = (pass.kept.epoch == record.epoch)
             .then(|| pass.keep_range(start, end, record.last))
             .flatten();
         let Some(node) = node else {

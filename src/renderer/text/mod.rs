@@ -144,30 +144,32 @@ struct TextMeasureKey {
     size_bits: u32,
     line_height_bits: u32,
     font_weight: u16,
-    font_family: String,
+    /// Index in the loaded font snapshot. The measurement caches clear when it changes.
+    face: usize,
     direction: BaseDirection,
     font_features: Vec<FontFeature>,
 }
 
 impl TextMeasureKey {
-    fn from_request(request: TextRequest<'_>, resolved_family: &str) -> Self {
+    fn from_request(request: TextRequest<'_>, face: usize) -> Self {
         Self {
             content: request.content.to_string(),
             size_bits: request.font_size.to_bits(),
             line_height_bits: request.line_height.to_bits(),
             font_weight: request.font_weight,
-            font_family: resolved_family.to_string(),
+            face,
             direction: request.direction,
             font_features: request.font_features.to_vec(),
         }
     }
 
-    fn matches(&self, request: &TextRequest<'_>, resolved_family: &str) -> bool {
+    #[inline]
+    fn matches(&self, request: &TextRequest<'_>, face: usize) -> bool {
         self.content == request.content
             && self.size_bits == request.font_size.to_bits()
             && self.line_height_bits == request.line_height.to_bits()
             && self.font_weight == request.font_weight
-            && self.font_family == resolved_family
+            && self.face == face
             && self.direction == request.direction
             && self.font_features == request.font_features
     }
@@ -178,26 +180,26 @@ impl TextMeasureKey {
         self.size_bits.hash(&mut hasher);
         self.line_height_bits.hash(&mut hasher);
         self.font_weight.hash(&mut hasher);
-        self.font_family.hash(&mut hasher);
+        self.face.hash(&mut hasher);
         self.direction.hash(&mut hasher);
         self.font_features.as_slice().hash(&mut hasher);
         hasher
     }
 
     fn retained_bytes(&self) -> usize {
-        self.content.len().saturating_add(self.font_family.len())
-            + std::mem::size_of_val(self.font_features.as_slice())
+        self.content.len() + std::mem::size_of_val(self.font_features.as_slice())
     }
 }
 
 /// Hashes like [`TextMeasureKey::hasher`] without copying the text.
-fn request_hasher(request: &TextRequest<'_>, resolved_family: &str) -> FastHasher {
+#[inline]
+fn request_hasher(request: &TextRequest<'_>, face: usize) -> FastHasher {
     let mut hasher = FastHasher::default();
     request.content.hash(&mut hasher);
     request.font_size.to_bits().hash(&mut hasher);
     request.line_height.to_bits().hash(&mut hasher);
     request.font_weight.hash(&mut hasher);
-    resolved_family.hash(&mut hasher);
+    face.hash(&mut hasher);
     request.direction.hash(&mut hasher);
     request.font_features.hash(&mut hasher);
     hasher
@@ -358,6 +360,7 @@ impl TextMeasureCache {
         !self.fonts.is_empty()
     }
 
+    #[inline]
     pub fn measure_single_line(
         &mut self,
         request: TextRequest<'_>,
@@ -371,12 +374,12 @@ impl TextMeasureCache {
     }
 
     /// [`Self::measure_single_line`] once fonts are prepared.
+    #[inline]
     fn measure_prepared(&mut self, request: TextRequest<'_>, primary_index: usize) -> TextMetrics {
-        let family = self.fonts[primary_index].family.as_str();
-        let hash = request_hasher(&request, family).finish();
+        let hash = request_hasher(&request, primary_index).finish();
         if let Some(metrics) = self
             .metrics
-            .get_mut(hash, |key| key.matches(&request, family))
+            .get_mut(hash, |key| key.matches(&request, primary_index))
         {
             self.stats.measure_hits += 1;
             return *metrics;
@@ -384,7 +387,7 @@ impl TextMeasureCache {
 
         self.stats.measure_misses += 1;
         let metrics = self.shape_counted(request, primary_index).metrics;
-        let key = TextMeasureKey::from_request(request, &self.fonts[primary_index].family);
+        let key = TextMeasureKey::from_request(request, primary_index);
         self.retain_metrics(key, metrics);
         metrics
     }
@@ -429,13 +432,19 @@ impl TextMeasureCache {
         font_family: Option<&str>,
         font_weight: u16,
     ) -> Result<usize, TextError> {
-        self.prepare_fonts(font_family)?;
+        self.sync_font_snapshot();
+        if font_family.is_some() {
+            self.prepare_family(font_family)?;
+        }
         if let Some(&(.., index)) = self
             .primary_faces
             .iter()
             .find(|(family, weight, _)| *weight == font_weight && family.as_deref() == font_family)
         {
             return Ok(index);
+        }
+        if font_family.is_none() {
+            self.prepare_family(None)?;
         }
         let index = self.primary_font_index_prepared(font_family, font_weight)?;
         if self.primary_faces.len() < MAX_REMEMBERED_FACES {
@@ -446,11 +455,14 @@ impl TextMeasureCache {
     }
 
     fn prepare_fonts(&mut self, font_family: Option<&str>) -> Result<(), TextError> {
+        self.sync_font_snapshot();
+        self.prepare_family(font_family)
+    }
+
+    fn prepare_family(&mut self, font_family: Option<&str>) -> Result<(), TextError> {
         let family = font_family
             .map(|family| split_italic(family.trim()).0)
             .filter(|family| !family.is_empty());
-
-        self.sync_font_snapshot();
 
         if let Some(error) = self.font_error.as_ref() {
             return Err(font_io_text_error(error));
@@ -531,6 +543,7 @@ impl TextMeasureCache {
         self.font_error = snapshot.error;
     }
 
+    #[inline]
     fn sync_font_snapshot(&mut self) {
         if self.font_refresh_enabled()
             && (self.fonts.is_empty()
