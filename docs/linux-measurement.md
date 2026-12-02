@@ -82,8 +82,8 @@ Cases without a macOS wgpu figure, Linux main thread (whole process), M:
 ## What it shows
 
 - **The wgpu backend's CPU-side cost on Linux is at or below its macOS cost**: 0.76–0.92x
-  for every case except `list_virtual_1k` and `paths`. `list_virtual_1k`, whose 0.6 M is small enough that fixed
-  per-frame costs dominate. Part of the gap is what the macOS number includes and
+  for every case except `list_virtual_1k` (0.53x, where 0.6 M is small enough for
+  fixed per-frame costs to dominate) and `paths` (below). Part of the gap is what the macOS number includes and
   this one does not: Metal's driver threads and the kernel. So the comparison says
   the Vulkan path adds no CPU cost on the main thread over the Metal path. It does
   not say Linux is faster.
@@ -96,10 +96,10 @@ Cases without a macOS wgpu figure, Linux main thread (whole process), M:
   ±10% on most cases (`list_full` 16.1 against 17.1, `quad_grid` 5.95 against 5.88).
   This is a different measure from the macOS Metal column, which covers the whole
   process.
-- **Whole-process instructions are a software-rasterizer number**: 1.5–12 G per
-  frame, almost all of it lavapipe filling a 2880x1800 target. They say nothing
+- **Whole-process instructions are a software-rasterizer number**: 1.5–37 G per
+  frame on arm64, almost all of it lavapipe filling a 2880x1800 target. They say nothing
   about a GPU and are listed only so nobody mistakes them for RUI's cost.
-- **Wall time means nothing here.** Frames on lavapipe take 16–40 ms natively
+- **Wall time means nothing here.** Frames on lavapipe take 16–40 ms natively on the GitHub runner
   (273 ms for `paths`), set by the software rasterizer.
 
 ## Results: x86_64 Linux, lavapipe, callgrind (RUI `7b20e68`, 2026-12-02)
