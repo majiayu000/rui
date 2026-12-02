@@ -101,9 +101,14 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
 
       - name: Cache Rust artifacts
         uses: Swatinem/rust-cache@v2
+
+      - name: Check the renderer-free library for WebAssembly
+        run: cargo check --locked --lib --no-default-features --target wasm32-unknown-unknown
 
       - name: Install X11, lavapipe and fonts
         run: |
