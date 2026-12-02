@@ -10,7 +10,7 @@ use crate::core::geometry::Bounds;
 use crate::core::style::Style;
 use crate::elements::element::{
     Capabilities, Element, LayoutContext, PaintContext, StableId, TextWrapRequest, WrappedLines,
-    no_reach,
+    no_reach, style_to_taffy,
 };
 use crate::elements::selection::{LeafFont, LeafLayout, SelectableLeaf};
 use crate::elements::{SelectionScope, selection_scope};
@@ -125,15 +125,6 @@ struct OwnTextStyle {
     line_height: bool,
 }
 
-// Text exposes font and paint options, while its layout style stays fixed.
-static TEXT_STYLE: std::sync::LazyLock<Style> = std::sync::LazyLock::new(Style::new);
-const TEXT_LAYOUT: taffy::Style = {
-    let mut layout = taffy::Style::DEFAULT;
-    layout.align_items = Some(taffy::AlignItems::Stretch);
-    layout.justify_content = Some(taffy::JustifyContent::FlexStart);
-    layout
-};
-
 /// Text element
 ///
 /// Text is one line by default and sized to its content. [`Text::wrap`] makes
@@ -146,6 +137,7 @@ pub struct Text {
     /// [`Text::accessibility_hidden`] leaves it out.
     accessible: Option<StableId>,
     content: SharedStr,
+    style: Style,
     color: Color,
     font_size: f32,
     font_weight: FontWeight,
@@ -169,6 +161,7 @@ impl Text {
             id: None,
             accessible: Some(StableId::new()),
             content: content.into(),
+            style: Style::new(),
             color: defaults.color,
             font_size: defaults.font_size,
             font_weight: defaults.font_weight,
@@ -435,7 +428,7 @@ impl Element for Text {
     }
 
     fn style(&self) -> &Style {
-        &TEXT_STYLE
+        &self.style
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -459,6 +452,7 @@ impl Element for Text {
             && (!own.line_height || self.line_height == previous.line_height)
             && self.id == previous.id
             && self.content == previous.content
+            && self.style == previous.style
             && self.align == previous.align
             && self.max_lines == previous.max_lines
             && self.wrapped.is_some() == previous.wrapped.is_some()
@@ -477,22 +471,22 @@ impl Element for Text {
                 line_height: self.line_height,
                 max_lines: self.max_lines,
             };
-            let node = match cx.new_wrapped_text_leaf(TEXT_LAYOUT, request, lines.clone()) {
-                Ok(node) => node,
-                Err(err) => panic!("failed to create text layout node: {:?}", err),
-            };
+            let node =
+                match cx.new_wrapped_text_leaf(style_to_taffy(&self.style), request, lines.clone())
+                {
+                    Ok(node) => node,
+                    Err(err) => panic!("failed to create text layout node: {:?}", err),
+                };
             self.layout_node = Some(node);
             return node;
         }
 
         let metrics = self.measure_with(cx.text_measurer());
 
-        let style = taffy::Style {
-            size: taffy::Size {
-                width: Dimension::Length(metrics.size.width),
-                height: Dimension::Length(metrics.size.height),
-            },
-            ..TEXT_LAYOUT
+        let mut style = style_to_taffy(&self.style);
+        style.size = taffy::Size {
+            width: Dimension::Length(metrics.size.width),
+            height: Dimension::Length(metrics.size.height),
         };
 
         let node = match cx.new_leaf(style) {
