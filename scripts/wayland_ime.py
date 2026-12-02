@@ -11,7 +11,7 @@ from pathlib import Path
 from atspi_tree import Atspi, check, find_node, find_window, wait_for
 from wayland_virtual_pointer import events, message, string
 
-DISPLAY, REGISTRY, SEAT, MANAGER, IME = range(1, 6)
+DISPLAY, REGISTRY, FIRST_SYNC, SEAT, MANAGER, IME = range(1, 7)
 OBJECTS = {
     "wl_seat": SEAT,
     "zwp_input_method_manager_v2": MANAGER,
@@ -29,12 +29,25 @@ class InputMethod:
         self.serial = 0
         self.active = False
         self.callback = IME
-        self.interfaces = set()
-        self.sock.sendall(message(DISPLAY, 1, struct.pack("=I", REGISTRY)))
-        self.sync()
-        missing = OBJECTS.keys() - self.interfaces
+        self.globals = {}
+        self.sock.sendall(
+            message(DISPLAY, 1, struct.pack("=I", REGISTRY))
+            + message(DISPLAY, 0, struct.pack("=I", FIRST_SYNC))
+        )
+        self.receive_until(lambda obj: obj == FIRST_SYNC)
+        missing = OBJECTS.keys() - self.globals.keys()
         if missing:
             raise RuntimeError(f"Wayland globals unavailable: {', '.join(sorted(missing))}")
+        # New client object IDs must be introduced in order, regardless of
+        # how the compositor advertises globals.
+        for interface, obj in OBJECTS.items():
+            self.sock.sendall(
+                message(
+                    REGISTRY, 0,
+                    struct.pack("=I", self.globals[interface]) + string(interface)
+                    + struct.pack("=II", 1, obj),
+                )
+            )
         self.sock.sendall(message(MANAGER, 0, struct.pack("=II", SEAT, IME)))
 
     def sync(self):
@@ -49,15 +62,8 @@ class InputMethod:
             if obj == REGISTRY and opcode == 0:  # wl_registry.global
                 name, length = struct.unpack_from("=II", data)
                 interface = data[8 : 8 + length - 1].decode()
-                if interface in OBJECTS and interface not in self.interfaces:
-                    self.sock.sendall(
-                        message(
-                            REGISTRY, 0,
-                            struct.pack("=I", name) + string(interface)
-                            + struct.pack("=II", 1, OBJECTS[interface]),
-                        )
-                    )
-                    self.interfaces.add(interface)
+                if interface in OBJECTS:
+                    self.globals.setdefault(interface, name)
             if obj == IME:
                 if opcode in (0, 1):  # activate / deactivate
                     self.active = opcode == 0
