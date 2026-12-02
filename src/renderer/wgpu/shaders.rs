@@ -285,6 +285,29 @@ fn sprite_vertex(@builtin(vertex_index) vertex_id: u32,
     return out;
 }
 
+// Plain quads from a simple draw need neither per-fragment clipping nor
+// edge coverage. They share the same quad data, color conversion and blend as
+// the full sprite pipeline.
+struct SolidQuadOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn solid_quad_vertex(@builtin(vertex_index) vertex_id: u32,
+                     @builtin(instance_index) instance_id: u32) -> SolidQuadOut {
+    let instance = quads[refs[instance_id].index];
+    let unit_pos = vec2<f32>(f32(vertex_id & 1u), f32(vertex_id >> 1u));
+    let position = instance.bounds.xy + unit_pos * instance.bounds.zw;
+    return SolidQuadOut(to_clip_space(position, uniforms.viewport_size),
+                        linear_color(instance.background));
+}
+
+@fragment
+fn solid_quad_fragment(in: SolidQuadOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
+
 // Mix premultiplied oklab stops and return a linear color.
 fn mix_oklab(start: vec4<f32>, end: vec4<f32>, t: f32) -> vec4<f32> {
     let lab = mix(start, end, t);
