@@ -125,13 +125,14 @@ def main():
         ime.preedit(preedit)
         wait_for(f"preedit {preedit!r}", lambda: value("Filter") == preedit or None)
         check(True, f"AT-SPI read preedit {preedit!r} in Filter")
+    before_commit = len(caret_rectangles(sway_log))
     ime.commit("中文")
     wait_for("committed Chinese text", lambda: value("Filter") == "中文" or None)
     check(value("Draft") == "", "committed '中文' once to Filter, leaving Draft empty")
 
     right = wait_for(
         "caret rectangle after entering text",
-        lambda: caret_after(lambda rect: rect[0] > start[0]),
+        lambda: caret_after(lambda rect: rect[0] > start[0], before_commit),
     )
     count = len(caret_rectangles(sway_log))
     check(Atspi.Text.set_caret_offset(field("Filter").get_text_iface(), 0), "moved caret to offset 0")
