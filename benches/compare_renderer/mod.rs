@@ -71,6 +71,21 @@ fn wgpu_requested() -> Result<bool, Box<dyn std::error::Error>> {
     }
 }
 
+#[cfg(feature = "wgpu")]
+impl Drop for BenchRenderer {
+    /// Lets the frames in flight finish first, so dropping the device does not time
+    /// out waiting for them, as it does under valgrind.
+    fn drop(&mut self) {
+        #[allow(irrefutable_let_patterns)] // wgpu is the only backend off macOS
+        if let Self::Wgpu { renderer, .. } = self {
+            let _ = renderer.device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
+    }
+}
+
 impl BenchRenderer {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         #[cfg(feature = "wgpu")]
