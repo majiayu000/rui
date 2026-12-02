@@ -139,6 +139,22 @@ pub(super) fn paths(
     .h_full()
 }
 
+pub(super) fn deformed(shapes: &[Shape], turn: usize) -> impl Element + use<> {
+    let mut points = Vec::new();
+    let shapes: Vec<_> = shapes
+        .iter()
+        .map(|shape| Kept::new(&paths_scene::deform(shape, turn), &mut points))
+        .collect();
+    canvas(move |bounds, painter| {
+        let at = [bounds.x(), bounds.y()];
+        for shape in &shapes {
+            shape.paint(at, painter);
+        }
+    })
+    .w_full()
+    .h_full()
+}
+
 /// The icons scene at frame `turn`: 15 rows of 20 cells, each an `svg`.
 pub(super) fn icons(markup: &Rc<Vec<String>>, turn: usize) -> impl Element + use<> {
     let (columns, rows) = paths_scene::ICON_GRID;

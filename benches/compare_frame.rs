@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use taffy::prelude::TaffyTree;
 
-const CASES: [&str; 19] = [
+const CASES: [&str; 20] = [
     "startup",
     "list_full",
     "list_full_rows",
@@ -48,6 +48,7 @@ const CASES: [&str; 19] = [
     "editor_scroll",
     "editor_edit",
     "paths",
+    "paths_deformed",
     "paths_icons",
     "terminal_rows",
     "workbench_pane",
@@ -681,6 +682,15 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             let kept = compare_paths::kept(&shapes);
             let root = |turn| compare_paths::backdrop(compare_paths::paths(&shapes, &kept, turn));
             compare_paths::save_png(case, &mut harness, || root(0), viewport)?;
+            measure(case, &mut harness, |harness, turn| {
+                harness.frame(root(turn), viewport)
+            })?;
+        }
+        "paths_deformed" => {
+            let mut harness = Harness::new()?;
+            let shapes = compare_paths::scene();
+            let root = |turn| compare_paths::backdrop(compare_paths::deformed(&shapes, turn));
+            compare_paths::save_png(case, &mut harness, || root(17), viewport)?;
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(root(turn), viewport)
             })?;

@@ -26,7 +26,7 @@ use vello::peniko::{Color, Fill};
 use vello::wgpu;
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
 
-const CASES: [&str; 2] = ["paths", "paths_icons"];
+const CASES: [&str; 3] = ["paths", "paths_deformed", "paths_icons"];
 const WARMUP: usize = 10;
 const GPU_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 const SAMPLES: usize = 60;
@@ -333,6 +333,20 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
                 })
             };
             frame(&mut harness, 0)?;
+            harness.save_png(case)?;
+            measure(case, &mut harness, frame)?;
+        }
+        "paths_deformed" => {
+            let mut harness = Harness::new()?;
+            let shapes = paths_scene::paths();
+            let frame = |harness: &mut Harness, turn| {
+                harness.frame(|scene| {
+                    for shape in &shapes {
+                        draw(scene, scale, &paths_scene::deform(shape, turn));
+                    }
+                })
+            };
+            frame(&mut harness, 17)?;
             harness.save_png(case)?;
             measure(case, &mut harness, frame)?;
         }
