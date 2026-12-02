@@ -1,0 +1,16 @@
+[package]
+name = "vizia_compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Kept out of RUI's build: Vizia and Skia are only this harness's.
+[workspace]
+
+# No winit: the harness drives Vizia's backend context itself. On macOS `vizia` builds
+# Skia with its Metal backend, which draws the frames here.
+[dependencies]
+vizia = { version = "=0.4.0", default-features = false }
+
+[profile.release]
+debug = "line-tables-only"

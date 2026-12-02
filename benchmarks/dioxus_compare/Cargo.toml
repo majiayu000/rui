@@ -1,0 +1,29 @@
+[package]
+name = "dioxus_compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Kept out of RUI's build: Dioxus, Blitz and Vello are only this harness's.
+[workspace]
+
+# Dioxus Native's own crates without its winit shell. `dioxus-native-dom` keeps only
+# system fonts: no accessibility tree, SVG or ICU text transforms.
+[dependencies]
+dioxus-native-dom = { version = "=0.8.0-alpha.4", default-features = false, features = ["system-fonts"] }
+dioxus-vdom = "=0.8.0-alpha.4"
+dioxus-vdom-macro = "=0.8.0-alpha.4"
+dioxus-html = { version = "=0.8.0-alpha.4", default-features = false }
+dioxus-signals = "=0.8.0-alpha.4"
+dioxus-hooks = "=0.8.0-alpha.4"
+blitz-dom = { version = "=0.3.0-beta.6", default-features = false, features = ["system-fonts", "custom-widget"] }
+blitz-traits = "=0.3.0-beta.6"
+blitz-paint = { version = "=0.3.0-beta.6", default-features = false, features = ["custom-widget"] }
+anyrender = "=0.15.1"
+anyrender_vello = "=0.16.1"
+vello = "=0.12.0"
+pollster = "0.4"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+debug = "line-tables-only"
