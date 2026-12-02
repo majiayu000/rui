@@ -8,7 +8,7 @@ impl MetalRenderer {
     /// exactly that size; after it, it only grows, in steps of
     /// [`OFFSCREEN_GROWTH`] pixels, and frames draw into its top left, so
     /// resizing back and forth reuses one texture.
-    pub(super) fn offscreen_texture(&mut self, width: u64, height: u64) -> Texture {
+    pub(super) fn offscreen_texture(&mut self, width: usize, height: usize) -> Retained<Texture> {
         match &self.offscreen_target {
             Some(texture) if texture.width() >= width && texture.height() >= height => {
                 texture.clone()
@@ -35,20 +35,19 @@ impl MetalRenderer {
 }
 
 impl TextureUpload for Device {
-    type Texture = Texture;
+    type Texture = Retained<Texture>;
 
-    fn upload(&self, size: Size, pixels: &[u8]) -> Texture {
-        let width = size.width.max(1.0).round() as u64;
-        let height = size.height.max(1.0).round() as u64;
+    fn upload(&self, size: Size, pixels: &[u8]) -> Retained<Texture> {
+        let width = size.width.max(1.0).round() as usize;
+        let height = size.height.max(1.0).round() as usize;
 
-        let desc = TextureDescriptor::new();
-        desc.set_texture_type(MTLTextureType::D2);
-        desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm_sRGB);
-        desc.set_width(width);
-        desc.set_height(height);
-        desc.set_usage(MTLTextureUsage::ShaderRead);
-
-        let texture = self.new_texture(&desc);
+        let texture = new_texture(
+            self,
+            MTLPixelFormat::RGBA8Unorm_sRGB,
+            (width, height),
+            None,
+            MTLTextureUsage::ShaderRead,
+        );
 
         let bytes_per_row = width * 4;
         let region = MTLRegion {
@@ -60,7 +59,20 @@ impl TextureUpload for Device {
             },
         };
 
-        texture.replace_region(region, 0, pixels.as_ptr() as *const _, bytes_per_row);
+        assert!(
+            pixels.len() >= bytes_per_row * height,
+            "image pixels are short of the texture"
+        );
+        // SAFETY: `pixels` holds `height` rows of `bytes_per_row` bytes (checked
+        // above), and the region is the whole texture.
+        unsafe {
+            texture.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
+                region,
+                0,
+                std::ptr::NonNull::from(pixels).cast(),
+                bytes_per_row,
+            );
+        }
         texture
     }
 }

@@ -18,8 +18,7 @@ use crate::platform::window::{
     PlatformRendererTarget, PlatformWindow, PlatformWindowError, PlatformWindowEvent,
     PlatformWindowFeatures, PlatformWindowState, validate_window_options,
 };
-use metal::Device;
-use metal::foreign_types::ForeignType;
+use crate::renderer::metal::{Device, Drawable};
 use objc2::MainThreadMarker;
 use objc2::MainThreadOnly;
 use objc2::msg_send;
@@ -120,25 +119,11 @@ impl MacWindow {
         self.lifecycle_delegate.install_as_app_delegate(app);
     }
 
-    /// Acquire the next CAMetalLayer drawable as an owned retain.
-    ///
-    /// `nextDrawable` returns an autoreleased AppKit object. Returning a bare
-    /// `&MetalDrawableRef` is UB if the pool drains (or another drawable replaces
-    /// the cache) before render+present finishes. Retain into `MetalDrawable` for
-    /// the full frame lifetime; drop releases the retain after present.
-    pub(crate) fn next_drawable(&self) -> Option<metal::MetalDrawable> {
-        let layer_ptr =
-            objc2::rc::Retained::as_ptr(&self.metal_layer) as *mut objc2::runtime::AnyObject;
-        let drawable: *mut objc2::runtime::AnyObject =
-            unsafe { msg_send![layer_ptr, nextDrawable] };
-
-        if drawable.is_null() {
-            return None;
-        }
-
-        // +1 retain so ownership outlives the autorelease pool for this frame.
-        let retained: *mut objc2::runtime::AnyObject = unsafe { msg_send![drawable, retain] };
-        Some(unsafe { metal::MetalDrawable::from_ptr(retained.cast()) })
+    /// Acquire the next CAMetalLayer drawable, retained for the whole frame:
+    /// the autoreleased object `nextDrawable` returns may otherwise go away
+    /// before render+present finishes.
+    pub(crate) fn next_drawable(&self) -> Option<Retained<Drawable>> {
+        self.metal_layer.nextDrawable()
     }
 
     fn scale_factor(&self) -> f32 {
@@ -148,11 +133,7 @@ impl MacWindow {
 
     /// Sets the Metal device the layer's drawables come from.
     pub fn set_device(&self, device: &Device) {
-        let device_ptr = device.as_ptr() as *mut objc2::runtime::AnyObject;
-        // SAFETY: `device_ptr` is a live MTLDevice, which `setDevice:` retains.
-        unsafe {
-            let _: () = msg_send![&*self.metal_layer, setDevice: device_ptr];
-        }
+        self.metal_layer.setDevice(Some(device));
     }
 
     fn update_metal_layer_size(&self, content_size: Size, scale_factor: f32) {
@@ -654,8 +635,7 @@ pub unsafe fn create_window(
 
     // Configure layer
     // The layer's drawables are the renderer's render targets.
-    let pixel_format = crate::renderer::metal::TARGET_PIXEL_FORMAT as u64;
-    let _: () = msg_send![&*metal_layer, setPixelFormat: pixel_format];
+    metal_layer.setPixelFormat(crate::renderer::metal::TARGET_PIXEL_FORMAT);
     let _: () = msg_send![&*metal_layer, setFramebufferOnly: true];
     // Show each drawable with the Core Animation transaction it was presented
     // in, not through the layer's own queue: queued presents reach the screen

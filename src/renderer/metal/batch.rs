@@ -1,17 +1,29 @@
 //! Binding per-draw data without a buffer for each draw.
 
-use metal::{
-    Buffer, BufferRef, CommandBuffer, CommandBufferRef, DeviceRef, MTLCommandBufferStatus,
-    MTLResourceOptions, RenderCommandEncoderRef,
+use super::{Buffer, CommandBuffer, Device};
+use objc2::Message;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice, MTLRenderCommandEncoder,
+    MTLResourceOptions,
 };
 use std::mem;
+use std::ptr::NonNull;
 
-pub(super) fn bind_vertex_value<T: Copy>(encoder: &RenderCommandEncoderRef, index: u64, value: &T) {
-    encoder.set_vertex_bytes(
-        index,
-        mem::size_of::<T>() as u64,
-        value as *const T as *const _,
-    );
+pub(super) fn bind_vertex_value<T: Copy>(
+    encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+    index: usize,
+    value: &T,
+) {
+    // SAFETY: `value` is `size_of::<T>()` readable bytes, which Metal copies.
+    unsafe {
+        encoder.setVertexBytes_length_atIndex(
+            NonNull::from(value).cast(),
+            mem::size_of::<T>(),
+            index,
+        );
+    }
 }
 
 /// Offsets within a buffer are kept to this, which every Metal GPU accepts for
@@ -27,13 +39,13 @@ const MIN_INSTANCE_BUFFER_BYTES: usize = 64 * 1024;
 /// as frames were ever in flight at once.
 #[derive(Default)]
 pub(super) struct InstancePool {
-    free: Vec<Buffer>,
-    in_flight: Vec<(CommandBuffer, Buffer)>,
+    free: Vec<Retained<Buffer>>,
+    in_flight: Vec<(Retained<CommandBuffer>, Retained<Buffer>)>,
 }
 
 impl InstancePool {
     /// A buffer of at least `bytes` that no unfinished command buffer reads.
-    pub(super) fn acquire(&mut self, device: &DeviceRef, bytes: usize) -> Buffer {
+    pub(super) fn acquire(&mut self, device: &Device, bytes: usize) -> Retained<Buffer> {
         let mut index = 0;
         while index < self.in_flight.len() {
             if matches!(
@@ -50,7 +62,7 @@ impl InstancePool {
             .free
             .iter()
             .enumerate()
-            .filter(|(_, buffer)| buffer.length() as usize >= bytes)
+            .filter(|(_, buffer)| buffer.length() >= bytes)
             .min_by_key(|(_, buffer)| buffer.length())
             .map(|(index, _)| index);
         match fit {
@@ -58,18 +70,20 @@ impl InstancePool {
             None => {
                 // Every free buffer is too small for this frame and later ones like it.
                 self.free.clear();
-                device.new_buffer(
-                    bytes.max(MIN_INSTANCE_BUFFER_BYTES).next_power_of_two() as u64,
-                    MTLResourceOptions::CPUCacheModeWriteCombined
-                        | MTLResourceOptions::StorageModeShared,
-                )
+                device
+                    .newBufferWithLength_options(
+                        bytes.max(MIN_INSTANCE_BUFFER_BYTES).next_power_of_two(),
+                        MTLResourceOptions::CPUCacheModeWriteCombined
+                            | MTLResourceOptions::StorageModeShared,
+                    )
+                    .expect("Metal could not allocate an instance buffer")
             }
         }
     }
 
     /// Returns `buffer` to the pool once `command_buffer` has completed.
-    pub(super) fn retire(&mut self, command_buffer: &CommandBufferRef, buffer: Buffer) {
-        self.in_flight.push((command_buffer.to_owned(), buffer));
+    pub(super) fn retire(&mut self, command_buffer: &CommandBuffer, buffer: Retained<Buffer>) {
+        self.in_flight.push((command_buffer.retain(), buffer));
     }
 }
 
@@ -100,10 +114,10 @@ impl BufferLayout {
 }
 
 /// Copies `values` into `buffer` at `offset`, which `BufferLayout` reserved.
-pub(super) fn write_slice<T: Copy>(buffer: &BufferRef, offset: usize, values: &[T]) {
+pub(super) fn write_slice<T: Copy>(buffer: &Buffer, offset: usize, values: &[T]) {
     let bytes = mem::size_of_val(values);
     assert!(
-        offset + bytes <= buffer.length() as usize,
+        offset + bytes <= buffer.length(),
         "instance data overruns its buffer"
     );
     // SAFETY: the range is within the buffer, checked above, and the source is a
@@ -111,7 +125,7 @@ pub(super) fn write_slice<T: Copy>(buffer: &BufferRef, offset: usize, values: &[
     unsafe {
         std::ptr::copy_nonoverlapping(
             values.as_ptr() as *const u8,
-            (buffer.contents() as *mut u8).add(offset),
+            buffer.contents().cast::<u8>().as_ptr().add(offset),
             bytes,
         );
     }

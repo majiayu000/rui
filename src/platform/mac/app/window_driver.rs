@@ -247,8 +247,7 @@ where
                         if let Some((frame_index, event_observed_at)) = present_profile {
                             present_latency::track(&metal_drawable, frame_index, event_observed_at);
                         }
-                        // Hold the owned retain across render+present; MetalRenderer
-                        // still takes &MetalDrawableRef via Deref.
+                        // Hold the owned retain across render+present.
                         renderer
                             .render_retained(
                                 presenter.scene(),

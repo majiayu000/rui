@@ -415,7 +415,7 @@ mod tests {
     #[cfg(all(target_os = "macos", feature = "metal"))]
     #[test]
     fn metal_renderer_implements_renderer_trait() {
-        fn assert_renderer<R: Renderer<Target = metal::MetalDrawableRef>>() {}
+        fn assert_renderer<R: Renderer<Target = crate::renderer::metal::Drawable>>() {}
 
         assert_renderer::<crate::renderer::metal::MetalRenderer>();
     }

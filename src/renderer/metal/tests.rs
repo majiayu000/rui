@@ -9,6 +9,7 @@ use crate::elements::text::TextAlign;
 use crate::renderer::text::BaseDirection;
 use crate::renderer::{PathVertex, Primitive, RendererError, Scene};
 use crate::{ImageFit, ImageSource};
+use objc2_metal::MTLTexture;
 
 pub(crate) const WIDTH: f32 = 160.0;
 pub(crate) const HEIGHT: f32 = 120.0;
@@ -387,8 +388,6 @@ fn paths_match_a_reference_raster_drawn_as_tiles_and_from_the_atlas() {
 
 #[test]
 fn a_kept_offscreen_texture_draws_smaller_frames_as_an_exact_one_does() {
-    use metal::foreign_types::ForeignType;
-
     let mut renderer = match MetalRenderer::new() {
         Ok(renderer) => renderer,
         Err(RendererError::BackendUnavailable(_)) => return,
@@ -407,8 +406,11 @@ fn a_kept_offscreen_texture_draws_smaller_frames_as_an_exact_one_does() {
         .render_offscreen_gpu_time(&scene, small, 2.0)
         .expect("small frame");
     let texture = renderer.offscreen_target().expect("kept texture");
-    assert_eq!(texture.as_ptr(), kept.as_ptr(), "the texture is reused");
-    let (width, height) = ((small.width * 2.0) as u64, (small.height * 2.0) as u64);
+    assert!(
+        objc2::rc::Retained::as_ptr(&texture) == objc2::rc::Retained::as_ptr(&kept),
+        "the texture is reused"
+    );
+    let (width, height) = ((small.width * 2.0) as usize, (small.height * 2.0) as usize);
     let drawn = super::capture::read_texture_rgba(&texture, width, height);
     let expected = renderer
         .capture_frame_pixels_at_scale(&scene, small, 2.0)
@@ -437,10 +439,10 @@ fn a_retained_frame_copied_into_a_kept_larger_texture_matches_an_exact_capture()
         .expect("retained frame");
     let texture = renderer.offscreen_target().expect("kept texture");
     assert!(
-        texture.width() > (small.width * 2.0) as u64,
+        texture.width() > (small.width * 2.0) as usize,
         "the kept texture is larger"
     );
-    let (width, height) = ((small.width * 2.0) as u64, (small.height * 2.0) as u64);
+    let (width, height) = ((small.width * 2.0) as usize, (small.height * 2.0) as usize);
     let drawn = super::capture::read_texture_rgba(&texture, width, height);
     let expected = renderer
         .capture_frame_pixels_at_scale(&scene, small, 2.0)

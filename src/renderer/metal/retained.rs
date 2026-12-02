@@ -4,12 +4,15 @@
 //! A render pass then copies the texture to the drawable; a blit encoder would
 //! make the driver allocate far more memory (#175).
 
+use super::capture::new_texture;
 use super::renderer::TARGET_PIXEL_FORMAT;
 use super::shader_cache::ShaderLibrary;
+use super::{Device, PipelineState, Texture};
 use crate::core::geometry::{Bounds, Size};
 use crate::renderer::plan::RetainedFrame;
 use crate::renderer::{RendererError, Scene};
-use metal::*;
+use objc2::rc::Retained;
+use objc2_metal::{MTLRenderPipelineDescriptor, MTLStorageMode, MTLTexture, MTLTextureUsage};
 
 pub(super) const RETAINED_SHADER: &str = r#"
 #include <metal_stdlib>
@@ -42,9 +45,9 @@ fragment float4 clear_fragment(constant float4& color [[buffer(0)]]) {
 /// The pipelines a retained frame needs on top of the drawing ones.
 pub(super) struct RetainedPipelines {
     /// Copies a retained texture to a drawable, pixel for pixel.
-    pub(super) copy: RenderPipelineState,
+    pub(super) copy: Retained<PipelineState>,
     /// Fills the damage with the clear color, as a cleared target starts.
-    pub(super) clear: RenderPipelineState,
+    pub(super) clear: Retained<PipelineState>,
 }
 
 impl RetainedPipelines {
@@ -67,16 +70,15 @@ impl RetainedPipelines {
                     RendererError::render_failed(format!("missing {name} shader: {err}"))
                 })
             };
-            let desc = RenderPipelineDescriptor::new();
+            let desc = MTLRenderPipelineDescriptor::new();
             let (vertex_function, fragment_function) =
                 (function("fullscreen_vertex")?, function(fragment)?);
-            desc.set_vertex_function(Some(&vertex_function));
-            desc.set_fragment_function(Some(&fragment_function));
-            let color = desc.color_attachments().object_at(0).ok_or_else(|| {
-                RendererError::render_failed("render pipeline has no color attachment")
-            })?;
-            color.set_pixel_format(TARGET_PIXEL_FORMAT);
-            color.set_blending_enabled(false);
+            desc.setVertexFunction(Some(&vertex_function));
+            desc.setFragmentFunction(Some(&fragment_function));
+            // SAFETY: attachment 0 is within the attachments Metal supports.
+            let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+            color.setPixelFormat(TARGET_PIXEL_FORMAT);
+            color.setBlendingEnabled(false);
             let state = library.pipeline(device, &desc).map_err(|err| {
                 RendererError::render_failed(format!("failed to create {fragment} pipeline: {err}"))
             })?;
@@ -94,7 +96,7 @@ impl RetainedPipelines {
 /// the damage. One per window: it holds that window's pixels.
 #[derive(Default)]
 pub struct RetainedTarget {
-    texture: Option<Texture>,
+    texture: Option<Retained<Texture>>,
     shown: RetainedFrame,
 }
 
@@ -109,10 +111,10 @@ impl RetainedTarget {
         &mut self,
         device: &Device,
         scene: &Scene,
-        width: u64,
-        height: u64,
+        width: usize,
+        height: usize,
         viewport_size: Size,
-    ) -> (Texture, Option<Bounds>) {
+    ) -> (Retained<Texture>, Option<Bounds>) {
         let kept = match &self.texture {
             Some(texture) if texture.width() == width && texture.height() == height => {
                 Some(texture.clone())
@@ -121,14 +123,13 @@ impl RetainedTarget {
         };
         let damage = self.shown.damage(kept.is_some(), scene, viewport_size);
         let texture = kept.unwrap_or_else(|| {
-            let desc = TextureDescriptor::new();
-            desc.set_texture_type(MTLTextureType::D2);
-            desc.set_pixel_format(TARGET_PIXEL_FORMAT);
-            desc.set_width(width);
-            desc.set_height(height);
-            desc.set_storage_mode(MTLStorageMode::Private);
-            desc.set_usage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-            let texture = device.new_texture(&desc);
+            let texture = new_texture(
+                device,
+                TARGET_PIXEL_FORMAT,
+                (width, height),
+                Some(MTLStorageMode::Private),
+                MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
+            );
             self.texture = Some(texture.clone());
             texture
         });
