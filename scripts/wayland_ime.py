@@ -2,16 +2,18 @@
 """Drive a native Wayland IME session and read the result over AT-SPI."""
 
 import os
+import re
 import socket
 import struct
+import sys
+from pathlib import Path
 
 from atspi_tree import Atspi, check, find_node, find_window, wait_for
 from wayland_virtual_pointer import events, message, string
 
-DISPLAY, REGISTRY, SEAT, COMPOSITOR, MANAGER, IME, SURFACE, POPUP = range(1, 9)
+DISPLAY, REGISTRY, SEAT, MANAGER, IME = range(1, 6)
 OBJECTS = {
     "wl_seat": SEAT,
-    "wl_compositor": COMPOSITOR,
     "zwp_input_method_manager_v2": MANAGER,
 }
 
@@ -26,19 +28,14 @@ class InputMethod:
         self.events = events(self.sock)
         self.serial = 0
         self.active = False
-        self.rect = None
-        self.callback = POPUP
+        self.callback = IME
         self.interfaces = set()
         self.sock.sendall(message(DISPLAY, 1, struct.pack("=I", REGISTRY)))
         self.sync()
         missing = OBJECTS.keys() - self.interfaces
         if missing:
             raise RuntimeError(f"Wayland globals unavailable: {', '.join(sorted(missing))}")
-        self.sock.sendall(
-            message(MANAGER, 0, struct.pack("=II", SEAT, IME))
-            + message(COMPOSITOR, 0, struct.pack("=I", SURFACE))
-            + message(IME, 4, struct.pack("=II", POPUP, SURFACE))
-        )
+        self.sock.sendall(message(MANAGER, 0, struct.pack("=II", SEAT, IME)))
 
     def sync(self):
         self.callback += 1
@@ -68,8 +65,6 @@ class InputMethod:
                     self.serial += 1
                 elif opcode == 6:  # unavailable
                     raise RuntimeError("the Wayland seat already has an input method")
-            if obj == POPUP and opcode == 0:  # text_input_rectangle
-                self.rect = struct.unpack("=iiii", data)
             if ready(obj):
                 return
         raise RuntimeError("Wayland compositor disconnected")
@@ -87,14 +82,25 @@ class InputMethod:
     def commit(self, text):
         self.update_text(0, string(text))
 
-    def wait_for_caret(self, matches):
-        self.receive_until(
-            lambda _: self.active and self.serial > 0 and self.rect and matches(self.rect)
+def caret_rectangles(log):
+    # Read incoming requests recorded by sway, in the app surface's coordinates.
+    return [
+        tuple(map(int, rect))
+        for rect in re.findall(
+            r"zwp_text_input_v3[@#]\d+\.set_cursor_rectangle\("
+            r"(-?\d+), (-?\d+), (\d+), (\d+)\)",
+            log.read_text(errors="replace"),
         )
-        return self.rect
+    ]
 
 
 def main():
+    sway_log = Path(sys.argv[1])
+
+    def caret_after(predicate, since=0):
+        rects = caret_rectangles(sway_log)
+        return next((rect for rect in reversed(rects[since:]) if predicate(rect)), None)
+
     window = wait_for(
         "interaction acceptance window",
         lambda: find_window("RUI Interaction Acceptance"),
@@ -109,7 +115,11 @@ def main():
     filter_field = wait_for("Filter entry", lambda: field("Filter"))
     ime = InputMethod()
     check(Atspi.Component.grab_focus(filter_field.get_component_iface()), "focused Filter over AT-SPI")
-    start = ime.wait_for_caret(lambda rect: rect[2] > 0 and rect[3] > 1)
+    ime.receive_until(lambda _: ime.active and ime.serial > 0)
+    start = wait_for(
+        "initial caret rectangle in compositor requests",
+        lambda: caret_after(lambda rect: rect[2] > 0 and rect[3] > 1),
+    )
     print(f"initial caret rectangle {start}")
     for preedit in ("拼", "拼音"):
         ime.preedit(preedit)
@@ -119,11 +129,18 @@ def main():
     wait_for("committed Chinese text", lambda: value("Filter") == "中文" or None)
     check(value("Draft") == "", "committed '中文' once to Filter, leaving Draft empty")
 
-    right = ime.wait_for_caret(lambda rect: rect[0] > start[0])
+    right = wait_for(
+        "caret rectangle after entering text",
+        lambda: caret_after(lambda rect: rect[0] > start[0]),
+    )
+    count = len(caret_rectangles(sway_log))
     check(Atspi.Text.set_caret_offset(field("Filter").get_text_iface(), 0), "moved caret to offset 0")
-    left = ime.wait_for_caret(lambda rect: rect[0] < right[0])
+    left = wait_for(
+        "new caret rectangle at the start",
+        lambda: caret_after(lambda rect: rect[0] == start[0], count),
+    )
     print(f"caret rectangle at end {right}, at start {left}")
-    check(True, "compositor received the new IME popup anchor after caret movement")
+    check(True, "compositor received the updated IME cursor rectangle")
     ime.sock.close()
 
 

@@ -17,7 +17,7 @@ mkdir -p "$OUT"
 OUT="$(cd "$OUT" && pwd)"
 # shellcheck source=scripts/wayland_session.sh
 source "$(dirname "$0")/wayland_session.sh"
-start_sway tests/wayland_window/sway.conf "$OUT/sway.log"
+WAYLAND_DEBUG=server start_sway tests/wayland_window/sway.conf "$OUT/sway.log"
 
 # Container focus alone does not send wl_keyboard.enter to winit. Keep a
 # virtual keyboard attached for the AT-SPI checks without sending any keys.
@@ -57,7 +57,7 @@ read_example() {
   set_enabled true
 
   if [[ "$1" == interaction_acceptance ]]; then
-    python3 -u "$(dirname "$0")/wayland_ime.py" | tee "$OUT/$1-ime.txt"
+    python3 -u "$(dirname "$0")/wayland_ime.py" "$OUT/sway.log" | tee "$OUT/$1-ime.txt"
   fi
   python3 -u "$(dirname "$0")/atspi_tree.py" "$2" "$1" | tee "$OUT/$1-tree.txt"
   kill "$app"
