@@ -1,0 +1,18 @@
+[package]
+name = "xilem_compare"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Kept out of RUI's build: Masonry and its renderer are only this harness's.
+[workspace]
+
+[dependencies]
+# Xilem 0.4.0's widget layer. Vello 0.6 and wgpu 26 come through it.
+masonry = "=0.4.0"
+pollster = "0.4"
+# Saves a frame for `COMPARE_PNG`.
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+debug = "line-tables-only"
