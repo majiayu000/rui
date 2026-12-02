@@ -4,8 +4,10 @@ use super::ImageTexture;
 use super::{WgpuFrameStats, WgpuRenderer};
 use crate::core::geometry::{Bounds, Size};
 use crate::renderer::plan::{Draw, FrameData, ScissorRect, clear_linear};
+use crate::renderer::primitives::GpuQuad;
 use crate::renderer::{RendererError, RendererResourceError, RendererResourceKind};
 use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// Offsets of the arrays within the frame buffer; the largest value wgpu
@@ -39,22 +41,6 @@ fn reserve<T: Pod>(bytes: &mut Vec<u8>, values: &[T]) -> (u64, u64) {
         bytes.resize(offset + std::mem::size_of::<T>(), 0);
     } else {
         bytes.extend_from_slice(bytemuck::cast_slice(values));
-    }
-    (offset as u64, (bytes.len() - offset) as u64)
-}
-
-/// [`reserve`] for values in parts, laid out one after another.
-fn reserve_parts<'a, T: Pod>(
-    bytes: &mut Vec<u8>,
-    parts: impl Iterator<Item = &'a [T]>,
-) -> (u64, u64) {
-    let offset = bytes.len().next_multiple_of(OFFSET_ALIGNMENT);
-    bytes.resize(offset, 0);
-    for part in parts {
-        bytes.extend_from_slice(bytemuck::cast_slice(part));
-    }
-    if bytes.len() == offset {
-        bytes.resize(offset + std::mem::size_of::<T>(), 0);
     }
     (offset as u64, (bytes.len() - offset) as u64)
 }
@@ -126,9 +112,8 @@ impl WgpuRenderer {
         bytes.clear();
         let uniforms_at = reserve(&mut bytes, &[uniforms]);
         let clear_at = reserve(&mut bytes, &[clear_color]);
-        let sprite_data = [
-            reserve(&mut bytes, &frame.plan.refs),
-            reserve_parts(&mut bytes, frame.quad_parts()),
+        let refs_at = reserve(&mut bytes, &frame.plan.refs);
+        let other_sprites = [
             reserve(&mut bytes, &frame.shadows),
             reserve(&mut bytes, &frame.glyphs),
             reserve(&mut bytes, &frame.clip_edges),
@@ -137,15 +122,44 @@ impl WgpuRenderer {
         ];
         let instances: Vec<_> = frame.images.iter().map(|image| image.instance).collect();
         let images_at = reserve(&mut bytes, &instances);
-        let buffer = self.frame_buffer(bytes.len());
+
+        // Keep picture quads at the end so the frame can upload just the prefix
+        // when those immutable slices are still in the same buffer positions.
+        let quads_at = bytes.len().next_multiple_of(OFFSET_ALIGNMENT);
+        bytes.resize(quads_at, 0);
+        bytes.extend_from_slice(bytemuck::cast_slice(&frame.quads));
+        let kept_at = bytes.len();
+        let quad_bytes = frame.quad_count().max(1) * std::mem::size_of::<GpuQuad>();
+        let binding_end = quads_at + quad_bytes;
+        let buffer = self.frame_buffer(binding_end);
+        let same_quads = self.kept_quad_offset == kept_at
+            && self.uploaded_quads.len() == frame.kept_quads.len()
+            && self
+                .uploaded_quads
+                .iter()
+                .zip(&frame.kept_quads)
+                .all(|(previous, current)| Arc::ptr_eq(previous, current));
+        if !same_quads {
+            for part in &frame.kept_quads {
+                bytes.extend_from_slice(bytemuck::cast_slice(part.as_ref()));
+            }
+            self.kept_quad_offset = kept_at;
+            self.uploaded_quads.clone_from(&frame.kept_quads);
+        }
+        if frame.quad_count() == 0 {
+            bytes.resize(binding_end, 0);
+        }
+
         self.queue.write_buffer(&buffer, 0, &bytes);
         self.frame_bytes = bytes;
+        let quads = (quads_at as u64, quad_bytes as u64);
 
         let sprites = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rui sprites"),
             layout: &self.layouts.sprites,
             entries: &std::iter::once(uniforms_at)
-                .chain(sprite_data)
+                .chain([refs_at, quads])
+                .chain(other_sprites)
                 .enumerate()
                 .map(|(index, at)| wgpu::BindGroupEntry {
                     binding: index as u32,
@@ -372,6 +386,7 @@ impl WgpuRenderer {
                         | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
+                self.uploaded_quads.clear();
                 self.frame_buffer = Some(buffer.clone());
                 buffer
             }

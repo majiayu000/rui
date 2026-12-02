@@ -371,3 +371,74 @@ fn wgpu_draws_kept_pictures_as_metal_does() {
         );
     }
 }
+
+#[test]
+fn wgpu_keeps_picture_quads_across_uploads_and_replaces_them_after_growth() {
+    let Some((mut metal, mut wgpu)) = renderers() else {
+        return;
+    };
+    let viewport = Size::new(WIDTH, HEIGHT);
+    let quad = |bounds, background| Primitive::Quad {
+        bounds,
+        background,
+        border_color: Rgba::TRANSPARENT,
+        border_widths: Edges::ZERO,
+        corner_radii: Corners::ZERO,
+    };
+    let bounds = Bounds::from_xywh(0.0, 0.0, WIDTH, HEIGHT);
+    let first = crate::renderer::Picture::new(vec![quad(bounds, Rgba::RED)]);
+    let second = crate::renderer::Picture::new(vec![quad(bounds, Rgba::BLUE)]);
+    let mut previous_offset = 0;
+    for (frame, (picture, dynamic_quads)) in [
+        (&first, 0),
+        (&first, 0),
+        (&first, 0),
+        (&first, 700),
+        (&first, 700),
+        (&second, 700),
+        (&first, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut scene = Scene::new();
+        scene.insert(Primitive::Picture {
+            picture: picture.clone(),
+            offset: crate::core::geometry::Point::ZERO,
+        });
+        for index in 0..dynamic_quads {
+            let cell = Bounds::from_xywh(
+                (index % 80) as f32 * 2.0,
+                (index / 80) as f32 * 2.0,
+                1.0,
+                1.0,
+            );
+            scene.insert(quad(cell, Rgba::GREEN));
+        }
+        let expected = metal
+            .capture_frame_pixels(&scene, viewport)
+            .expect("Metal capture");
+        let actual = wgpu
+            .capture_frame_pixels(&scene, viewport)
+            .expect("wgpu capture");
+        assert_close(
+            &expected,
+            &actual,
+            WIDTH as usize,
+            &format!("picture upload {frame}"),
+        );
+        if frame == 2 {
+            assert!(
+                !wgpu.uploaded_quads.is_empty(),
+                "picture quads are resident"
+            );
+            previous_offset = wgpu.kept_quad_offset;
+        }
+        if frame == 3 {
+            assert_ne!(
+                previous_offset, wgpu.kept_quad_offset,
+                "the static suffix moved"
+            );
+        }
+    }
+}

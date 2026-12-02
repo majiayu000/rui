@@ -149,6 +149,9 @@ pub struct WgpuRenderer {
     /// The frame's uniforms and instance data, written into `frame_buffer`.
     frame_bytes: Vec<u8>,
     frame_buffer: Option<wgpu::Buffer>,
+    /// Shared picture quads already uploaded at this byte offset.
+    kept_quad_offset: usize,
+    uploaded_quads: Vec<Arc<[crate::renderer::primitives::GpuQuad]>>,
     /// Text cache frame of the last frame submitted, and of the last one the
     /// GPU finished, which a queue callback records.
     submitted_frame: u64,
@@ -299,6 +302,8 @@ impl WgpuRenderer {
             frame: FrameData::default(),
             frame_bytes: Vec::new(),
             frame_buffer: None,
+            kept_quad_offset: 0,
+            uploaded_quads: Vec::new(),
             submitted_frame: 0,
             completed_frame: Arc::new(AtomicU64::new(0)),
             frame_stats: WgpuFrameStats::default(),
