@@ -19,6 +19,9 @@ high=${HIGH:-12}
 out=${OUT:-target/compare-callgrind}
 mkdir -p "$out"
 export RUI_COMPARE_BACKEND=wgpu
+# Mesa's disk cache would let the first run compile the shaders and the second skip
+# it; without it both compile the same ones and the difference cancels.
+export MESA_SHADER_CACHE_DISABLE=true
 
 # Sum of callgrind's per-thread totals: all threads, or only thread 1 (main).
 ir() {
