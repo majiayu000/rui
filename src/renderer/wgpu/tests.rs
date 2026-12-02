@@ -233,10 +233,12 @@ fn wgpu_draws_the_fixture_as_metal_does() {
             );
         }
     }
+    let metal_stats = metal.last_frame_stats();
+    let wgpu_stats = wgpu.last_frame_stats();
     assert_eq!(
-        metal.last_frame_stats().draw_calls,
-        wgpu.last_frame_stats().draw_calls,
-        "both backends encode the planned draws"
+        (metal_stats.draw_calls + 1, metal_stats.instances + 1),
+        (wgpu_stats.draw_calls, wgpu_stats.instances),
+        "Metal clears with the opaque background quad that wgpu draws"
     );
 }
 

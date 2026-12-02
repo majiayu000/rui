@@ -483,6 +483,7 @@ struct AppKitAccessibilityHost {
     action_requests: Rc<RefCell<VecDeque<MacAccessibilityActionRequest>>>,
     window_number: isize,
     last_tree: Option<AccessibilityTree>,
+    last_parent_bounds: Option<Bounds>,
 }
 
 impl AppKitAccessibilityHost {
@@ -494,6 +495,7 @@ impl AppKitAccessibilityHost {
             action_requests: Rc::new(RefCell::new(VecDeque::new())),
             window_number,
             last_tree: None,
+            last_parent_bounds: None,
         }
     }
 
@@ -567,6 +569,16 @@ impl AppKitAccessibilityHost {
 
 impl NativeAccessibilityHost for AppKitAccessibilityHost {
     fn publish_tree(&mut self, tree: &AccessibilityTree) -> Result<(), AccessibilityError> {
+        let view_bounds = self.content_view.bounds();
+        let parent_bounds = Bounds::from_xywh(
+            0.0,
+            0.0,
+            view_bounds.size.width as f32,
+            view_bounds.size.height as f32,
+        );
+        if self.last_parent_bounds == Some(parent_bounds) && self.last_tree.as_ref() == Some(tree) {
+            return Ok(());
+        }
         // Validate the entire tree before mutating any reused native elements. Restoring
         // `self.elements` on failure preserves map membership, but cannot roll back
         // AppKit properties already written on earlier nodes during a partial rebuild.
@@ -581,13 +593,6 @@ impl NativeAccessibilityHost for AppKitAccessibilityHost {
         let existing = std::mem::take(&mut self.elements);
         let mut elements = HashMap::new();
         let mut roots: Vec<Retained<AnyObject>> = Vec::with_capacity(tree.roots().len());
-        let view_bounds = self.content_view.bounds();
-        let parent_bounds = Bounds::from_xywh(
-            0.0,
-            0.0,
-            view_bounds.size.width as f32,
-            view_bounds.size.height as f32,
-        );
         for root in tree.roots() {
             let parent: &AnyObject = &self.content_view;
             let root = match Self::build_node(
@@ -603,6 +608,7 @@ impl NativeAccessibilityHost for AppKitAccessibilityHost {
                 Ok(root) => root,
                 Err(err) => {
                     self.elements = existing;
+                    self.last_parent_bounds = None;
                     return Err(err);
                 }
             };
@@ -630,6 +636,7 @@ impl NativeAccessibilityHost for AppKitAccessibilityHost {
 
         self.elements = elements;
         self.last_tree = Some(tree.clone());
+        self.last_parent_bounds = Some(parent_bounds);
         Ok(())
     }
 

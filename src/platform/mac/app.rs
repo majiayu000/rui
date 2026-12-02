@@ -116,7 +116,13 @@ where
         // away and its frame does whatever work is pending.
         let display_paced = frame_ticker.source().is_some();
         let wait_for_event = display_paced || !context.has_pending_work();
-        deadline_wake.arm(context.next_frame_deadline());
+        deadline_wake.arm(
+            context
+                .next_frame_deadline()
+                .into_iter()
+                .chain(windows.iter().filter_map(|window| window.presentation_deadline()))
+                .min(),
+        );
         let polled = {
             let mut mac_windows: Vec<&mut MacWindow> = windows
                 .iter_mut()
@@ -166,7 +172,23 @@ where
                 continue;
             }
             let (events, held_since) = held_events.take(window.id(), new_events);
-            if window.run_iteration(&mut context, events, held_since).close {
+            let can_defer = !display_paced
+                && !events.is_empty()
+                && events.iter().all(|event| {
+                    matches!(
+                        event,
+                        MacWindowEvent::Platform(
+                            crate::platform::window::PlatformWindowEvent::Input(
+                                crate::platform::window::PlatformInputEvent::Mouse(_)
+                            )
+                        )
+                    )
+                })
+                && super::window::has_queued_pointer_event(&app, window.mac_window());
+            if window
+                .run_iteration(&mut context, events, held_since, can_defer)
+                .close
+            {
                 close_requested.push(window.id());
             }
         }
