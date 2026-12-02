@@ -68,6 +68,10 @@ impl<T> FrameData<T> {
         let Some(visible) = visible_rect(&self.clip_edges, rect, clip, scale_factor) else {
             return;
         };
+        // The wgpu shader checks the origin and size. Near a pixel edge
+        // they can round differently from the rectangle's two ends.
+        let aligned_for_both_backends =
+            aligned && simple::on_device_pixels(quad.bounds, scale_factor);
         // Most clips cut nothing the scissor does not; in the others a quad
         // the clip leaves whole needs no clip test.
         let inside = self.clip_bounds[clip as usize].is_none() || visible == rect;
@@ -76,7 +80,7 @@ impl<T> FrameData<T> {
             start,
             count: 1,
             pages: Pages::default(),
-            simple: aligned & inside,
+            simple: aligned_for_both_backends & inside,
         };
         self.plan.push(kind, clip, Some(visible));
     }

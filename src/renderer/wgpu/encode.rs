@@ -1,11 +1,13 @@
 //! Encoding a planned frame into one render pass, and the retained copy.
 
-use super::ImageTexture;
+use super::{FRAME_UPLOAD_CHUNK_BYTES, ImageTexture};
 use super::{WgpuFrameStats, WgpuRenderer};
 use crate::core::geometry::{Bounds, Size};
 use crate::renderer::plan::{Draw, FrameData, ScissorRect, clear_linear};
+use crate::renderer::primitives::GpuQuad;
 use crate::renderer::{RendererError, RendererResourceError, RendererResourceKind};
 use bytemuck::{Pod, Zeroable};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// Offsets of the arrays within the frame buffer; the largest value wgpu
@@ -39,22 +41,6 @@ fn reserve<T: Pod>(bytes: &mut Vec<u8>, values: &[T]) -> (u64, u64) {
         bytes.resize(offset + std::mem::size_of::<T>(), 0);
     } else {
         bytes.extend_from_slice(bytemuck::cast_slice(values));
-    }
-    (offset as u64, (bytes.len() - offset) as u64)
-}
-
-/// [`reserve`] for values in parts, laid out one after another.
-fn reserve_parts<'a, T: Pod>(
-    bytes: &mut Vec<u8>,
-    parts: impl Iterator<Item = &'a [T]>,
-) -> (u64, u64) {
-    let offset = bytes.len().next_multiple_of(OFFSET_ALIGNMENT);
-    bytes.resize(offset, 0);
-    for part in parts {
-        bytes.extend_from_slice(bytemuck::cast_slice(part));
-    }
-    if bytes.len() == offset {
-        bytes.resize(offset + std::mem::size_of::<T>(), 0);
     }
     (offset as u64, (bytes.len() - offset) as u64)
 }
@@ -126,9 +112,8 @@ impl WgpuRenderer {
         bytes.clear();
         let uniforms_at = reserve(&mut bytes, &[uniforms]);
         let clear_at = reserve(&mut bytes, &[clear_color]);
-        let sprite_data = [
-            reserve(&mut bytes, &frame.plan.refs),
-            reserve_parts(&mut bytes, frame.quad_parts()),
+        let refs_at = reserve(&mut bytes, &frame.plan.refs);
+        let other_sprites = [
             reserve(&mut bytes, &frame.shadows),
             reserve(&mut bytes, &frame.glyphs),
             reserve(&mut bytes, &frame.clip_edges),
@@ -137,15 +122,40 @@ impl WgpuRenderer {
         ];
         let instances: Vec<_> = frame.images.iter().map(|image| image.instance).collect();
         let images_at = reserve(&mut bytes, &instances);
-        let buffer = self.frame_buffer(bytes.len());
-        self.queue.write_buffer(&buffer, 0, &bytes);
-        self.frame_bytes = bytes;
+
+        // Keep picture quads at the end so the frame can upload just the prefix
+        // when those immutable slices are still in the same buffer positions.
+        let quads_at = bytes.len().next_multiple_of(OFFSET_ALIGNMENT);
+        bytes.resize(quads_at, 0);
+        bytes.extend_from_slice(bytemuck::cast_slice(&frame.quads));
+        let kept_at = bytes.len();
+        let quad_bytes = frame.quad_count().max(1) * std::mem::size_of::<GpuQuad>();
+        let binding_end = quads_at + quad_bytes;
+        let buffer = self.frame_buffer(binding_end);
+        let same_quads = self.kept_quad_offset == kept_at
+            && self.uploaded_quads.len() == frame.kept_quads.len()
+            && self
+                .uploaded_quads
+                .iter()
+                .zip(&frame.kept_quads)
+                .all(|(previous, current)| Arc::ptr_eq(previous, current));
+        if !same_quads {
+            for part in &frame.kept_quads {
+                bytes.extend_from_slice(bytemuck::cast_slice(part.as_ref()));
+            }
+        }
+        if frame.quad_count() == 0 {
+            bytes.resize(binding_end, 0);
+        }
+
+        let quads = (quads_at as u64, quad_bytes as u64);
 
         let sprites = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rui sprites"),
             layout: &self.layouts.sprites,
             entries: &std::iter::once(uniforms_at)
-                .chain(sprite_data)
+                .chain([refs_at, quads])
+                .chain(other_sprites)
                 .enumerate()
                 .map(|(index, at)| wgpu::BindGroupEntry {
                     binding: index as u32,
@@ -178,6 +188,19 @@ impl WgpuRenderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rui") });
+        // A fixed-size belt can reuse up to three mapped chunks. Let the queue
+        // handle unusually large writes or a caller submitting faster than
+        // those chunks can come back, so the renderer does not retain more.
+        let pending = self.submitted_frame - self.completed_frame.load(Ordering::Acquire);
+        if pending < 3 && bytes.len() <= FRAME_UPLOAD_CHUNK_BYTES {
+            let size = wgpu::BufferSize::new(bytes.len() as u64).expect("frame contains uniforms");
+            self.frame_staging
+                .write_buffer(&mut encoder, &buffer, 0, size)
+                .copy_from_slice(&bytes);
+        } else {
+            self.queue.write_buffer(&buffer, 0, &bytes);
+        }
+        self.frame_bytes = bytes;
         let mut stats = WgpuFrameStats::default();
         {
             // A retained frame keeps what the target shows outside the damage.
@@ -232,20 +255,30 @@ impl WgpuRenderer {
                 count(&mut stats, 1);
             }
             let mut clip = 0;
-            let mut sprites_bound = false;
+            let mut sprites_bound = None;
+            // The planner checks alignment using the horizontal scale for
+            // both axes. It guarantees device-pixel edges when the scales match.
+            let uniform_scale = drawable_size.width / viewport_size.width.max(1.0)
+                == drawable_size.height / viewport_size.height
+                && viewport_size.width >= 1.0;
             for &draw in &frame.plan.draws {
                 match draw {
-                    // One pipeline draws every sprite here, simple or not.
                     Draw::Sprites {
                         pages,
                         start,
                         count: instances,
-                        ..
+                        simple,
                     } => {
-                        if !sprites_bound {
-                            pass.set_pipeline(&self.sprite_pipeline);
+                        // In a simple draw, only glyphs have an atlas page.
+                        let solid = simple && pages == Default::default() && uniform_scale;
+                        if sprites_bound != Some(solid) {
+                            pass.set_pipeline(if solid {
+                                &self.solid_quad_pipeline
+                            } else {
+                                &self.sprite_pipeline
+                            });
                             pass.set_bind_group(0, &sprites, &[]);
-                            sprites_bound = true;
+                            sprites_bound = Some(solid);
                         }
                         if clip != 0 {
                             scissor(&mut pass, full);
@@ -256,7 +289,8 @@ impl WgpuRenderer {
                             &self.page_groups[&(pages.coverage, pages.color)],
                             &[],
                         );
-                        pass.draw(0..6, start..start + instances);
+                        let vertices = if solid { 4 } else { 6 };
+                        pass.draw(0..vertices, start..start + instances);
                         count(&mut stats, instances);
                     }
                     Draw::Image(index) => {
@@ -272,7 +306,7 @@ impl WgpuRenderer {
                         pass.set_bind_group(1, &image.texture.bind_group, &[]);
                         pass.draw(0..6, index..index + 1);
                         count(&mut stats, 1);
-                        sprites_bound = false;
+                        sprites_bound = None;
                     }
                 }
             }
@@ -313,7 +347,13 @@ impl WgpuRenderer {
             copy.set_bind_group(0, &source, &[]);
             copy.draw(0..3, 0..1);
         }
+        self.frame_staging.finish();
         self.queue.submit([encoder.finish()]);
+        self.frame_staging.recall();
+        if !same_quads {
+            self.kept_quad_offset = kept_at;
+            self.uploaded_quads.clone_from(&frame.kept_quads);
+        }
         let submitted = self.planner.text_cache.frame();
         self.submitted_frame = submitted;
         let completed = self.completed_frame.clone();
@@ -358,7 +398,7 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    /// The frame buffer, grown to hold at least `bytes`. Queue writes are
+    /// The frame buffer, grown to hold at least `bytes`. Each frame's copy is
     /// ordered after earlier submissions, so one buffer serves every frame.
     fn frame_buffer(&mut self, bytes: usize) -> wgpu::Buffer {
         match &self.frame_buffer {
@@ -372,6 +412,7 @@ impl WgpuRenderer {
                         | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
+                self.uploaded_quads.clear();
                 self.frame_buffer = Some(buffer.clone());
                 buffer
             }

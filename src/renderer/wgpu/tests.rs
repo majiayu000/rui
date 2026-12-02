@@ -371,3 +371,132 @@ fn wgpu_draws_kept_pictures_as_metal_does() {
         );
     }
 }
+
+#[test]
+fn wgpu_keeps_picture_quads_across_uploads_and_replaces_them_after_growth() {
+    let Some((mut metal, mut wgpu)) = renderers() else {
+        return;
+    };
+    let viewport = Size::new(WIDTH, HEIGHT);
+    let quad = |bounds, background| Primitive::Quad {
+        bounds,
+        background,
+        border_color: Rgba::TRANSPARENT,
+        border_widths: Edges::ZERO,
+        corner_radii: Corners::ZERO,
+    };
+    let bounds = Bounds::from_xywh(0.0, 0.0, WIDTH, HEIGHT);
+    let first = crate::renderer::Picture::new(vec![quad(bounds, Rgba::RED)]);
+    let second = crate::renderer::Picture::new(vec![quad(bounds, Rgba::BLUE)]);
+    let mut previous_offset = 0;
+    for (frame, (picture, dynamic_quads)) in [
+        (&first, 0),
+        (&first, 0),
+        (&first, 0),
+        (&first, 700),
+        (&first, 700),
+        (&first, 16_000),
+        (&second, 700),
+        (&first, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut scene = Scene::new();
+        scene.insert(Primitive::Picture {
+            picture: picture.clone(),
+            offset: crate::core::geometry::Point::ZERO,
+        });
+        for index in 0..dynamic_quads {
+            let cell = Bounds::from_xywh(
+                (index % 80) as f32 * 2.0,
+                ((index / 80) as f32 * 2.0) % HEIGHT,
+                1.0,
+                1.0,
+            );
+            scene.insert(quad(cell, Rgba::GREEN));
+        }
+        let expected = metal
+            .capture_frame_pixels(&scene, viewport)
+            .expect("Metal capture");
+        let actual = wgpu
+            .capture_frame_pixels(&scene, viewport)
+            .expect("wgpu capture");
+        assert_close(
+            &expected,
+            &actual,
+            WIDTH as usize,
+            &format!("picture upload {frame}"),
+        );
+        if frame == 2 {
+            assert!(
+                !wgpu.uploaded_quads.is_empty(),
+                "picture quads are resident"
+            );
+            previous_offset = wgpu.kept_quad_offset;
+        }
+        if frame == 3 {
+            assert_ne!(
+                previous_offset, wgpu.kept_quad_offset,
+                "the static suffix moved"
+            );
+        }
+        if dynamic_quads == 16_000 {
+            assert!(wgpu.frame_bytes.len() > super::FRAME_UPLOAD_CHUNK_BYTES);
+        }
+    }
+}
+
+#[test]
+fn aligned_solid_quads_match_the_general_pipeline() {
+    let Some((_, mut renderer)) = renderers() else {
+        return;
+    };
+    let fill = |bounds, background| Primitive::Quad {
+        bounds,
+        background,
+        border_color: Rgba::TRANSPARENT,
+        border_widths: Edges::ZERO,
+        corner_radii: Corners::ZERO,
+    };
+    let mut scene = Scene::new();
+    scene.insert(fill(Bounds::from_xywh(1.0, 2.0, 12.0, 8.0), Rgba::WHITE));
+    scene.insert(fill(
+        Bounds::from_xywh(7.0, 6.0, 12.0, 8.0),
+        Rgba::new(1.0, 0.3, 0.2, 0.5),
+    ));
+    scene.insert(Primitive::PushClip {
+        bounds: Bounds::from_xywh(18.0, 2.0, 6.0, 6.0),
+        corner_radii: Corners::ZERO,
+    });
+    scene.insert(fill(Bounds::from_xywh(20.0, 3.0, 7.0, 7.0), Rgba::WHITE));
+    scene.insert(Primitive::PopClip);
+    // Both endpoints are close to integers, but the width itself is not.
+    scene.insert(fill(
+        Bounds::from_xywh(3.0008, 18.0, 6.9984, 5.0),
+        Rgba::WHITE,
+    ));
+    let mut general = Scene::new();
+    // Once open, the general draw can take all the subsequent simple quads.
+    // A transparent quad starts it without affecting the rendered pixels.
+    general.insert(fill(
+        Bounds::from_xywh(27.25, 27.25, 2.0, 2.0),
+        Rgba::TRANSPARENT,
+    ));
+    for primitive in scene.primitives() {
+        general.insert(primitive.clone());
+    }
+    for (viewport, scale) in [
+        (Size::new(32.0, 32.0), 1.0),
+        (Size::new(32.0, 32.0), 2.0),
+        (Size::new(32.0, 32.25), 2.0),
+    ] {
+        let actual = renderer
+            .capture_frame_pixels_at_scale(&scene, viewport, scale)
+            .expect("solid quad pipeline capture");
+        let expected = renderer
+            .capture_frame_pixels_at_scale(&general, viewport, scale)
+            .expect("general pipeline capture");
+        assert!(actual == expected, "solid quads at {viewport:?}, {scale}x");
+    }
+}
