@@ -19,6 +19,11 @@
 //! With the `wgpu` feature and `RUI_COMPARE_BACKEND=wgpu`, every case draws through
 //! RUI's wgpu backend (on Metal underneath) instead, to measure what that backend
 //! costs against the Metal one on the same fixtures.
+//!
+//! On Linux only the wgpu backend exists, and there is no GPU time (it is read from
+//! Metal command buffers). Instructions and memory come from `process_counters`, which
+//! says how they differ from macOS's; `thread_instructions_m` is the main thread's
+//! share, without the threads a software Vulkan driver renders on.
 use compare_renderer::BenchRenderer;
 use rui::core::entity::Entity;
 use rui::core::frame_pipeline::FramePipeline;
@@ -56,6 +61,8 @@ const CASES: [&str; 20] = [
 ];
 mod compare_editor;
 mod compare_grid;
+mod compare_measure;
+use compare_measure::measure;
 mod compare_paths;
 mod compare_renderer;
 mod compare_terminal;
@@ -69,11 +76,50 @@ use compare_editor::{
 use compare_grid::{CELL, ChangedCell, GRID, changed_cell, quad_grid, static_grid};
 #[path = "../benchmarks/complex_text.rs"]
 mod complex_text;
+#[cfg(target_os = "macos")]
 #[path = "../benchmarks/gpui_compare/gpu_time.rs"]
 mod gpu_time;
+mod process_counters;
+
+#[cfg(not(any(all(target_os = "macos", feature = "metal"), feature = "wgpu")))]
+compile_error!("compare_frame draws with Metal (macOS) or needs `--features wgpu`");
+
+/// The parts of `gpu_time` the frames call, without its Metal timing.
+#[cfg(not(target_os = "macos"))]
+mod gpu_time {
+    pub const WARMUP_FRAMES: usize = 10;
+    pub const OUTSIDE_SAMPLE: usize = usize::MAX;
+
+    pub fn sample_count() -> usize {
+        std::env::var("COMPARE_SAMPLES")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|&samples| samples >= 1)
+            .unwrap_or(60)
+    }
+
+    /// Redraws only serve GPU timing.
+    pub fn redraws() -> usize {
+        0
+    }
+
+    pub fn redraw_tag(tag: usize) -> usize {
+        tag
+    }
+
+    pub fn set_frame(_frame: usize) {}
+}
+
+/// The native runner drains a pool per event; without one, Metal's autoreleased
+/// objects pile up for the whole run.
+fn autoreleasepool<T>(body: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "macos")]
+    return objc2::rc::autoreleasepool(|_| body());
+    #[cfg(not(target_os = "macos"))]
+    body()
+}
 
 /// Long enough for the last frames' command buffers to complete.
-const GPU_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 const VIEWPORT: (f32, f32) = (1440.0, 900.0);
 /// The second width of the resize cases; the height stays.
 const RESIZED_WIDTH: f32 = 1280.0;
@@ -127,36 +173,6 @@ unsafe impl GlobalAlloc for CountingAllocator {
 
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
-
-unsafe extern "C" {
-    fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut u64) -> i32;
-    fn mach_absolute_time() -> u64;
-    fn mach_timebase_info(info: *mut [u32; 2]) -> i32;
-}
-
-/// `rusage_info_v4` read as words: index 9 is `ri_phys_footprint`, 10
-/// `ri_proc_start_abstime`, 31 `ri_instructions`.
-fn rusage() -> [u64; 64] {
-    let mut words = [0u64; 64];
-    // SAFETY: flavor 4 writes a rusage_info_v4, far shorter than 64 words.
-    let status = unsafe { proc_pid_rusage(std::process::id() as i32, 4, words.as_mut_ptr()) };
-    assert_eq!(status, 0, "proc_pid_rusage failed");
-    words
-}
-
-fn footprint_mb() -> f64 {
-    rusage()[9] as f64 / 1_048_576.0
-}
-
-/// Milliseconds since the kernel started this process.
-fn ms_since_process_start() -> f64 {
-    let mut timebase = [0u32; 2];
-    // SAFETY: writes a mach_timebase_info_data_t, two u32s.
-    assert_eq!(unsafe { mach_timebase_info(&mut timebase) }, 0);
-    // SAFETY: no preconditions.
-    let ticks = unsafe { mach_absolute_time() }.saturating_sub(rusage()[10]);
-    ticks as f64 * timebase[0] as f64 / timebase[1] as f64 / 1e6
-}
 
 fn row(index: usize, selected: usize) -> rui::Div {
     row_with(index, index == selected)
@@ -250,9 +266,7 @@ impl Harness {
         mut root: impl Element,
         viewport: Size,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // The native runner drains a pool per event; without one, Metal's autoreleased
-        // objects pile up for the whole run.
-        objc2::rc::autoreleasepool(|_| self.draw(&mut root, viewport))
+        autoreleasepool(|| self.draw(&mut root, viewport))
     }
 
     /// A frame of `context`'s views: rebuilds only what was notified.
@@ -263,7 +277,7 @@ impl Harness {
         build: &mut impl FnMut(&mut AppContext) -> E,
         viewport: Size,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        objc2::rc::autoreleasepool(|_| {
+        autoreleasepool(|| {
             FramePipeline::build_frame_retained(
                 context,
                 root,
@@ -287,7 +301,7 @@ impl Harness {
         gpu_time::set_frame(gpu_time::redraw_tag(tag));
         let viewport = self.viewport;
         for _ in 0..count {
-            objc2::rc::autoreleasepool(|_| {
+            autoreleasepool(|| {
                 self.renderer
                     .render_offscreen(&self.scene, viewport, SCALE_FACTOR)
             })?;
@@ -344,146 +358,6 @@ impl Harness {
     }
 }
 
-fn percentile(values: &mut [f64], fraction: f64) -> f64 {
-    values.sort_by(f64::total_cmp);
-    values[((values.len() - 1) as f64 * fraction).round() as usize]
-}
-
-/// Runs `frame(harness, turn)` after warm-up and prints the per-frame costs.
-/// In serial wgpu mode, completion time is measured separately from submission.
-fn measure(
-    case: &str,
-    harness: &mut Harness,
-    mut frame: impl FnMut(&mut Harness, usize) -> Result<(), Box<dyn std::error::Error>>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let samples = gpu_time::sample_count();
-    let warmup = gpu_time::WARMUP_FRAMES;
-    // `COMPARE_GPU_REDRAWS` redraws each frame outside its timing (see `gpu_time`).
-    let redraws = gpu_time::redraws();
-    let serial = harness.renderer.is_serial_wgpu();
-    if serial && redraws > 0 {
-        return Err("COMPARE_WGPU_SERIAL and COMPARE_GPU_REDRAWS cannot be combined".into());
-    }
-    gpu_time::install();
-    gpu_time::take();
-    let mut cold = (0.0, 0.0);
-    for turn in 0..warmup {
-        gpu_time::set_frame(turn);
-        let (i0, t0) = (rusage()[31], Instant::now());
-        frame(harness, turn)?;
-        if turn == 0 {
-            // The first frame: shaping and rasterizing from empty caches (the font
-            // set loads in `Harness::new`, unless the case names a family outside it).
-            cold = (
-                rusage()[31].saturating_sub(i0) as f64 / 1e6,
-                t0.elapsed().as_secs_f64() * 1e3,
-            );
-        }
-        harness.renderer.wait_for_serial_frame()?;
-        if redraws > 0 {
-            harness.redraw(turn, redraws)?;
-        }
-    }
-    if serial {
-        gpu_time::take();
-    }
-    let (mut ms, mut instructions, mut allocations) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut draw_calls, mut instances) = (Vec::new(), Vec::new());
-    let mut completion_ms = Vec::new();
-    for turn in warmup..warmup + samples {
-        gpu_time::set_frame(turn);
-        let (i0, a0) = (rusage()[31], ALLOCATIONS.load(Ordering::Relaxed));
-        let t0 = Instant::now();
-        frame(harness, turn)?;
-        ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        instructions.push(rusage()[31].saturating_sub(i0) as f64 / 1e6);
-        allocations.push(ALLOCATIONS.load(Ordering::Relaxed).saturating_sub(a0) as f64);
-        if serial {
-            harness.renderer.wait_for_serial_frame()?;
-            completion_ms.push(t0.elapsed().as_secs_f64() * 1e3);
-        }
-        let (calls, drawn) = harness.renderer.last_frame_stats();
-        draw_calls.push(f64::from(calls));
-        instances.push(f64::from(drawn));
-        if redraws > 0 {
-            harness.redraw(turn, redraws)?;
-        }
-    }
-    gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
-    let footprint = footprint_mb();
-    std::thread::sleep(GPU_SETTLE);
-    let tagged = gpu_time::take_tagged();
-    let mut gpu_ms = if harness.renderer.one_buffer_per_frame() {
-        gpu_time::steady_samples(&tagged, warmup, samples)
-            .map_err(|err| format!("{case}: {err}"))?
-    } else {
-        // wgpu commits several command buffers a frame, as egui's side does: a
-        // frame's GPU time is what its buffers add together.
-        summed_per_tag(&tagged, warmup..warmup + samples)
-            .ok_or_else(|| format!("{case}: a sampled frame completed no command buffer"))?
-    };
-    let gpu_frames = gpu_ms.len();
-    let queue = if serial {
-        format!(
-            " gpu_queue=single completion_ms_p50={:.3} completion_ms_p95={:.3}",
-            percentile(&mut completion_ms, 0.5),
-            percentile(&mut completion_ms, 0.95),
-        )
-    } else {
-        String::new()
-    };
-    let saturated = if redraws > 0 {
-        let mut saturated = if harness.renderer.one_buffer_per_frame() {
-            gpu_time::steady_redraws(&tagged, warmup, samples, redraws)
-                .map_err(|err| format!("{case}: {err}"))?
-        } else {
-            // Each redraw commits several buffers too: a redraw's time is the mean
-            // of what all of a frame's redraw buffers add.
-            let tags = (warmup..warmup + samples).map(gpu_time::redraw_tag);
-            summed_per_tag(&tagged, tags)
-                .ok_or_else(|| format!("{case}: a sampled frame completed no redraw"))?
-                .into_iter()
-                .map(|total| total / redraws as f64)
-                .collect()
-        };
-        format!(
-            " gpu_saturated_ms_p50={:.3}",
-            percentile(&mut saturated, 0.5)
-        )
-    } else {
-        String::new()
-    };
-    println!(
-        "rui {case} cold_instructions_m={:.2} cold_ms={:.3} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} footprint_mb={footprint:.1} draw_calls={:.0} instances={:.0} gpu_ms_p50={:.3} gpu_ms_p95={:.3} gpu_windows=1 gpu_frames={gpu_frames}{saturated}{queue}",
-        cold.0,
-        cold.1,
-        percentile(&mut instructions, 0.5),
-        percentile(&mut ms, 0.5),
-        percentile(&mut ms, 0.95),
-        percentile(&mut allocations, 0.5),
-        percentile(&mut draw_calls, 0.5),
-        percentile(&mut instances, 0.5),
-        percentile(&mut gpu_ms, 0.5),
-        percentile(&mut gpu_ms, 0.95),
-    );
-    Ok(())
-}
-
-/// GPU busy time for each tag in `tags`, summed over the command buffers tagged
-/// with it; `None` when a tag has none.
-fn summed_per_tag(
-    tagged: &[(usize, f64)],
-    tags: impl IntoIterator<Item = usize>,
-) -> Option<Vec<f64>> {
-    tags.into_iter()
-        .map(|tag| {
-            let mut buffers = tagged.iter().filter(|&&(t, _)| t == tag).peekable();
-            buffers.peek()?;
-            Some(buffers.map(|&(_, busy)| busy).sum())
-        })
-        .collect()
-}
-
 fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
     let viewport = Size::new(VIEWPORT.0, VIEWPORT.1);
     let resized = |turn: usize| {
@@ -501,7 +375,7 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
         // that frame, `renderer_wait_ms` what the wait still took after it, and
         // `render_ms` the first render, glyph rasterization and atlas included.
         "startup" => {
-            let to_fixture = ms_since_process_start();
+            let to_fixture = process_counters::ms_since_process_start();
             let t0 = Instant::now();
             let pending = BenchRenderer::spawn()?;
             let (mut taffy, mut nodes, mut scene) =
@@ -519,16 +393,15 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             let laid_out = Instant::now();
             let mut renderer = pending.wait()?;
             let renderer_wait = laid_out.elapsed().as_secs_f64() * 1e3;
-            objc2::rc::autoreleasepool(|_| {
-                renderer.render_offscreen(&scene, viewport, SCALE_FACTOR)
-            })?;
+            autoreleasepool(|| renderer.render_offscreen(&scene, viewport, SCALE_FACTOR))?;
             let first_frame = t0.elapsed().as_secs_f64() * 1e3;
             let layout = (laid_out - t0).as_secs_f64() * 1e3;
             let render = first_frame - layout - renderer_wait;
             println!(
-                "rui startup process_to_fixture_ms={to_fixture:.1} first_frame_ms={first_frame:.1} process_to_first_frame_ms={:.1} footprint_mb={:.1} layout_ms={layout:.1} renderer_wait_ms={renderer_wait:.1} render_ms={render:.1}",
-                ms_since_process_start(),
-                footprint_mb()
+                "rui startup process_to_fixture_ms={to_fixture:.1} first_frame_ms={first_frame:.1} process_to_first_frame_ms={:.1} {}={:.1} layout_ms={layout:.1} renderer_wait_ms={renderer_wait:.1} render_ms={render:.1}",
+                process_counters::ms_since_process_start(),
+                process_counters::MEMORY_LABEL,
+                process_counters::memory_mb()
             );
         }
         "list_full" => {
@@ -748,6 +621,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("{}", CASES.join("\n"));
         return Ok(());
     }
+    // Before any thread starts, so the instruction counter covers them all.
+    process_counters::start();
     let named: Vec<String> = std::env::args()
         .skip(1)
         .filter(|arg| !arg.starts_with("--"))
