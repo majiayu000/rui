@@ -1,6 +1,6 @@
 # ADR 0003: Hot reload: subsecond hot patching of `View::render`
 
-Status: proposed (prototype). Date: 2026-11-26. Base: `main` at 29544b1.
+Status: accepted. Date: 2026-11-26, verified 2026-12-02 on `main` at a27373b.
 
 ## Context
 
@@ -83,7 +83,7 @@ CLI install) and behind an off-by-default feature, not on rui's API or on
 release builds. B's dylib duplication fights rui's statics and its boxed
 closures; C does not reload code.
 
-## Prototype (this change)
+## Implementation
 
 - `Cargo.toml`: feature `hot-reload` (off by default).
 - `src/core/app.rs`: `RuntimeView::render` calls
@@ -100,21 +100,38 @@ Try it (macOS, Metal):
 
 ```bash
 cargo install dioxus-cli@0.7.10 --locked
-dx serve --hotpatch --example counter --features hot-reload
+dx serve --hot-patch --platform macos --example counter --features hot-reload
 ```
 
 Then change, say, the `Counter` title text or a color in
-`examples/counter.rs`, save, and click `+` before and after: the window shows
-the new code and the count is kept. Without dx running, the feature does
-nothing beyond one `HotFn` lookup per view render (verified: the counter runs
-and logs `cannot reach the dx devserver` when pointed at a closed port).
+`examples/counter.rs` and save: the window shows the new code and the count is
+kept. Without dx running, the feature does nothing beyond one `HotFn` lookup
+per view render (the counter runs and logs `cannot reach the dx devserver`
+when pointed at a closed port). Without the feature, none of the dependencies
+are built (`cargo tree -i subsecond` finds nothing).
+
+## Verification (2026-12-02)
+
+macOS, dx 0.7.10 (`~/.cargo/bin/dx`; `/opt/homebrew/bin/dx` may be Deno's),
+`dx serve --hot-patch --platform macos --example <probe> --features hot-reload`.
+The probe view counts up once a second from a spawned task and logs its title,
+count and pid on every render.
+
+- First build of the fat binary: 63 s (207 s for `counter` with a cold
+  `target/dx`). The app connects to `ws://127.0.0.1:8080/_dioxus`.
+- Edit the title string in `render`, save: dx reports "Hot-patching ... took
+  3890ms", rui logs `hot-reload: patch applied`, and the next render shows the
+  new title with the count going on from 33 (it was 33 before the patch), same
+  pid. No restart.
+- Second edit, structural: change the background color and add a child text
+  element. Patched in 2.8 s; the new child renders, count kept, same pid.
+
+Before and after window screenshots were not taken: the session had no macOS
+Screen Recording permission (`screencapture` fails with "could not create image
+from window"), so the evidence is the devserver and app log above.
 
 ## What does not work yet
 
-- Not verified end to end: in the session that wrote this the `dx` install was
-  not allowed, so the patch path (devserver → jump table → re-render) has not
-  run. The exact `dx serve` flags for a non-Dioxus `[[example]]` on macOS
-  (`--example`, whether it needs `--platform`) are unconfirmed.
 - Edits outside the tip crate (rui itself, other workspace crates) are not
   patched; dx falls back to a full rebuild and restart.
 - Adding, removing or retyping fields of a view struct is unsound for the live
@@ -132,6 +149,5 @@ and logs `cannot reach the dx devserver` when pointed at a closed port).
 
 - No public API changes; one optional feature and its dependencies.
 - Release builds and builds without the feature are unchanged.
-- When the prototype is confirmed end to end, the roadmap entry moves from
-  "Not scheduled" to done, with the limits above documented in
-  `docs/getting-started.md`.
+- The roadmap lists hot reload as done behind the feature, and
+  `docs/getting-started.md` says how to use it and what it does not patch.

@@ -101,8 +101,8 @@ These share one data model and should be designed together.
 
 ### Later
 
-Hot reload: prototype behind the `hot-reload` feature, see
-`docs/adr/0003-hot-reload.md`. Not scheduled: inspector, container queries, accesskit, momentum
+Hot reload: done behind the opt-in `hot-reload` feature (`dx serve
+--hot-patch`), verified on macOS; see `docs/adr/0003-hot-reload.md`. Not scheduled: inspector, container queries, accesskit, momentum
 scrolling, and a wgpu backend for other platforms.
 
 ## Order
