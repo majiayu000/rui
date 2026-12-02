@@ -29,7 +29,7 @@ RUI is an early-stage, pre-1.0 framework. APIs, component behavior, and renderer
 
 ## Quick Start
 
-### Build your own macOS app
+### Build your own desktop app
 
 Start with a Rust binary project:
 
@@ -38,18 +38,30 @@ cargo new rui-hello
 cd rui-hello
 ```
 
-Add the `ruikit` package to `Cargo.toml`:
+On macOS, add the `ruikit` package to `Cargo.toml`:
 
 ```toml
 [dependencies]
 ruikit = "0.3.0-rc.1"
 ```
 
+On Linux or Windows, enable the experimental `winit` runner instead:
+
+```toml
+[dependencies]
+ruikit = { version = "0.3.0-rc.1", default-features = false, features = ["winit"] }
+```
+
+The Linux runner needs a graphical session and a Vulkan driver. On Debian or
+Ubuntu, the X11 runner also uses the `libxkbcommon-x11-0`, `libxcursor1`,
+`libxrandr2`, and `libxi6` packages. On Windows, use a driver with DX12 or Vulkan
+support.
+
 The package is called `ruikit` because the `rui` name on crates.io belongs to
 another project; your code still writes `use rui::prelude::*`. To follow `main`
-instead, use `ruikit = { git = "https://github.com/majiayu000/rui" }`.
+with the macOS defaults, use `ruikit = { git = "https://github.com/majiayu000/rui" }`.
 
-Replace `src/main.rs` with:
+Use the same `src/main.rs` on all three platforms:
 
 ```rust
 use rui::prelude::*;
@@ -94,7 +106,8 @@ Continue with the [examples guide](docs/EXAMPLES.md) for component demos and the
 ### First-run questions
 
 - **`no example target named hello_world`?** Run the example command inside the cloned RUI repository. In your own project, use `cargo run` for `src/main.rs`.
-- **Can this run on Linux, Windows, or in a headless job?** Experimentally: `cargo run --example hello_world --no-default-features --features winit` uses the winit runner and the wgpu backend (Vulkan or DX12). The same command on macOS runs it on Metal through winit, for testing the runner. CI opens `hello_world` and `counter` this way on Linux under Xvfb and lavapipe, clicks, presses keys and resizes them with xdotool, and compares screenshots of the windows with `tests/linux_window/` (`scripts/linux_window_pixels.sh`; `RUI_PIXELS_UPDATE=1` rewrites the references). It also reads `interaction_acceptance`'s accessibility tree back over AT-SPI on Linux under X11 and Wayland (`scripts/linux_atspi_tree.sh`, `scripts/wayland_atspi_tree.sh`) and through UI Automation on Windows (`scripts/windows_uia_tree.ps1`), focusing a field, setting its text and pressing buttons the way a screen reader does. On X11, winit loads `libxkbcommon-x11` and the Xcursor, Xrandr and Xi libraries at runtime.
+- **How do I try a repository example with winit?** Run `cargo run --example hello_world --no-default-features --features winit` from the RUI checkout. This opens a window through wgpu. CI on Linux provides a virtual display and compares the output using [the X11 window test](scripts/linux_window_pixels.sh). The [X11](scripts/linux_atspi_tree.sh), [Wayland](scripts/wayland_atspi_tree.sh), and [Windows](scripts/windows_uia_tree.ps1) accessibility tests drive native controls through the OS.
+- **Can I test state without a display?** The [state and events guide](docs/getting-started.md#check-the-update-path) shows how to exercise callbacks and accessibility output in a headless test. Running `App::run` or `App::run_view` requires a window backend and a display session.
 - **Does a successful compile prove the UI works?** It checks types and dependencies. Inspect the actual window and interactions separately; [status and limitations](#status-and-limitations) explains the current scope.
 
 ## Examples

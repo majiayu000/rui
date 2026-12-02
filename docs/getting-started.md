@@ -1,8 +1,9 @@
 # Getting started with state and events
 
-RUI currently runs native windows on macOS with Metal. Use Rust 1.88 or later
-and a local desktop session to try the UI. Headless tests can exercise state and
-event routing without opening a window; they do not verify native rendering.
+Use Rust 1.88 or later and a desktop session. The default backend opens native
+windows on macOS with Metal. Linux and Windows use the experimental winit
+backend. Headless tests can exercise state and event routing without opening a
+window.
 
 ## Run the counter
 
@@ -14,22 +15,20 @@ cd rui
 cargo run --example counter
 ```
 
-Click `+` and `-`; the number should change on the following frame. The complete
+On Linux or Windows, run
+`cargo run --example counter --no-default-features --features winit` from the
+same checkout.
+
+Click `+` and `-` to change the number on the following frame. The complete
 [counter example](../examples/counter.rs) keeps its count as an ordinary `i32`.
 It does not need shared cells or a notifier for each button.
 
 ## Build your own view
 
-Create a binary project with `cargo new my-counter`. In its `Cargo.toml`, add the
-`ruikit` package (code imports it as `rui`):
-
-```toml
-[dependencies]
-ruikit = "0.3.0-rc.1"
-```
-
-This is the same version as the README and includes the listener APIs below.
-Replace `src/main.rs` with this complete program and run `cargo run`:
+Create a binary project with `cargo new my-counter` and use the
+[dependency entry for your platform](../README.md#build-your-own-desktop-app).
+The `ruikit` package is imported as `rui`. Replace `src/main.rs` with this
+program and run `cargo run`:
 
 ```rust
 use rui::prelude::*;
