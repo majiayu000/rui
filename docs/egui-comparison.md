@@ -67,9 +67,12 @@ each row. Layout and rasterization may still differ across the engines.
 Five interleaved processes per renderer on 2026-12-02, 60 sampled frames per
 process. Each cell is the median of the five corresponding run statistics.
 RUI used wgpu 29.0.4 and egui 0.37.0 used wgpu 30.0.1.
-The RUI baseline is `a27373b`. The optimization snapshot `c3acd5b`
-includes the layout and renderer changes from #393 and #394. All three were
-measured with the single-frame protocol and matching row styles.
+The RUI baseline is `a27373b`. The public optimization snapshot
+[`c66605a`](https://github.com/majiayu000/rui/commit/c66605af911c8141be89473f5aa67e3a49faf1d9)
+has the same source tree as the measured build. It includes the layout and
+renderer changes from #393 and #394. All three were measured with the
+single-frame protocol and matching row styles. See the
+[reproduction steps and per-run results](https://github.com/majiayu000/rui/tree/992d8d7ee0b89b51d68aecfb0bd5d9d4b91cc8f0/benchmarks/parity_evidence).
 
 | Case | Build | CPU instructions (M) | CPU submission p95 (ms) | GPU p50 (ms) | Completion p95 (ms) |
 |---|---|---:|---:|---:|---:|
