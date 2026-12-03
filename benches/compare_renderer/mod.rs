@@ -1,10 +1,14 @@
 //! The renderer the comparison cases draw with: Metal, or with the `wgpu` feature and
-//! `RUI_COMPARE_BACKEND=wgpu`, RUI's wgpu backend (on Metal underneath).
+//! `RUI_COMPARE_BACKEND=wgpu`, RUI's wgpu backend (on Metal underneath on macOS, on
+//! Vulkan on Linux).
 use rui::Size;
+#[cfg(all(target_os = "macos", feature = "metal"))]
+use rui::renderer::RendererResourceLimits;
+#[cfg(all(target_os = "macos", feature = "metal"))]
 use rui::renderer::metal::{MetalRenderer, PendingMetalRenderer};
 #[cfg(feature = "wgpu")]
 use rui::renderer::wgpu::WgpuRenderer;
-use rui::renderer::{RendererError, RendererResourceLimits, Scene};
+use rui::renderer::{RendererError, Scene};
 #[cfg(feature = "wgpu")]
 use std::collections::VecDeque;
 
@@ -13,9 +17,14 @@ use std::collections::VecDeque;
 #[cfg(feature = "wgpu")]
 const MAX_FRAMES_IN_FLIGHT: usize = 3;
 
+/// Without Metal, the wgpu backend is the only one.
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const NO_METAL: &str = "Metal is macOS only: set RUI_COMPARE_BACKEND=wgpu";
+
 /// The renderer every case draws with, picked by `RUI_COMPARE_BACKEND`.
 #[allow(clippy::large_enum_variant)] // one per process
 pub enum BenchRenderer {
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     Metal(MetalRenderer),
     #[cfg(feature = "wgpu")]
     Wgpu {
@@ -32,6 +41,7 @@ pub enum BenchRenderer {
 
 /// A renderer being created on another thread.
 pub enum PendingBenchRenderer {
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     Metal(PendingMetalRenderer),
     #[cfg(feature = "wgpu")]
     Wgpu(std::thread::JoinHandle<Result<WgpuRenderer, RendererError>>),
@@ -40,6 +50,7 @@ pub enum PendingBenchRenderer {
 impl PendingBenchRenderer {
     pub fn wait(self) -> Result<BenchRenderer, Box<dyn std::error::Error>> {
         Ok(match self {
+            #[cfg(all(target_os = "macos", feature = "metal"))]
             Self::Metal(pending) => BenchRenderer::Metal(pending.wait()?),
             #[cfg(feature = "wgpu")]
             Self::Wgpu(handle) => BenchRenderer::wgpu(
@@ -60,6 +71,21 @@ fn wgpu_requested() -> Result<bool, Box<dyn std::error::Error>> {
     }
 }
 
+#[cfg(feature = "wgpu")]
+impl Drop for BenchRenderer {
+    /// Lets the frames in flight finish first, so dropping the device does not time
+    /// out waiting for them, as it does under valgrind.
+    fn drop(&mut self) {
+        #[allow(irrefutable_let_patterns)] // wgpu is the only backend off macOS
+        if let Self::Wgpu { renderer, .. } = self {
+            let _ = renderer.device().poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            });
+        }
+    }
+}
+
 impl BenchRenderer {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
         #[cfg(feature = "wgpu")]
@@ -67,11 +93,19 @@ impl BenchRenderer {
             return Ok(Self::wgpu(WgpuRenderer::new()?));
         }
         wgpu_requested()?;
-        Ok(Self::Metal(MetalRenderer::new()?))
+        Self::metal()
     }
 
     #[cfg(feature = "wgpu")]
     fn wgpu(renderer: WgpuRenderer) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let device = renderer.diagnostics().device;
+            eprintln!(
+                "compare_frame backend={} device={:?}",
+                device.backend, device.device_name
+            );
+        }
         Self::Wgpu {
             renderer,
             textures: Vec::new(),
@@ -89,9 +123,19 @@ impl BenchRenderer {
             )));
         }
         debug_assert!(!wgpu, "wgpu_requested refuses wgpu without the feature");
-        Ok(PendingBenchRenderer::Metal(MetalRenderer::spawn(
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        return Ok(PendingBenchRenderer::Metal(MetalRenderer::spawn(
             RendererResourceLimits::default(),
-        )))
+        )));
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        Err(NO_METAL.into())
+    }
+
+    fn metal() -> Result<Self, Box<dyn std::error::Error>> {
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        return Ok(Self::Metal(MetalRenderer::new()?));
+        #[cfg(not(all(target_os = "macos", feature = "metal")))]
+        Err(NO_METAL.into())
     }
 
     pub fn render_offscreen(
@@ -101,6 +145,7 @@ impl BenchRenderer {
         scale_factor: f32,
     ) -> Result<(), RendererError> {
         match self {
+            #[cfg(all(target_os = "macos", feature = "metal"))]
             Self::Metal(renderer) => renderer.render_offscreen(scene, viewport, scale_factor),
             #[cfg(feature = "wgpu")]
             Self::Wgpu {
@@ -162,11 +207,12 @@ impl BenchRenderer {
     }
 
     pub fn is_serial_wgpu(&self) -> bool {
-        #[cfg(feature = "wgpu")]
-        if let Self::Wgpu { serial, .. } = self {
-            return *serial;
+        match self {
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::Metal(_) => false,
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu { serial, .. } => *serial,
         }
-        false
     }
 
     /// With one frame in flight, waiting for the queue needs no synthetic submission.
@@ -193,6 +239,7 @@ impl BenchRenderer {
         scale_factor: f32,
     ) -> Result<Vec<u8>, RendererError> {
         match self {
+            #[cfg(all(target_os = "macos", feature = "metal"))]
             Self::Metal(renderer) => {
                 renderer.capture_frame_pixels_at_scale(scene, viewport, scale_factor)
             }
@@ -204,13 +251,18 @@ impl BenchRenderer {
     }
 
     /// Whether each frame commits exactly one command buffer, as Metal's does.
+    #[cfg(target_os = "macos")]
     pub fn one_buffer_per_frame(&self) -> bool {
-        matches!(self, Self::Metal(_))
+        #[cfg(feature = "metal")]
+        return matches!(self, Self::Metal(_));
+        #[cfg(not(feature = "metal"))]
+        false
     }
 
     /// Draw calls and instances of the last frame.
     pub fn last_frame_stats(&self) -> (u32, u32) {
         match self {
+            #[cfg(all(target_os = "macos", feature = "metal"))]
             Self::Metal(renderer) => {
                 let stats = renderer.last_frame_stats();
                 (stats.draw_calls, stats.instances)
