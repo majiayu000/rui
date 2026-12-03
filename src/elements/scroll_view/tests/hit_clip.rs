@@ -8,6 +8,21 @@ use std::rc::Rc;
 use taffy::TaffyTree;
 
 #[test]
+fn scroll_view_counts_content_beyond_a_stretched_child() {
+    let viewport = Size::new(140.0, 80.0);
+    let content = crate::elements::div()
+        .w_full()
+        .flex_col()
+        .child(crate::elements::div().h(200.0).flex_shrink(0.0));
+    let mut scrollable = scroll_view().size(viewport).child(content);
+    paint_for_accessibility_state(&mut scrollable, viewport);
+
+    assert_eq!(scrollable.state.max_scroll_y(), 120.0);
+    scrollable.state.scroll_by(0.0, 60.0);
+    assert_eq!(scrollable.state.offset_y, 60.0);
+}
+
+#[test]
 fn scroll_view_preserves_nested_hit_origin_after_scroll() {
     let field_id = ElementId::new();
     let mut scrollable = scroll_view()
