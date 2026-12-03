@@ -2,7 +2,8 @@
 //! `benches/compare_frame.rs`, whose fixtures these match: same content and sizes, a
 //! 1440x900 window at scale 2, 14 px Arial text. Each frame changes one thing, runs
 //! egui, tessellates, uploads and draws through `egui_wgpu::Renderer` into an
-//! offscreen texture, and submits without waiting for the GPU.
+//! offscreen texture, and submits without waiting for the GPU. With
+//! `COMPARE_WGPU_SERIAL=1`, it also waits for completion between frames.
 //!
 //! `cargo run --release -- <case>...` runs the named cases, `--list` lists them.
 //! Instructions are the whole process's retired instructions; allocations are counted
@@ -36,9 +37,7 @@ const CASES: [&str; 9] = [
     "paths",
     "paths_icons",
 ];
-const WARMUP: usize = 10;
 const GPU_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
-const SAMPLES: usize = 60;
 const VIEWPORT: (f32, f32) = (1440.0, 900.0);
 const SCALE_FACTOR: f32 = 2.0;
 const LIST_ROWS: usize = 2_000;
@@ -351,6 +350,16 @@ impl Harness {
         // Retire finished work without waiting, as a window's present does.
         let _ = self.device.poll(wgpu::PollType::Poll);
     }
+
+    fn save_png(&self, case: &str) -> Result<(), Box<dyn std::error::Error>> {
+        capture::save_png_if_asked(
+            case,
+            &self.device,
+            &self.queue,
+            &self.texture,
+            (self.texture.width(), self.texture.height()),
+        )
+    }
 }
 
 /// A context whose fonts are `faces`, tried in order.
@@ -376,15 +385,32 @@ fn context(faces: &[Face]) -> egui::Context {
     ctx
 }
 
-fn measure(case: &str, harness: &mut Harness, mut frame: impl FnMut(&mut Harness, usize)) {
-    gpu_time::install();
-    for turn in 0..WARMUP {
-        frame(harness, turn);
+fn measure(
+    case: &str,
+    harness: &mut Harness,
+    mut frame: impl FnMut(&mut Harness, usize),
+) -> Result<(), Box<dyn std::error::Error>> {
+    let serial = std::env::var("COMPARE_WGPU_SERIAL").as_deref() == Ok("1");
+    if serial && gpu_time::redraws() > 0 {
+        return Err("COMPARE_WGPU_SERIAL and COMPARE_GPU_REDRAWS cannot be combined".into());
     }
-    std::thread::sleep(GPU_SETTLE);
+    let warmup = gpu_time::WARMUP_FRAMES;
+    let samples = gpu_time::sample_count();
+    gpu_time::install();
+    gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
+    for turn in 0..warmup {
+        frame(harness, turn);
+        if serial {
+            harness.device.poll(wgpu::PollType::wait_indefinitely())?;
+        }
+    }
+    if !serial {
+        std::thread::sleep(GPU_SETTLE);
+    }
     gpu_time::take();
     let (mut ms, mut instructions, mut allocations) = (Vec::new(), Vec::new(), Vec::new());
-    for turn in WARMUP..WARMUP + SAMPLES {
+    let mut completion_ms = Vec::new();
+    for turn in warmup..warmup + samples {
         gpu_time::set_frame(turn);
         let (i0, a0) = (rusage()[31], ALLOCATIONS.load(Ordering::Relaxed));
         let t0 = Instant::now();
@@ -392,25 +418,47 @@ fn measure(case: &str, harness: &mut Harness, mut frame: impl FnMut(&mut Harness
         ms.push(t0.elapsed().as_secs_f64() * 1e3);
         instructions.push(rusage()[31].saturating_sub(i0) as f64 / 1e6);
         allocations.push(ALLOCATIONS.load(Ordering::Relaxed).saturating_sub(a0) as f64);
+        if serial {
+            harness.device.poll(wgpu::PollType::wait_indefinitely())?;
+            completion_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
+    gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
     let footprint = footprint_mb();
     std::thread::sleep(GPU_SETTLE);
     // wgpu commits several command buffers a frame: a frame's GPU time is the busy
     // time the buffers committed in it add together.
-    let (gpu_p50, gpu_p95) = match gpu_time::take_frames(WARMUP..WARMUP + SAMPLES) {
-        Some(mut gpu_ms) => (percentile(&mut gpu_ms, 0.5), percentile(&mut gpu_ms, 0.95)),
+    let (gpu_p50, gpu_p95, gpu_frames) = match gpu_time::take_frames(warmup..warmup + samples) {
+        Some(mut gpu_ms) => (
+            percentile(&mut gpu_ms, 0.5),
+            percentile(&mut gpu_ms, 0.95),
+            gpu_ms.len(),
+        ),
+        None if serial => {
+            return Err(format!("{case}: a sampled frame completed no command buffer").into());
+        }
         None => {
             eprintln!("egui {case}: a frame completed no command buffer; GPU time not reported");
-            (f64::NAN, f64::NAN)
+            (f64::NAN, f64::NAN, 0)
         }
     };
+    let queue = if serial {
+        format!(
+            " gpu_queue=single completion_ms_p50={:.3} completion_ms_p95={:.3}",
+            percentile(&mut completion_ms, 0.5),
+            percentile(&mut completion_ms, 0.95),
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "egui {case} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} footprint_mb={footprint:.1} gpu_ms_p50={gpu_p50:.3} gpu_ms_p95={gpu_p95:.3}",
+        "egui {case} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} footprint_mb={footprint:.1} gpu_ms_p50={gpu_p50:.3} gpu_ms_p95={gpu_p95:.3} gpu_frames={gpu_frames}{queue}",
         percentile(&mut instructions, 0.5),
         percentile(&mut ms, 0.5),
         percentile(&mut ms, 0.95),
         percentile(&mut allocations, 0.5),
     );
+    Ok(())
 }
 
 fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -431,7 +479,8 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             let mut harness = Harness::new()?;
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(|ui| list(ui, turn % LIST_ROWS));
-            });
+            })?;
+            harness.save_png(case)?;
         }
         "list_virtual_1k" | "list_virtual_100k" => {
             let count = if case == "list_virtual_1k" {
@@ -443,7 +492,7 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             measure(case, &mut harness, |harness, turn| {
                 let selected = count / 2 + turn % VISIBLE_ROWS;
                 harness.frame(|ui| virtual_rows(ui, count, selected));
-            });
+            })?;
         }
         // `text_complex` is `text_paragraphs` in seven scripts and emoji.
         "text_paragraphs" | "text_complex" => {
@@ -455,23 +504,14 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             let mut harness = Harness::with_fonts(fonts)?;
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(|ui| paragraphs(ui, turn, content));
-            });
-            capture::save_png_if_asked(
-                case,
-                &harness.device,
-                &harness.queue,
-                &harness.texture,
-                (
-                    (VIEWPORT.0 * SCALE_FACTOR) as u32,
-                    (VIEWPORT.1 * SCALE_FACTOR) as u32,
-                ),
-            )?;
+            })?;
+            harness.save_png(case)?;
         }
         "quad_grid" => {
             let mut harness = Harness::new()?;
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(|ui| quad_grid(ui, turn % (GRID.0 * GRID.1)));
-            });
+            })?;
         }
         "paths" => {
             let mut harness = Harness::new()?;
@@ -480,7 +520,7 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             paths::save_png(&harness, case)?;
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(|ui| scene.paint(ui, turn));
-            });
+            })?;
         }
         "paths_icons" => {
             let mut harness = Harness::new()?;
@@ -489,7 +529,7 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             paths::save_png(&harness, case)?;
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(|ui| scene.paint(ui, turn));
-            });
+            })?;
         }
         _ => return Err(format!("unknown case {case}; cases: {}", CASES.join(" ")).into()),
     }

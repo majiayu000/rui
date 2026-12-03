@@ -32,8 +32,67 @@ egui at its cheapest, so its row numbers are a lower bound for egui.
 
 Instructions are the whole process's, allocations are counted by each binary's
 allocator, and GPU time comes from `benchmarks/gpui_compare/gpu_time.rs` on both
-sides. wgpu commits several command buffers a frame, the same number every frame, so
-egui's frame GPU time is their sum.
+sides. The Metal hook attributes each command buffer to the frame that submitted
+it and counts overlapping busy intervals once.
+
+## Single-frame wgpu comparison
+
+Use this mode to compare the two wgpu renderers with the same number of frames in
+flight. Each submits the full frame and waits for the queue before building the
+next frame. RUI skips the extra empty submission it uses as a fence in its
+default pipelined wgpu benchmark. egui's default benchmark polls without an
+in-flight limit. Use the same `COMPARE_SAMPLES` on both sides (60 by default).
+Both warm up with 10 frames. The serial mode excludes saturated redraws and
+does not apply to startup or native Metal.
+
+```sh
+COMPARE_WGPU_SERIAL=1 RUI_COMPARE_BACKEND=wgpu \
+  cargo bench --locked --features wgpu --bench compare_frame -- list_full
+COMPARE_WGPU_SERIAL=1 \
+  cargo run --locked --release --manifest-path benchmarks/egui_compare/Cargo.toml -- list_full
+```
+
+`ms_p50` and `ms_p95` measure the CPU build through submission without the final
+blocking wait. `completion_ms_p50` and `completion_ms_p95` include the CPU work,
+submission, and device poll until completion. Poll scheduling influences these
+values. `gpu_ms_p50` and `gpu_ms_p95` measure Metal busy time, and `gpu_frames`
+reports the number of captured frames. This is an offscreen run. For a visual
+check, use `RUI_COMPARE_PNG` or `EGUI_COMPARE_PNG` with an existing directory.
+Set `COMPARE_SAMPLES=20` on both to keep selected row 29 visible in the final
+`list_full` frame. The row fixtures use white Arial text centered vertically in
+each row. Layout and rasterization may still differ across the engines.
+
+### Apple M2 Max, macOS 27.2.1
+
+Five interleaved processes per renderer on 2026-12-02, 60 sampled frames per
+process. Each cell is the median of the five corresponding run statistics.
+RUI used wgpu 29.0.4 and egui 0.37.0 used wgpu 30.0.1.
+The RUI baseline is `a27373b`. The public optimization snapshot
+[`c66605a`](https://github.com/majiayu000/rui/commit/c66605af911c8141be89473f5aa67e3a49faf1d9)
+has the same source tree as the measured build. It includes the layout and
+renderer changes from #393 and #394. All three were measured with the
+single-frame protocol and matching row styles. See the
+[reproduction steps and per-run results](https://github.com/majiayu000/rui/tree/992d8d7ee0b89b51d68aecfb0bd5d9d4b91cc8f0/benchmarks/parity_evidence).
+
+| Case | Build | CPU instructions (M) | CPU submission p95 (ms) | GPU p50 (ms) | Completion p95 (ms) |
+|---|---|---:|---:|---:|---:|
+| list_full | RUI baseline | 17.12 | 1.197 | 0.285 | 3.647 |
+| list_full | RUI snapshot | 14.49 | 1.131 | 0.284 | 3.400 |
+| list_full | egui | 14.65 | 1.404 | 0.321 | 2.872 |
+| list_virtual_100k | RUI baseline | 0.81 | 0.123 | 0.282 | 2.602 |
+| list_virtual_100k | RUI snapshot | 0.69 | 0.073 | 0.282 | 1.510 |
+| list_virtual_100k | egui | 0.91 | 0.130 | 0.309 | 1.084 |
+| quad_grid | RUI baseline | 7.08 | 0.696 | 0.526 | 3.320 |
+| quad_grid | RUI snapshot | 6.30 | 0.486 | 0.158 | 1.977 |
+| quad_grid | egui | 21.94 | 2.004 | 0.393 | 3.416 |
+
+The full-list GPU median ranged from 0.282 to 0.284 ms on the RUI snapshot and
+0.320 to 0.322 ms on egui. egui still had a lower median completion p95 for
+both list workloads. The completion measurement includes the backend's wait.
+Full-list captures at 2880×1800 showed the same selection and readable white
+labels on each renderer. The default and single-frame captures were byte
+identical within each renderer, and the two RUI builds produced identical
+captures. This data covers offscreen rendering on one GPU.
 
 ## Results (RUI `main` 29544b1, egui 0.37.0, 2026-11-26)
 

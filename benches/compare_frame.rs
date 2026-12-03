@@ -19,13 +19,13 @@
 //! With the `wgpu` feature and `RUI_COMPARE_BACKEND=wgpu`, every case draws through
 //! RUI's wgpu backend (on Metal underneath) instead, to measure what that backend
 //! costs against the Metal one on the same fixtures.
+use compare_renderer::BenchRenderer;
 use rui::core::entity::Entity;
 use rui::core::frame_pipeline::FramePipeline;
 use rui::elements::element::{Element, LayoutNodes};
 use rui::elements::{VirtualListHandle, virtual_list};
-use compare_renderer::BenchRenderer;
-use rui::renderer::text::TextMeasureCache;
 use rui::renderer::Scene;
+use rui::renderer::text::TextMeasureCache;
 use rui::{AppContext, Color, ElementId, Size, div, text};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -172,9 +172,10 @@ fn row_with(index: usize, selected: bool) -> rui::Div {
         .h(ROW_HEIGHT)
         .flex_row()
         .justify_between()
+        .items_center()
         .bg(background)
-        .child(text(format!("task {index}: fix the failing check")))
-        .child(text(format!("{} min", index % 60)))
+        .child(text(format!("task {index}: fix the failing check")).color(Color::WHITE))
+        .child(text(format!("{} min", index % 60)).color(Color::WHITE))
 }
 
 /// A row of `list_full_one_row`, kept in an entity.
@@ -347,8 +348,8 @@ fn percentile(values: &mut [f64], fraction: f64) -> f64 {
     values[((values.len() - 1) as f64 * fraction).round() as usize]
 }
 
-/// Runs `frame(harness, turn)` after warm-up and prints the per-frame costs. No frame
-/// waits for the GPU; GPU time is read from each frame's command buffer once done.
+/// Runs `frame(harness, turn)` after warm-up and prints the per-frame costs.
+/// In serial wgpu mode, completion time is measured separately from submission.
 fn measure(
     case: &str,
     harness: &mut Harness,
@@ -358,6 +359,10 @@ fn measure(
     let warmup = gpu_time::WARMUP_FRAMES;
     // `COMPARE_GPU_REDRAWS` redraws each frame outside its timing (see `gpu_time`).
     let redraws = gpu_time::redraws();
+    let serial = harness.renderer.is_serial_wgpu();
+    if serial && redraws > 0 {
+        return Err("COMPARE_WGPU_SERIAL and COMPARE_GPU_REDRAWS cannot be combined".into());
+    }
     gpu_time::install();
     gpu_time::take();
     let mut cold = (0.0, 0.0);
@@ -373,12 +378,17 @@ fn measure(
                 t0.elapsed().as_secs_f64() * 1e3,
             );
         }
+        harness.renderer.wait_for_serial_frame()?;
         if redraws > 0 {
             harness.redraw(turn, redraws)?;
         }
     }
+    if serial {
+        gpu_time::take();
+    }
     let (mut ms, mut instructions, mut allocations) = (Vec::new(), Vec::new(), Vec::new());
     let (mut draw_calls, mut instances) = (Vec::new(), Vec::new());
+    let mut completion_ms = Vec::new();
     for turn in warmup..warmup + samples {
         gpu_time::set_frame(turn);
         let (i0, a0) = (rusage()[31], ALLOCATIONS.load(Ordering::Relaxed));
@@ -387,6 +397,10 @@ fn measure(
         ms.push(t0.elapsed().as_secs_f64() * 1e3);
         instructions.push(rusage()[31].saturating_sub(i0) as f64 / 1e6);
         allocations.push(ALLOCATIONS.load(Ordering::Relaxed).saturating_sub(a0) as f64);
+        if serial {
+            harness.renderer.wait_for_serial_frame()?;
+            completion_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
         let (calls, drawn) = harness.renderer.last_frame_stats();
         draw_calls.push(f64::from(calls));
         instances.push(f64::from(drawn));
@@ -404,11 +418,19 @@ fn measure(
     } else {
         // wgpu commits several command buffers a frame, as egui's side does: a
         // frame's GPU time is what its buffers add together.
-        summed_per_tag(&tagged, warmup..warmup + samples).ok_or_else(|| {
-            format!("{case}: a sampled frame completed no command buffer")
-        })?
+        summed_per_tag(&tagged, warmup..warmup + samples)
+            .ok_or_else(|| format!("{case}: a sampled frame completed no command buffer"))?
     };
     let gpu_frames = gpu_ms.len();
+    let queue = if serial {
+        format!(
+            " gpu_queue=single completion_ms_p50={:.3} completion_ms_p95={:.3}",
+            percentile(&mut completion_ms, 0.5),
+            percentile(&mut completion_ms, 0.95),
+        )
+    } else {
+        String::new()
+    };
     let saturated = if redraws > 0 {
         let mut saturated = if harness.renderer.one_buffer_per_frame() {
             gpu_time::steady_redraws(&tagged, warmup, samples, redraws)
@@ -431,7 +453,7 @@ fn measure(
         String::new()
     };
     println!(
-        "rui {case} cold_instructions_m={:.2} cold_ms={:.3} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} footprint_mb={footprint:.1} draw_calls={:.0} instances={:.0} gpu_ms_p50={:.3} gpu_ms_p95={:.3} gpu_windows=1 gpu_frames={gpu_frames}{saturated}",
+        "rui {case} cold_instructions_m={:.2} cold_ms={:.3} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} footprint_mb={footprint:.1} draw_calls={:.0} instances={:.0} gpu_ms_p50={:.3} gpu_ms_p95={:.3} gpu_windows=1 gpu_frames={gpu_frames}{saturated}{queue}",
         cold.0,
         cold.1,
         percentile(&mut instructions, 0.5),
@@ -513,6 +535,7 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(list(turn % LIST_ROWS), viewport)
             })?;
+            harness.save_png_if_asked(case, viewport)?;
         }
         // Each row is a view of its own entity, as GPUI's `.cached()` rows are, and
         // only the row that toggles is notified; the list around it is not rebuilt.

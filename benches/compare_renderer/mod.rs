@@ -26,6 +26,7 @@ pub enum BenchRenderer {
         /// A submission right after each frame still in flight, oldest first.
         /// Submissions finish in order, so each one finishing means its frame did.
         in_flight: VecDeque<wgpu::SubmissionIndex>,
+        serial: bool,
     },
 }
 
@@ -75,6 +76,7 @@ impl BenchRenderer {
             renderer,
             textures: Vec::new(),
             in_flight: VecDeque::new(),
+            serial: std::env::var("COMPARE_WGPU_SERIAL").as_deref() == Ok("1"),
         }
     }
 
@@ -105,6 +107,7 @@ impl BenchRenderer {
                 renderer,
                 textures,
                 in_flight,
+                serial,
             } => {
                 let (width, height) = (
                     (viewport.width * scale_factor).round() as u32,
@@ -148,12 +151,39 @@ impl BenchRenderer {
                     }
                 };
                 renderer.render(scene, &target, viewport)?;
-                // `render` keeps its submission index; an empty submission after
-                // it finishes right after the frame does.
-                in_flight.push_back(renderer.queue().submit([]));
+                if !*serial {
+                    // In the pipelined mode, bound in-flight work with a submission
+                    // that finishes immediately after the frame.
+                    in_flight.push_back(renderer.queue().submit([]));
+                }
                 Ok(())
             }
         }
+    }
+
+    pub fn is_serial_wgpu(&self) -> bool {
+        #[cfg(feature = "wgpu")]
+        if let Self::Wgpu { serial, .. } = self {
+            return *serial;
+        }
+        false
+    }
+
+    /// With one frame in flight, waiting for the queue needs no synthetic submission.
+    pub fn wait_for_serial_frame(&self) -> Result<(), RendererError> {
+        #[cfg(feature = "wgpu")]
+        if let Self::Wgpu {
+            renderer,
+            serial: true,
+            ..
+        } = self
+        {
+            renderer
+                .device()
+                .poll(wgpu::PollType::wait_indefinitely())
+                .map_err(|err| RendererError::render_failed(err.to_string()))?;
+        }
+        Ok(())
     }
 
     pub fn capture_frame_pixels_at_scale(
