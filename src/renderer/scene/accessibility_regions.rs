@@ -3,7 +3,7 @@
 
 use crate::core::ElementId;
 use crate::core::geometry::Bounds;
-use std::collections::HashMap;
+use crate::renderer::text::FastMap;
 use std::ops::Range;
 
 #[derive(Default)]
@@ -11,7 +11,7 @@ pub(super) struct AccessibilityRegions {
     /// This frame's regions in paint order, and the previous frame's.
     order: Vec<(ElementId, Bounds)>,
     previous: Vec<(ElementId, Bounds)>,
-    by_id: HashMap<ElementId, Bounds>,
+    by_id: FastMap<ElementId, Bounds>,
 }
 
 impl AccessibilityRegions {
@@ -31,7 +31,7 @@ impl AccessibilityRegions {
         self.order.len()
     }
 
-    pub(super) fn by_id(&self) -> &HashMap<ElementId, Bounds> {
+    pub(super) fn by_id(&self) -> &FastMap<ElementId, Bounds> {
         &self.by_id
     }
 

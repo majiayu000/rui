@@ -3,9 +3,9 @@
 use crate::core::ElementId;
 use crate::core::geometry::{Bounds, Point, Size};
 use crate::renderer::primitives::{Primitive, Reach};
+use crate::renderer::text::FastMap;
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -400,7 +400,7 @@ impl Scene {
         self.accessibility_regions.len()
     }
 
-    pub(crate) fn accessibility_regions(&self) -> &HashMap<ElementId, Bounds> {
+    pub(crate) fn accessibility_regions(&self) -> &FastMap<ElementId, Bounds> {
         self.accessibility_regions.by_id()
     }
 

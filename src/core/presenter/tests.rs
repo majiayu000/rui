@@ -210,7 +210,9 @@ fn explicit_accessibility_bounds_are_not_overwritten_by_scene_regions() {
         crate::core::accessibility::AccessibilityRole::ScrollArea,
     )
     .with_bounds(explicit);
-    let bounds_by_id = HashMap::from([(id, Bounds::from_xywh(9.0, 9.0, 9.0, 9.0))]);
+    let bounds_by_id = [(id, Bounds::from_xywh(9.0, 9.0, 9.0, 9.0))]
+        .into_iter()
+        .collect();
 
     apply_accessibility_bounds(&mut node, Bounds::ZERO, &bounds_by_id);
 

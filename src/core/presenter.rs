@@ -15,8 +15,7 @@ use crate::elements::element::{
 };
 use crate::renderer::RendererDiagnostics;
 use crate::renderer::Scene;
-use crate::renderer::text::TextMeasureCache;
-use std::collections::HashMap;
+use crate::renderer::text::{FastMap, TextMeasureCache};
 use std::rc::Rc;
 use taffy::prelude::TaffyTree;
 
@@ -566,7 +565,7 @@ where
 fn apply_accessibility_bounds(
     node: &mut crate::core::accessibility::AccessibilityNode,
     inherited: Bounds,
-    bounds_by_id: &HashMap<ElementId, Bounds>,
+    bounds_by_id: &FastMap<ElementId, Bounds>,
 ) {
     let bounds = node
         .a11y_bounds()
