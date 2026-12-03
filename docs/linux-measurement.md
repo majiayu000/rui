@@ -1,15 +1,22 @@
 # Measuring RUI on Linux
 
-Every other number in `docs/` is from macOS on an Apple M2 Max. This page covers the
-first Linux run of `compare_frame`: RUI's wgpu backend drawing through Mesa's software
-Vulkan driver (lavapipe), since the machines available have no GPU.
+This page covers Linux `compare_frame` runs of RUI's wgpu backend. The results
+below use Mesa's software Vulkan driver (lavapipe).
 
 ```sh
-RUI_COMPARE_BACKEND=wgpu cargo bench --bench compare_frame --no-default-features --features wgpu
+RUI_COMPARE_BACKEND=wgpu cargo bench --locked --bench compare_frame --no-default-features --features wgpu -- list_full paths_deformed quad_grid_cached
 ```
 
 `--no-default-features` is needed on Linux: the default `metal` feature pulls in
 `objc2`, which refuses to compile off Apple platforms.
+
+The bench prints its selected backend and device to stderr. Keep that line
+with your results and use `vulkaninfo --summary` to identify the device and
+driver. `llvmpipe` or `lavapipe` indicates a software renderer. Set
+`COMPARE_WGPU_SERIAL=1` to record single-frame completion p50/p95 alongside
+submission timing. Keep single-frame results separate from the default
+three-frame pacing. Linux process memory and offscreen completion are separate
+from device memory and window presentation.
 
 ## What the bench counts on Linux
 

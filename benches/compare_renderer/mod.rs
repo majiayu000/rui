@@ -98,6 +98,14 @@ impl BenchRenderer {
 
     #[cfg(feature = "wgpu")]
     fn wgpu(renderer: WgpuRenderer) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            let device = renderer.diagnostics().device;
+            eprintln!(
+                "compare_frame backend={} device={:?}",
+                device.backend, device.device_name
+            );
+        }
         Self::Wgpu {
             renderer,
             textures: Vec::new(),
@@ -199,11 +207,12 @@ impl BenchRenderer {
     }
 
     pub fn is_serial_wgpu(&self) -> bool {
-        #[cfg(feature = "wgpu")]
-        if let Self::Wgpu { serial, .. } = self {
-            return *serial;
+        match self {
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            Self::Metal(_) => false,
+            #[cfg(feature = "wgpu")]
+            Self::Wgpu { serial, .. } => *serial,
         }
-        false
     }
 
     /// With one frame in flight, waiting for the queue needs no synthetic submission.

@@ -41,11 +41,6 @@ mod imp {
         rusage()[31] as f64 / 1e6
     }
 
-    /// Not available apart from the process total.
-    pub fn thread_instructions_m() -> f64 {
-        f64::NAN
-    }
-
     pub fn memory_mb() -> f64 {
         rusage()[9] as f64 / 1_048_576.0
     }

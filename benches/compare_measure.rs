@@ -1,7 +1,9 @@
 //! Per-frame sampling and platform-specific timing output for compare_frame.
 
 use super::{ALLOCATIONS, Harness, gpu_time, process_counters};
-use process_counters::{instructions_m, thread_instructions_m};
+use process_counters::instructions_m;
+#[cfg(target_os = "linux")]
+use process_counters::thread_instructions_m;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -53,17 +55,20 @@ pub(super) fn measure(
         gpu_time::take();
     }
     let (mut ms, mut instructions, mut allocations) = (Vec::new(), Vec::new(), Vec::new());
-    let mut thread_instructions = Vec::new();
+    #[cfg(target_os = "linux")]
+    let mut thread_instructions = Vec::with_capacity(samples);
     let (mut draw_calls, mut instances) = (Vec::new(), Vec::new());
     let mut completion_ms = Vec::new();
     for turn in warmup..warmup + samples {
         gpu_time::set_frame(turn);
         let (i0, a0) = (instructions_m(), ALLOCATIONS.load(Ordering::Relaxed));
+        #[cfg(target_os = "linux")]
         let thread_i0 = thread_instructions_m();
         let t0 = Instant::now();
         frame(harness, turn)?;
         ms.push(t0.elapsed().as_secs_f64() * 1e3);
         instructions.push(instructions_m() - i0);
+        #[cfg(target_os = "linux")]
         thread_instructions.push(thread_instructions_m() - thread_i0);
         allocations.push(ALLOCATIONS.load(Ordering::Relaxed).saturating_sub(a0) as f64);
         if serial {
@@ -132,6 +137,7 @@ pub(super) fn measure(
     } else {
         String::new()
     };
+    #[cfg(target_os = "linux")]
     let thread = if thread_instructions.iter().all(|i| i.is_nan()) {
         String::new()
     } else {
@@ -140,6 +146,8 @@ pub(super) fn measure(
             percentile(&mut thread_instructions, 0.5)
         )
     };
+    #[cfg(not(target_os = "linux"))]
+    let thread = "";
     println!(
         "rui {case} cold_instructions_m={:.2} cold_ms={:.3} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} {memory_label}={memory:.1} draw_calls={:.0} instances={:.0}{thread}{gpu}{queue}",
         cold.0,
