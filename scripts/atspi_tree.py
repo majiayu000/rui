@@ -256,15 +256,20 @@ def check_interaction_acceptance(window):
     check(True, "focus reached the Filter field")
 
     Atspi.EditableText.set_text_contents(filter_field.get_editable_text_iface(), "zzz")
+
+    def updated_filter():
+        node = find_node(window, "entry", "Filter")
+        if node is not None and Atspi.Text.get_text(node.get_text_iface(), 0, -1) == "zzz":
+            return node
+        return None
+
+    # The preceding IME probe may already have caused "No matching notes".
+    wait_for("the Filter field to publish zzz", updated_filter)
     wait_for(
         "the filter to hide the note",
         lambda: find_node(window, "label", "No matching notes"),
     )
-    field = find_node(window, "entry", "Filter")
-    check(
-        Atspi.Text.get_text(field.get_text_iface(), 0, -1) == "zzz",
-        "set text reached the Filter field",
-    )
+    check(True, "set text reached the Filter field")
     check_text_editing(window)
 
     Atspi.Action.do_action(save.get_action_iface(), 0)
