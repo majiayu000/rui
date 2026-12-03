@@ -7,6 +7,8 @@
 # Run in a D-Bus session, after building the example with the winit feature:
 #   cargo build --no-default-features --features winit --example interaction_acceptance --example controls
 #   dbus-run-session -- scripts/wayland_atspi_tree.sh
+# Set RUI_WAYLAND_IME_HOTPLUG=1 to check IME after removing a virtual pointer.
+# That check needs the winit Wayland text-input lifetime fix (RUI #403).
 # Needs sway, wtype, jq, at-spi2-core, python3-gi, gir1.2-atspi-2.0, gdbus and a
 # Vulkan driver (Mesa lavapipe in CI).
 set -euo pipefail
