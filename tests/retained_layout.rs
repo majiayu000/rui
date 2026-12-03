@@ -166,3 +166,60 @@ fn retained_pass_recovers_when_the_tree_was_cleared_elsewhere() {
         scene_of(&mut fresh, &fresh_taffy, fresh_bounds)
     );
 }
+
+#[test]
+fn retained_fractional_layout_matches_fresh_after_resizing_and_switching_rounding() {
+    fn fractional_tree() -> Div {
+        div()
+            .w_percent(93.0)
+            .p(1.25)
+            .gap(2.5)
+            .flex_col()
+            .child(div().h(11.75).w_percent(57.0).bg(Color::hex(0x394258)))
+            .child(text("rounding and wrapping should stay in sync after a resize").wrap())
+    }
+
+    let mut taffy = TaffyTree::<ElementId>::new();
+    let mut nodes = LayoutNodes::new();
+    let mut measurer = TextMeasureCache::new();
+    for (width, rounded) in [
+        (213.25, false),
+        (213.25, false),
+        (213.25, true),
+        (213.25, true),
+        (103.75, true),
+        (103.75, true),
+        (213.25, true),
+    ] {
+        if rounded {
+            taffy.enable_rounding();
+        } else {
+            taffy.disable_rounding();
+        }
+        let viewport = Size::new(width, 240.0);
+        let mut retained = fractional_tree();
+        let bounds = FramePipeline::layout_root_retained(
+            &mut retained,
+            &mut taffy,
+            &mut nodes,
+            &mut measurer,
+            viewport,
+        )
+        .expect("retained layout");
+
+        let mut fresh_taffy = TaffyTree::<ElementId>::new();
+        if !rounded {
+            fresh_taffy.disable_rounding();
+        }
+        let mut fresh = fractional_tree();
+        let fresh_bounds = FramePipeline::layout_root(&mut fresh, &mut fresh_taffy, viewport)
+            .expect("fresh layout");
+
+        assert_eq!(bounds, fresh_bounds, "{width}px, rounded={rounded}");
+        assert_eq!(
+            scene_of(&mut retained, &taffy, bounds),
+            scene_of(&mut fresh, &fresh_taffy, fresh_bounds),
+            "{width}px, rounded={rounded}",
+        );
+    }
+}

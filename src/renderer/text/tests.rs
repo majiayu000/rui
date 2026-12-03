@@ -519,7 +519,7 @@ fn retained_metrics_stay_bounded_for_ever_changing_text() {
                 size_bits: 12.0f32.to_bits(),
                 line_height_bits: 1.2f32.to_bits(),
                 font_weight: 400,
-                font_family: "test".to_string(),
+                face: 0,
                 direction: BaseDirection::Auto,
                 font_features: Vec::new(),
             },
@@ -545,7 +545,7 @@ fn retained_metrics_stay_within_the_byte_budget() {
                 size_bits: 12.0f32.to_bits(),
                 line_height_bits: 1.2f32.to_bits(),
                 font_weight: 400,
-                font_family: "test".to_string(),
+                face: 0,
                 direction: BaseDirection::Auto,
                 font_features: Vec::new(),
             },
@@ -561,7 +561,7 @@ fn retained_metrics_stay_within_the_byte_budget() {
             size_bits: 12.0f32.to_bits(),
             line_height_bits: 1.2f32.to_bits(),
             font_weight: 400,
-            font_family: "test".to_string(),
+            face: 0,
             direction: BaseDirection::Auto,
             font_features: Vec::new(),
         },
@@ -750,6 +750,15 @@ fn assert_primary_family_has_a_bold_face(cache: &mut TextMeasureCache) {
     assert_ne!(bold, regular);
     assert_eq!(cache.fonts[bold].family, cache.fonts[regular].family);
     assert!(cache.fonts[bold].weight >= 600 && !cache.fonts[bold].italic);
+
+    // Two faces in one family can also have the same requested weight (such as
+    // regular and italic). A cached measurement belongs to the prepared face.
+    let request = request("Geometric");
+    cache.measure_prepared(request, regular);
+    cache.measure_prepared(request, bold);
+    cache.measure_prepared(request, regular);
+    assert_eq!(cache.stats().measure_misses, 2);
+    assert_eq!(cache.stats().measure_hits, 1);
 }
 
 /// Linux loads bold twins next to the regular faces (DejaVu Sans on Debian

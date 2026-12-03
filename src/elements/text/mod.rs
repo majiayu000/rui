@@ -70,17 +70,19 @@ pub struct TextStyle {
 
 impl Default for TextStyle {
     fn default() -> Self {
-        Self {
-            color: Color::BLACK,
-            font_size: 14.0,
-            font_weight: FontWeight::Regular,
-            font_family: None,
-            line_height: 1.4,
-        }
+        Self::DEFAULT
     }
 }
 
 impl TextStyle {
+    pub(crate) const DEFAULT: Self = Self {
+        color: Color::BLACK,
+        font_size: 14.0,
+        font_weight: FontWeight::Regular,
+        font_family: None,
+        line_height: 1.4,
+    };
+
     /// This style with every property `refinement` sets replaced.
     pub fn refined(&self, refinement: &TextStyleRefinement) -> Self {
         Self {
@@ -142,6 +144,7 @@ pub struct Text {
     font_family: Option<Arc<str>>,
     line_height: f32,
     own: OwnTextStyle,
+    refined_text_style: bool,
     align: TextAlign,
     max_lines: Option<usize>,
     /// Lines laid out for wrapped text; `None` keeps the text on one line.
@@ -165,6 +168,7 @@ impl Text {
             font_family: defaults.font_family,
             line_height: defaults.line_height,
             own: OwnTextStyle::default(),
+            refined_text_style: false,
             align: TextAlign::Left,
             max_lines: None,
             wrapped: None,
@@ -304,7 +308,13 @@ impl Text {
     }
 
     /// Take every property not set on this text from `inherited`.
-    fn inherit(&mut self, inherited: &TextStyle) {
+    fn inherit(&mut self, inherited: Option<&TextStyle>) {
+        if inherited.is_none() && !self.refined_text_style {
+            // A new text already has the defaults for every unset property.
+            return;
+        }
+        self.refined_text_style = inherited.is_some();
+        let inherited = inherited.unwrap_or(&TextStyle::DEFAULT);
         if !self.own.color {
             self.color = inherited.color;
         }
@@ -451,7 +461,7 @@ impl Element for Text {
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
-        self.inherit(cx.text_style());
+        self.inherit(cx.inherited_text_style());
         if let Some(lines) = &self.wrapped {
             let request = TextWrapRequest {
                 content: self.content.share(),

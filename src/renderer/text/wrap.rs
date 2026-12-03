@@ -232,12 +232,12 @@ impl TextMeasureCache {
             return Ok(read(&Arc::new(WrappedText::empty())));
         }
         let primary_index = self.primary_font_index(request.font_family, request.font_weight)?;
-        let family = self.fonts[primary_index].family.as_str();
-        let mut hasher = request_hasher(&request, family);
+        let mut hasher = request_hasher(&request, primary_index);
         max_lines.hash(&mut hasher);
         let hash = hasher.finish();
-        let matches =
-            |key: &TextWrapKey| key.max_lines == max_lines && key.text.matches(&request, family);
+        let matches = |key: &TextWrapKey| {
+            key.max_lines == max_lines && key.text.matches(&request, primary_index)
+        };
 
         if let Some(entry) = self.wraps.entries.get_mut(hash, matches)
             && let Some(index) = entry
@@ -252,7 +252,7 @@ impl TextMeasureCache {
 
         self.stats.wrap_misses += 1;
         let key = TextWrapKey {
-            text: TextMeasureKey::from_request(request, family),
+            text: TextMeasureKey::from_request(request, primary_index),
             max_lines,
         };
         let mut entry = self

@@ -721,3 +721,20 @@ fn test_estimate_dimensions_table() {
         );
     }
 }
+
+#[test]
+fn text_moved_out_of_a_refined_subtree_inherits_defaults_again() {
+    let mut label = text("status").size(16.0);
+    let style = TextStyle {
+        color: Color::RED,
+        font_size: 22.0,
+        ..TextStyle::default()
+    };
+    label.inherit(Some(&style));
+    assert_eq!(label.color, Color::RED);
+    assert_eq!(label.font_size, 16.0);
+
+    label.inherit(None);
+    assert_eq!(label.color, Color::BLACK);
+    assert_eq!(label.font_size, 16.0);
+}
