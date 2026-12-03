@@ -261,7 +261,7 @@ fn random_scene(rng: &mut XorShift, scene: &mut Scene) -> Vec<Bounds> {
 fn indexed_hit_test_matches_linear_scan_on_random_scenes() {
     let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
     let mut scene = Scene::new();
-    let (mut hits, mut indexed) = (0, 0);
+    let mut hits = 0;
     for _ in 0..300 {
         scene.clear();
         let registered = random_scene(&mut rng, &mut scene);
@@ -278,16 +278,11 @@ fn indexed_hit_test_matches_linear_scan_on_random_scenes() {
             hits += expected.is_some() as usize;
             assert_eq!(scene.hit_test(point), expected, "at {point:?}");
             assert_eq!(grid_hit_test(&scene, point), expected, "grid at {point:?}");
-            indexed += scene.hit_index.borrow().built as usize;
         }
     }
     assert!(
         hits > 1_000,
         "random scenes should produce real hits, got {hits}"
-    );
-    assert!(
-        indexed > 1_000,
-        "hit_test should answer from the grid in large scenes, got {indexed}"
     );
 }
 
@@ -319,19 +314,42 @@ fn indexed_hit_test_handles_empty_and_non_finite_input() {
 fn hit_region_registered_after_the_grid_is_built_is_hit() {
     let mut scene = Scene::new();
     for row in 0..HIT_INDEX_MIN_REGIONS {
-        let y = row as f32 * 10.0;
         assert!(scene.register_hit_region_at(
             ElementId::from(row as u64),
-            bounds(0.0, y, 100.0, 10.0),
+            bounds(0.0, 0.0, 100.0, 10.0),
             0
         ));
     }
-    for _ in 0..HIT_INDEX_MIN_QUERIES {
-        assert_eq!(scene.hit_test(point(5.0, 5.0)), Some(ElementId::from(0)));
+    for _ in 0..=HIT_INDEX_FULL_SCANS {
+        assert_eq!(
+            scene.hit_test(point(5.0, 5.0)),
+            Some(ElementId::from(HIT_INDEX_MIN_REGIONS as u64 - 1))
+        );
     }
     assert!(scene.hit_index.borrow().built);
 
     let top = ElementId::from(1_000);
     assert!(scene.register_hit_region_at(top, bounds(0.0, 0.0, 10.0, 10.0), 1));
     assert_eq!(scene.hit_test(point(5.0, 5.0)), Some(top));
+}
+
+#[test]
+fn sparse_hit_queries_skip_the_grid_until_the_scan_cost_pays_for_it() {
+    let mut scene = Scene::new();
+    for row in 0..2_000 {
+        assert!(scene.register_hit_region(
+            ElementId::from(row),
+            bounds(0.0, row as f32 * 10.0, 100.0, 10.0),
+        ));
+    }
+
+    for _ in 0..100 {
+        assert_eq!(scene.hit_test(point(5.0, 5.0)), Some(ElementId::from(0)));
+    }
+    assert!(!scene.hit_index.borrow().built);
+
+    for _ in 0..HIT_BLOCK_SIZE * HIT_INDEX_FULL_SCANS {
+        assert_eq!(scene.hit_test(point(-1.0, -1.0)), None);
+    }
+    assert!(scene.hit_index.borrow().built);
 }

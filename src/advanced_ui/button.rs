@@ -139,7 +139,10 @@ impl Button {
     /// button whose label is a glyph such as "×".
     pub fn accessibility_label(mut self, label: impl Into<String>) -> Self {
         let label = label.into();
-        require_non_empty(&label, "advanced button accessibility label must not be empty");
+        require_non_empty(
+            &label,
+            "advanced button accessibility label must not be empty",
+        );
         self.accessibility_label = Some(label);
         self
     }
@@ -214,6 +217,9 @@ impl Element for Button {
     fn paint(&mut self, cx: &mut PaintContext) {
         let bounds = cx.bounds();
         cx.register_hit_region(self.id.get(), bounds);
+        if cx.hit_collection {
+            return;
+        }
 
         let mut state = self.state.control_state();
         state.focused = cx.is_focused(self.id.get()) && !state.disabled;
@@ -356,6 +362,25 @@ mod tests {
             position: Point::new(x, y),
             button: Some(MouseButton::Left),
         }
+    }
+
+    #[test]
+    fn collecting_button_hits_does_not_emit_draw_primitives() {
+        let id = ElementId::from(17);
+        let bounds = Bounds::from_xywh(0.0, 0.0, 80.0, 36.0);
+        let taffy = TaffyTree::<ElementId>::new();
+        let mut scene = crate::renderer::Scene::new();
+        let mut button = Button::new("Save").id(id);
+        button.paint(&mut PaintContext::for_hit_collection(
+            &mut scene, bounds, &taffy, bounds,
+        ));
+        assert_eq!(scene.hit_test(Point::new(4.0, 4.0)), Some(id));
+        assert!(scene.primitives().is_empty());
+
+        scene.clear();
+        button.paint(&mut PaintContext::new(&mut scene, bounds, &taffy));
+        assert_eq!(scene.hit_test(Point::new(4.0, 4.0)), Some(id));
+        assert_eq!(scene.primitives().len(), 2);
     }
 
     #[test]
