@@ -5,6 +5,8 @@ use rui::renderer::{Primitive, RendererResourceLimits};
 use rui::testing::{HeadlessViewSession, mount_view};
 use wasm_bindgen::prelude::*;
 
+const INCREMENT_BUTTON: &str = "counter-increment";
+
 fn failure(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
 }
@@ -33,6 +35,7 @@ impl View for Counter {
             )
             .child(
                 button("Increment")
+                    .id(INCREMENT_BUTTON)
                     .primary()
                     .on_click(cx.listener(|view, _| view.count += 1)),
             )
@@ -72,43 +75,49 @@ impl CounterCanvas {
         .await
         .map_err(failure)?;
         let session = mount_view(size, Counter::default()).map_err(failure)?;
-        let mut app = CounterCanvas {
+        Ok(CounterCanvas {
             renderer,
             surface,
             session,
             target: RetainedTarget::new(),
             size,
-        };
-        app.paint()?;
-        Ok(app)
+        })
     }
 
-    pub fn pointer(&mut self, x: f32, y: f32, down: bool) -> Result<(), JsValue> {
+    pub fn focus(&mut self, focused: bool) {
+        self.session
+            .request_focus(focused.then(|| INCREMENT_BUTTON.into()));
+    }
+
+    pub fn pointer(&mut self, x: f32, y: f32, down: bool) {
         if down {
             self.session.pointer_down(Point::new(x, y));
         } else {
             self.session.pointer_up(Point::new(x, y));
         }
-        self.paint()
     }
 
-    pub fn key(&mut self, key: &str, repeat: bool) -> Result<(), JsValue> {
+    pub fn cancel_pointer(&mut self) {
+        // Release the RUI capture outside the viewport to clear the press
+        // without activating the button, even if cancellation happened over it.
+        self.session.pointer_up(Point::new(-1.0, -1.0));
+    }
+
+    pub fn key(&mut self, key: &str, repeat: bool) {
         let code = match key {
             "Enter" => KeyCode::Enter,
             " " => KeyCode::Space,
-            _ => return Ok(()),
+            _ => return,
         };
         let mut event = KeyEvent::new(code, Modifiers::default());
         event.is_repeat = repeat;
         self.session.dispatch_key_event(&event);
-        self.paint()
     }
 
-    pub fn resize(&mut self, width: u32, height: u32, scale: f32) -> Result<(), JsValue> {
+    pub fn resize(&mut self, width: u32, height: u32, scale: f32) {
         self.size = Size::new(width as f32 / scale, height as f32 / scale);
         self.session.resize(self.size);
         self.surface.resize(&self.renderer, (width, height));
-        self.paint()
     }
 
     pub fn counter_label(&self) -> String {
@@ -123,23 +132,16 @@ impl CounterCanvas {
             })
             .unwrap_or_default()
     }
-}
 
-impl CounterCanvas {
-    fn paint(&mut self) -> Result<(), JsValue> {
+    pub fn present(&mut self) -> Result<bool, JsValue> {
         self.session.frame().map_err(failure)?;
-        let presented = self
-            .surface
+        self.surface
             .present(
                 &mut self.renderer,
                 self.session.scene(),
                 &mut self.target,
                 self.size,
             )
-            .map_err(failure)?;
-        if !presented {
-            return Err(JsValue::from_str("The surface is not drawable"));
-        }
-        Ok(())
+            .map_err(failure)
     }
 }

@@ -37,53 +37,105 @@
     const response = await fetch("./JetBrainsMono-Regular.ttf");
     if (!response.ok) throw new Error("Unable to load the counter font.");
     const font = new Uint8Array(await response.arrayBuffer());
-    const app = await CounterCanvas.open(canvas, font, resizeBuffer());
-    const report = () => { canvas.dataset.countLabel = app.counter_label(); };
-    const update = (action) => {
-      try {
-        action();
-        report();
-      } catch (error) {
-        showError(error);
-      }
-    };
-
-    for (const type of ["pointerdown", "pointerup"]) {
-      canvas.addEventListener(type, (event) => {
-        if (event.button !== 0) return;
-        if (type === "pointerdown") canvas.focus();
-        const bounds = canvas.getBoundingClientRect();
-        update(() => app.pointer(event.clientX - bounds.left, event.clientY - bounds.top, type === "pointerdown"));
+    let scale = resizeBuffer();
+    const app = await CounterCanvas.open(canvas, font, scale);
+    let pendingFrame;
+    function draw() {
+      if (pendingFrame !== undefined || canvas.hidden) return;
+      pendingFrame = requestAnimationFrame(() => {
+        pendingFrame = undefined;
+        if (!canvas.clientWidth || !canvas.clientHeight) return;
+        try {
+          const { width, height } = canvas;
+          const nextScale = resizeBuffer();
+          if (width !== canvas.width || height !== canvas.height || scale !== nextScale) {
+            scale = nextScale;
+            app.resize(canvas.width, canvas.height, scale);
+          }
+          if (app.present()) {
+            canvas.dataset.countLabel = app.counter_label();
+          } else {
+            draw();
+          }
+        } catch (error) {
+          showError(error);
+        }
       });
     }
+
+    let pointerId = null;
+    function releaseCapture() {
+      const id = pointerId;
+      pointerId = null;
+      if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    }
+    function forwardPointer(event, down) {
+      const bounds = canvas.getBoundingClientRect();
+      app.pointer(event.clientX - bounds.left, event.clientY - bounds.top, down);
+      draw();
+    }
+    function cancelPointer() {
+      if (pointerId === null) return;
+      releaseCapture();
+      app.cancel_pointer();
+      draw();
+    }
+
+    canvas.addEventListener("pointerdown", (event) => {
+      if (!event.isPrimary || event.button !== 0 || pointerId !== null) return;
+      canvas.setPointerCapture(event.pointerId);
+      pointerId = event.pointerId;
+      canvas.focus();
+      forwardPointer(event, true);
+    });
+    canvas.addEventListener("pointerup", (event) => {
+      if (event.pointerId !== pointerId) return;
+      if (event.button !== 0) {
+        cancelPointer();
+        return;
+      }
+      releaseCapture();
+      forwardPointer(event, false);
+    });
+    for (const type of ["pointercancel", "lostpointercapture"]) {
+      canvas.addEventListener(type, (event) => {
+        if (event.pointerId === pointerId) cancelPointer();
+      });
+    }
+    canvas.addEventListener("pointermove", (event) => {
+      // With multiple mouse buttons held, releasing the primary button can
+      // arrive as a move before the last button generates pointerup.
+      if (event.pointerId === pointerId && event.pointerType === "mouse" && !(event.buttons & 1)) {
+        cancelPointer();
+      }
+    });
+    const focus = (focused) => {
+      if (!focused) cancelPointer();
+      app.focus(focused);
+      draw();
+    };
+    canvas.addEventListener("focus", () => focus(true));
+    canvas.addEventListener("blur", () => focus(false));
+    if (document.activeElement === canvas) focus(true);
     canvas.addEventListener("keydown", (event) => {
       if ((event.key === "Enter" || event.key === " ") &&
           !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
         event.preventDefault();
-        update(() => app.key(event.key, event.repeat));
+        app.key(event.key, event.repeat);
+        draw();
       }
     });
 
-    let pendingResize;
-    function resize() {
-      if (pendingResize !== undefined) return;
-      pendingResize = requestAnimationFrame(() => {
-        pendingResize = undefined;
-        if (canvas.hidden || !canvas.clientWidth || !canvas.clientHeight) return;
-        const scale = resizeBuffer();
-        update(() => app.resize(canvas.width, canvas.height, scale));
-      });
-    }
-    new ResizeObserver(resize).observe(canvas);
-    window.addEventListener("resize", resize);
+    new ResizeObserver(draw).observe(canvas);
+    window.addEventListener("resize", draw);
     function watchScale() {
       matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener("change", () => {
-        resize();
+        draw();
         watchScale();
       }, { once: true });
     }
     watchScale();
-    report();
+    draw();
   }
 
   start().catch(showError);

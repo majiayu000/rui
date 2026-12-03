@@ -69,6 +69,24 @@ async function checkUnavailable() {
     await writeFile(join(output, 'observation.json'), JSON.stringify({failure}, null, 2) + '\n')
 }
 
+async function key(key, code, windowsVirtualKeyCode) {
+    for (const type of ['keyDown', 'keyUp']) {
+        await send('Input.dispatchKeyEvent', {type, key, code, windowsVirtualKeyCode})
+    }
+}
+async function mouse(type, x, y) {
+    const pressed = type !== 'mouseReleased'
+    await send('Input.dispatchMouseEvent', {
+        type, x, y, button: 'left', buttons: pressed ? 1 : 0, clickCount: type === 'mouseMoved' ? 0 : 1
+    })
+}
+async function afterFrames(frames = 2) {
+    await evaluate(`new Promise(resolve => {
+        let frames = ${frames};
+        function next() { if (--frames) requestAnimationFrame(next); else resolve(true); }
+        requestAnimationFrame(next);
+    })`)
+}
 async function checkCounter() {
     let initial
     for (let attempt = 0; attempt < 60; attempt++) {
@@ -77,54 +95,129 @@ async function checkCounter() {
         await sleep(250)
     }
     assert.equal(initial?.label, 'Count 0', 'The RUI frame should build the initial counter')
-    await sleep(500)
+    assert(!initial.focus, 'The fresh page starts without Canvas focus')
     assert(initial.rect.x > 0 && initial.rect.y > 0, 'Canvas has a real viewport offset')
     const firstScreenshot = await screenshot('01-initial')
+    await key('Tab', 'Tab', 9)
+    await afterFrames()
+    const tab = await canvasState()
+    assert(tab.focus, 'Tab should focus the canvas without a pointer click')
+    assert.equal(tab.label, 'Count 0')
+
+    // Skip one result at the Rust/JS boundary and let the next RAF call the
+    // real WebGPU renderer. This does not simulate adapter or device loss.
+    await evaluate(`(async () => {
+        const {CounterCanvas} = await import('./rui_browser_counter.js');
+        const original = CounterCanvas.prototype.present;
+        window.ruiPresentAttempts = [];
+        CounterCanvas.prototype.present = function() {
+            const attempts = window.ruiPresentAttempts;
+            attempts.push(performance.now());
+            if (attempts.length === 1) return false;
+            CounterCanvas.prototype.present = original;
+            return original.call(this);
+        };
+    })()`)
+    await key('Enter', 'Enter', 13)
+    await afterFrames(3)
+    const keyboard = await canvasState()
+    const presentAttempts = await evaluate('window.ruiPresentAttempts')
+    assert.equal(presentAttempts.length, 2, 'A skipped frame should retry once before the next successful presentation')
+    assert(presentAttempts[0] < presentAttempts[1], 'Retry should run in a later animation frame')
+    assert.equal(keyboard.label, 'Count 1', 'Enter should activate the RUI button before any pointer input')
+    await key(' ', 'Space', 32)
+    await afterFrames()
+    const keyboardSpace = await canvasState()
+    assert.equal(keyboardSpace.label, 'Count 2', 'Space should also activate the RUI button before any pointer input')
+    const activatedScreenshot = await screenshot('02-keyboard-only')
+    assert(!firstScreenshot.equals(activatedScreenshot), 'Visible frame changes after activation')
+
+    await evaluate('document.querySelector("canvas").blur()')
+    await key('Enter', 'Enter', 13)
+    await afterFrames()
+    const blurred = await canvasState()
+    assert(!blurred.focus, 'Blur should remove focus from the canvas')
+    assert.equal(blurred.label, 'Count 2', 'Keyboard input outside the canvas must not count')
+
     const x = initial.rect.x + initial.rect.width * Number(xRatio)
     const y = initial.rect.y + initial.rect.height * Number(yRatio)
     assert(Number.isFinite(x) && Number.isFinite(y), 'Provide fractions for the canvas click point')
-    await send('Input.dispatchMouseEvent', {type: 'mousePressed', x, y, button: 'left', clickCount: 1})
-    await send('Input.dispatchMouseEvent', {type: 'mouseReleased', x, y, button: 'left', clickCount: 1})
-    await sleep(180)
+    await evaluate(`(() => {
+        const canvas = document.querySelector('canvas');
+        window.ruiPointerTrace = [];
+        for (const type of ['gotpointercapture', 'pointerup', 'pointercancel', 'lostpointercapture']) {
+            canvas.addEventListener(type, event => {
+                window.ruiPointerTrace.push({type, x: event.clientX, y: event.clientY, id: event.pointerId});
+            });
+        }
+    })()`)
+    const outsideX = initial.rect.x / 2
+    const outsideY = initial.rect.y / 2
+    await mouse('mousePressed', x, y)
+    await mouse('mouseMoved', x + 1, y)
+    await mouse('mouseMoved', outsideX, outsideY)
+    await mouse('mouseReleased', outsideX, outsideY)
+    await afterFrames()
+    const outsideRelease = await canvasState()
+    const outsideTrace = await evaluate('window.ruiPointerTrace.splice(0)')
+    assert.deepEqual(outsideTrace.map(event => event.type), ['gotpointercapture', 'pointerup', 'lostpointercapture'])
+    assert(outsideTrace[1].x < initial.rect.x && outsideTrace[1].y < initial.rect.y, 'Captured release reached the canvas from outside')
+    assert.equal(outsideRelease.label, 'Count 2', 'Outside release must not activate the RUI button')
+    await screenshot('03-outside-release')
+
+    await mouse('mousePressed', x, y)
+    await mouse('mouseMoved', x + 1, y)
+    await evaluate(`(() => {
+        const capture = window.ruiPointerTrace.find(event => event.type === 'gotpointercapture');
+        document.querySelector('canvas').releasePointerCapture(capture.id);
+    })()`)
+    await mouse('mouseMoved', x, y)
+    await mouse('mouseReleased', x, y)
+    await afterFrames()
+    const captureLost = await canvasState()
+    const lostTrace = await evaluate('window.ruiPointerTrace.splice(0)')
+    assert.deepEqual(lostTrace.map(event => event.type), ['gotpointercapture', 'lostpointercapture', 'pointerup'])
+    assert.equal(captureLost.label, 'Count 2', 'Release inside after losing capture must not activate')
+
+    await send('Input.dispatchTouchEvent', {type: 'touchStart', touchPoints: [{x, y}]})
+    await send('Input.dispatchTouchEvent', {type: 'touchCancel', touchPoints: []})
+    await afterFrames()
+    const cancelled = await canvasState()
+    const cancelTrace = await evaluate('window.ruiPointerTrace.splice(0)')
+    assert(cancelTrace.some(event => event.type === 'pointercancel'), 'Touch cancellation should reach the canvas')
+    assert.equal(cancelled.label, 'Count 2', 'Cancellation must not activate')
+
+    await mouse('mousePressed', x, y)
+    await mouse('mouseReleased', x, y)
+    await afterFrames()
     const pointer = await canvasState()
-    await screenshot('02-pointer')
     assert(pointer.focus, 'The clicked canvas should receive native browser focus')
-    assert.equal(pointer.label, 'Count 1', 'Trusted pointer click should activate the RUI button')
-    for (const type of ['keyDown','keyUp']) {
-        await send('Input.dispatchKeyEvent', {type, key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13})
-    }
-    await sleep(180)
-    const activatedScreenshot = await screenshot('03-keyboard')
-    assert(!firstScreenshot.equals(activatedScreenshot), 'Visible frame changes after activation')
-    const keyboard = await canvasState()
-    assert.equal(keyboard.label, 'Count 2', 'Enter should activate the focused RUI button')
-    await evaluate('document.querySelector("canvas").blur()')
-    const blurred = await canvasState()
-    assert(!blurred.focus, 'Blur should remove focus from the canvas')
-    await send('Input.dispatchKeyEvent', {type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13})
-    await send('Input.dispatchKeyEvent', {type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13})
-    assert.equal((await canvasState()).label, 'Count 2', 'Keyboard input outside the canvas must not count')
+    assert.equal(pointer.label, 'Count 3', 'A fresh click should work after outside release and cancellation')
+    await screenshot('04-pointer-recovered')
+
     await send('Emulation.setDeviceMetricsOverride', {width: 880, height: 560, deviceScaleFactor: 2, mobile: false})
-    await sleep(350)
+    await afterFrames(4)
     const resized = await canvasState()
-    await screenshot('04-resized')
     assert.equal(resized.deviceScale, 2)
-    assert.equal(resized.label, 'Count 2')
+    assert.equal(resized.label, 'Count 3')
     assert.equal(resized.width, resized.rect.width * resized.deviceScale, 'Backing width follows DPR')
     assert.equal(resized.height, resized.rect.height * resized.deviceScale, 'Backing height follows DPR')
     const resizedX = resized.rect.x + resized.rect.width * Number(xRatio)
     const resizedY = resized.rect.y + resized.rect.height * Number(yRatio)
-    await send('Input.dispatchMouseEvent', {type: 'mousePressed', x: resizedX, y: resizedY, button: 'left', clickCount: 1})
-    await send('Input.dispatchMouseEvent', {type: 'mouseReleased', x: resizedX, y: resizedY, button: 'left', clickCount: 1})
+    await mouse('mousePressed', resizedX, resizedY)
+    await mouse('mouseReleased', resizedX, resizedY)
+    await afterFrames()
     const resizedPointer = await canvasState()
-    assert.equal(resizedPointer.label, 'Count 3', 'Pointer coordinates follow the resized high-DPI canvas')
-    await send('Input.dispatchKeyEvent', {type: 'keyDown', key: ' ', code: 'Space', windowsVirtualKeyCode: 32})
-    await send('Input.dispatchKeyEvent', {type: 'keyUp', key: ' ', code: 'Space', windowsVirtualKeyCode: 32})
+    assert.equal(resizedPointer.label, 'Count 4', 'Pointer coordinates follow the resized high-DPI canvas')
+    await key(' ', 'Space', 32)
+    await afterFrames()
     const space = await canvasState()
-    assert.equal(space.label, 'Count 4', 'Space activates the focused button')
-    await sleep(180)
+    assert.equal(space.label, 'Count 5', 'Space activates the focused button')
     await screenshot('05-resized-input')
-    await writeFile(join(output, 'observation.json'), JSON.stringify({initial, pointer, keyboard, blurred, resized, resizedPointer, space, runtimeErrors}, null, 2) + '\n')
+    await writeFile(join(output, 'observation.json'), JSON.stringify({
+        initial, tab, keyboard, keyboardSpace, presentAttempts, blurred, outsideRelease, outsideTrace,
+        captureLost, lostTrace, cancelled, cancelTrace, pointer, resized, resizedPointer, space, runtimeErrors
+    }, null, 2) + '\n')
     assert.equal(runtimeErrors.length, 0)
 }
 
