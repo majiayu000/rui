@@ -6,12 +6,15 @@ use crate::renderer::primitives::{Primitive, Reach};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod accessibility_regions;
 mod damage;
+mod hit_index;
+use hit_index::{
+    HIT_BLOCK_SIZE, HIT_INDEX_FULL_SCANS, HIT_INDEX_MIN_REGIONS, HitBlock, HitIndex, topmost,
+};
 mod overlay;
 pub use overlay::{OVERLAY_Z, Overlay};
 
@@ -63,139 +66,6 @@ impl HitRegion {
     }
 }
 
-/// Size of a hit-index cell, in logical pixels. Wider than tall because rows, lines
-/// and buttons are; powers of two keep the division that maps a point to its cell
-/// exact.
-const HIT_CELL_WIDTH: f32 = 256.0;
-const HIT_CELL_HEIGHT: f32 = 64.0;
-
-/// Regions spanning more cells than this are scanned on every query instead.
-const HIT_MAX_CELLS_PER_REGION: i64 = 256;
-
-/// Multiplicative hash for cell coordinates. SipHash made registering a long list
-/// several times slower than painting it.
-#[derive(Debug, Default)]
-struct CellHasher(u64);
-
-impl Hasher for CellHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.write_u32(u32::from(*byte));
-        }
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(value)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_i32(&mut self, value: i32) {
-        self.write_u32(value as u32);
-    }
-}
-
-/// Queries in one frame after which `hit_test` builds the grid. Building costs
-/// about as much as 30 linear scans (`benches/hit_test.rs`), so building once that
-/// many have run keeps a frame within twice the cost of the better choice, and a
-/// frame with a handful of queries never builds.
-const HIT_INDEX_MIN_QUERIES: usize = 32;
-
-/// Scenes with fewer regions always scan: a grid lookup costs about as much as
-/// scanning a few dozen regions.
-const HIT_INDEX_MIN_REGIONS: usize = 64;
-
-/// `(layer index, slot in layer)` of a hit region.
-type RegionSlot = (usize, usize);
-
-/// Sparse uniform grid over hit regions, built on demand from the layers.
-#[derive(Debug, Default)]
-struct HitIndex {
-    built: bool,
-    /// The regions overlapping each cell.
-    cells: HashMap<(i32, i32), Vec<RegionSlot>, BuildHasherDefault<CellHasher>>,
-    /// Regions too large (or not finite) for the grid.
-    oversized: Vec<RegionSlot>,
-}
-
-impl HitIndex {
-    fn clear(&mut self) {
-        self.built = false;
-        // Keep the last build's cells and their buffers; drop cells it left empty.
-        self.cells.retain(|_, regions| {
-            let used = !regions.is_empty();
-            regions.clear();
-            used
-        });
-        self.oversized.clear();
-    }
-
-    /// The cell holding `(x, y)`, or `None` outside the grid's `i32` range.
-    fn cell_of(x: f32, y: f32) -> Option<(i32, i32)> {
-        let cell = |value: f32, size: f32| {
-            let cell = (value / size).floor();
-            (cell >= i32::MIN as f32 && cell < i32::MAX as f32).then_some(cell as i32)
-        };
-        Some((cell(x, HIT_CELL_WIDTH)?, cell(y, HIT_CELL_HEIGHT)?))
-    }
-
-    fn build(&mut self, layers: &[Layer]) {
-        // Empty the cells in place: their buffers are what makes a rebuild cheap.
-        self.cells.values_mut().for_each(Vec::clear);
-        self.oversized.clear();
-        for (layer_index, layer) in layers.iter().enumerate() {
-            for (slot, region) in layer.hit_regions.iter().enumerate() {
-                self.insert((layer_index, slot), region.visible_bounds);
-            }
-        }
-        self.built = true;
-    }
-
-    fn insert(&mut self, location: RegionSlot, bounds: Bounds) {
-        // Same edges `Bounds::contains` tests against, so every contained point maps
-        // to a cell this region is filed under.
-        let x1 = bounds.origin.x;
-        let y1 = bounds.origin.y;
-        let x2 = x1 + bounds.size.width;
-        let y2 = y1 + bounds.size.height;
-        let (Some((cx1, cy1)), Some((cx2, cy2))) = (Self::cell_of(x1, y1), Self::cell_of(x2, y2))
-        else {
-            self.oversized.push(location);
-            return;
-        };
-        let span = |from: i32, to: i32| (i64::from(to) - i64::from(from) + 1).max(0);
-        if span(cx1, cx2) * span(cy1, cy2) > HIT_MAX_CELLS_PER_REGION {
-            self.oversized.push(location);
-            return;
-        }
-        for cy in cy1..=cy2 {
-            for cx in cx1..=cx2 {
-                self.cells.entry((cx, cy)).or_default().push(location);
-            }
-        }
-    }
-
-    /// Regions that may contain `point`; a superset of the true hits.
-    fn candidates(&self, point: Point) -> impl Iterator<Item = RegionSlot> + '_ {
-        Self::cell_of(point.x, point.y)
-            .and_then(|cell| self.cells.get(&cell))
-            .into_iter()
-            .flatten()
-            .chain(self.oversized.iter())
-            .copied()
-    }
-}
-
-/// The region containing `point` with the highest `(z_index, order)`.
-fn topmost<'a>(regions: impl Iterator<Item = &'a HitRegion>, point: Point) -> Option<ElementId> {
-    regions
-        .filter(|region| region.contains(point))
-        .max_by_key(|region| (region.z_index, region.order))
-        .map(|region| region.id)
-}
-
 /// A render layer groups primitives and hit regions at a z-index.
 #[derive(Debug, Clone)]
 pub struct Layer {
@@ -205,6 +75,7 @@ pub struct Layer {
     clip_bounds: Option<Bounds>,
     primitive_indices: Vec<usize>,
     hit_regions: Vec<HitRegion>,
+    hit_blocks: SmallVec<[HitBlock; 1]>,
 }
 
 impl Layer {
@@ -216,7 +87,28 @@ impl Layer {
             clip_bounds,
             primitive_indices: Vec::new(),
             hit_regions: Vec::new(),
+            hit_blocks: SmallVec::new(),
         }
+    }
+
+    fn register_hit(&mut self, region: HitRegion) {
+        let block = HitBlock::from_bounds(region.visible_bounds);
+        if self.hit_regions.len().is_multiple_of(HIT_BLOCK_SIZE) {
+            self.hit_blocks.push(block);
+        } else {
+            self.hit_blocks
+                .last_mut()
+                .expect("open hit block")
+                .extend(block);
+        }
+        self.hit_regions.push(region);
+    }
+
+    fn hit_candidates(&self, point: Point) -> impl Iterator<Item = &[HitRegion]> {
+        self.hit_blocks
+            .iter()
+            .zip(self.hit_regions.chunks(HIT_BLOCK_SIZE))
+            .filter_map(move |(block, regions)| block.contains(point).then_some(regions))
     }
 
     pub fn id(&self) -> LayerId {
@@ -285,8 +177,8 @@ pub struct Scene {
 
     next_hit_order: usize,
 
-    /// Hit tests since the last `clear`, which decide when to build `hit_index`.
-    hit_queries: Cell<usize>,
+    /// Region and block bounds tested during this frame.
+    hit_regions_scanned: Cell<usize>,
 
     hit_index: RefCell<HitIndex>,
 
@@ -317,7 +209,7 @@ impl Scene {
             active_layers: smallvec::smallvec![root_id],
             accessibility_regions: Default::default(),
             next_hit_order: 0,
-            hit_queries: Cell::new(0),
+            hit_regions_scanned: Cell::new(0),
             hit_index: RefCell::default(),
             overlays: overlay::OverlayLayers::default(),
             selection: None,
@@ -339,14 +231,16 @@ impl Scene {
         self.replayed_from = 0;
         self.moved = Reach::Nothing;
         self.layer_stack.clear();
-        self.layers.clear();
+        self.layers.truncate(1);
+        let root = &mut self.layers[0];
+        root.primitive_indices.clear();
+        root.hit_regions.clear();
+        root.hit_blocks.clear();
         self.active_layers.clear();
+        self.active_layers.push(root.id);
         self.accessibility_regions.clear();
-        let root_id = LayerId(0);
-        self.layers.push(Layer::new(root_id, 0, ZIndex::ROOT, None));
-        self.active_layers.push(root_id);
         self.next_hit_order = 0;
-        self.hit_queries.set(0);
+        self.hit_regions_scanned.set(0);
         self.hit_index.get_mut().clear();
         self.overlays.clear();
     }
@@ -606,7 +500,7 @@ impl Scene {
         self.next_hit_order += 1;
 
         if let Some(layer) = self.active_layer_mut() {
-            layer.hit_regions.push(region);
+            layer.register_hit(region);
         }
         self.hit_index.get_mut().built = false;
 
@@ -615,18 +509,28 @@ impl Scene {
 
     /// Hit test a point, returning the topmost registered element.
     ///
-    /// A frame's first queries scan every region. A frame that keeps querying a
-    /// large scene builds a grid index once and then tests only the regions filed
-    /// under the point's cell.
+    /// A frame's first queries skip blocks of regions outside the point. A
+    /// frame with many queries can still use the grid for dense hit testing.
     pub fn hit_test(&self, point: Point) -> Option<ElementId> {
-        let queries = self.hit_queries.get() + 1;
-        self.hit_queries.set(queries);
-        if queries < HIT_INDEX_MIN_QUERIES || self.next_hit_order < HIT_INDEX_MIN_REGIONS {
+        let work = self.hit_regions_scanned.get();
+        if self.next_hit_order < HIT_INDEX_MIN_REGIONS
+            || work < self.next_hit_order.saturating_mul(HIT_INDEX_FULL_SCANS)
+        {
+            // Count the bounds checked too, so repeated misses eventually use the grid.
+            let mut scanned = self
+                .layers
+                .iter()
+                .map(|layer| layer.hit_blocks.len())
+                .sum::<usize>();
             let regions = self
                 .layers
                 .iter()
-                .flat_map(|layer| layer.hit_regions.iter());
-            return topmost(regions, point);
+                .flat_map(|layer| layer.hit_candidates(point))
+                .inspect(|regions| scanned += regions.len())
+                .flatten();
+            let hit = topmost(regions, point);
+            self.hit_regions_scanned.set(work.saturating_add(scanned));
+            return hit;
         }
 
         let mut index = self.hit_index.borrow_mut();
