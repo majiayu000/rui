@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RUI browser counter</title>
+<style>
+  body { margin: 20px 32px; }
+  canvas { display: block; width: calc(100vw - 64px); height: calc(100vh - 40px); }
+  canvas[hidden] { display: none; }
+</style>
+<canvas tabindex="0" aria-label="RUI counter"></canvas>
+<p role="alert" hidden></p>
+<script type="module">
+  import init, { CounterCanvas } from "./rui_browser_counter.js";
+
+  const canvas = document.querySelector("canvas");
+  const errorMessage = document.querySelector("[role=alert]");
+
+  function resizeBuffer() {
+    const scale = window.devicePixelRatio;
+    const width = Math.round(canvas.clientWidth * scale);
+    const height = Math.round(canvas.clientHeight * scale);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    return scale;
+  }
+
+  function showError(error) {
+    canvas.hidden = true;
+    errorMessage.hidden = false;
+    errorMessage.textContent = String(error);
+  }
+
+  async function start() {
+    if (!navigator.gpu) throw new Error("WebGPU is unavailable in this browser.");
+    await init();
+    const response = await fetch("./JetBrainsMono-Regular.ttf");
+    if (!response.ok) throw new Error("Unable to load the counter font.");
+    const font = new Uint8Array(await response.arrayBuffer());
+    const app = await CounterCanvas.open(canvas, font, resizeBuffer());
+    const report = () => { canvas.dataset.countLabel = app.counter_label(); };
+    const update = (action) => {
+      try {
+        action();
+        report();
+      } catch (error) {
+        showError(error);
+      }
+    };
+
+    for (const type of ["pointerdown", "pointerup"]) {
+      canvas.addEventListener(type, (event) => {
+        if (event.button !== 0) return;
+        if (type === "pointerdown") canvas.focus();
+        const bounds = canvas.getBoundingClientRect();
+        update(() => app.pointer(event.clientX - bounds.left, event.clientY - bounds.top, type === "pointerdown"));
+      });
+    }
+    canvas.addEventListener("keydown", (event) => {
+      if ((event.key === "Enter" || event.key === " ") &&
+          !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        event.preventDefault();
+        update(() => app.key(event.key, event.repeat));
+      }
+    });
+
+    let pendingResize;
+    function resize() {
+      if (pendingResize !== undefined) return;
+      pendingResize = requestAnimationFrame(() => {
+        pendingResize = undefined;
+        if (canvas.hidden || !canvas.clientWidth || !canvas.clientHeight) return;
+        const scale = resizeBuffer();
+        update(() => app.resize(canvas.width, canvas.height, scale));
+      });
+    }
+    new ResizeObserver(resize).observe(canvas);
+    window.addEventListener("resize", resize);
+    function watchScale() {
+      matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener("change", () => {
+        resize();
+        watchScale();
+      }, { once: true });
+    }
+    watchScale();
+    report();
+  }
+
+  start().catch(showError);
+</script>
+</html>

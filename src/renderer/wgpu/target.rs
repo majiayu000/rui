@@ -72,6 +72,7 @@ fn target_texture(
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn texture_extent(value: f32, axis: &str) -> Result<u32, RendererError> {
     if !value.is_finite() || value <= 0.0 {
         return Err(RendererError::render_failed(format!(
@@ -125,6 +126,7 @@ impl WgpuRenderer {
         Ok(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn capture_frame_pixels(
         &mut self,
         scene: &Scene,
@@ -135,6 +137,7 @@ impl WgpuRenderer {
 
     /// Render and read back a frame at `scale_factor` device pixels per logical
     /// pixel. The pixels are `viewport_size * scale_factor` RGBA rows.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn capture_frame_pixels_at_scale(
         &mut self,
         scene: &Scene,
@@ -158,6 +161,7 @@ impl WgpuRenderer {
     /// [`Self::capture_frame_pixels_at_scale`] through `target`, as a window
     /// presents: only the scene's damage is drawn again when `target` shows the
     /// previous frame.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn capture_retained_pixels_at_scale(
         &mut self,
         scene: &Scene,
@@ -173,6 +177,7 @@ impl WgpuRenderer {
         self.read_rgba(&texture)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn capture_texture(&self, width: u32, height: u32) -> wgpu::Texture {
         target_texture(
             &self.device,
@@ -183,6 +188,7 @@ impl WgpuRenderer {
     }
 
     /// Waits for the GPU and reads `texture` back as RGBA rows.
+    #[cfg(not(target_arch = "wasm32"))]
     fn read_rgba(&self, texture: &wgpu::Texture) -> Result<Vec<u8>, RendererError> {
         let (width, height) = (texture.width(), texture.height());
         let row = width * 4;

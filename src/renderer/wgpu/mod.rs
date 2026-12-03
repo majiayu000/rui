@@ -166,34 +166,50 @@ pub struct WgpuRenderer {
 }
 
 impl WgpuRenderer {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn new() -> Result<Self, RendererError> {
         Self::with_resource_limits(RendererResourceLimits::default())
     }
 
     /// Opens the default adapter of the platform's native backends.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_resource_limits(limits: RendererResourceLimits) -> Result<Self, RendererError> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = request_adapter(&instance, None)?;
-        Self::on_adapter(&adapter, limits)
+        pollster::block_on(async {
+            let adapter = request_adapter(&instance, None).await?;
+            Self::on_adapter(&adapter, limits).await
+        })
     }
 
     /// A renderer on a device of `adapter`.
-    fn on_adapter(
+    async fn on_adapter(
         adapter: &wgpu::Adapter,
         limits: RendererResourceLimits,
     ) -> Result<Self, RendererError> {
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("rui"),
-            required_limits: wgpu::Limits::default(),
-            ..Default::default()
-        }))
-        .map_err(|err| RendererError::backend_unavailable(format!("no wgpu device: {err}")))?;
-        Self::from_device(device, queue, adapter.get_info(), limits)
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor {
+                label: Some("rui"),
+                required_limits: wgpu::Limits::default(),
+                ..Default::default()
+            })
+            .await
+            .map_err(|err| RendererError::backend_unavailable(format!("no wgpu device: {err}")))?;
+        Self::from_device_async(device, queue, adapter.get_info(), limits).await
     }
 
     /// A renderer drawing with `device`, which must allow
     /// [`wgpu::Limits::default`].
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn from_device(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        adapter_info: wgpu::AdapterInfo,
+        limits: RendererResourceLimits,
+    ) -> Result<Self, RendererError> {
+        pollster::block_on(Self::from_device_async(device, queue, adapter_info, limits))
+    }
+
+    async fn from_device_async(
         device: wgpu::Device,
         queue: wgpu::Queue,
         adapter_info: wgpu::AdapterInfo,
@@ -294,7 +310,7 @@ impl WgpuRenderer {
         };
         let empty_page = empty(wgpu::TextureFormat::R8Unorm);
         let empty_color_page = empty(wgpu::TextureFormat::Rgba8UnormSrgb);
-        if let Some(err) = pollster::block_on(scope.pop()) {
+        if let Some(err) = scope.pop().await {
             return Err(RendererError::render_failed(format!(
                 "failed to create the wgpu pipelines: {err}"
             )));
@@ -439,15 +455,17 @@ impl Renderer for WgpuRenderer {
 
 /// The default adapter of the instance's backends, able to present to
 /// `surface` when one is given.
-fn request_adapter(
+async fn request_adapter(
     instance: &wgpu::Instance,
     surface: Option<&wgpu::Surface<'_>>,
 ) -> Result<wgpu::Adapter, RendererError> {
-    pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        compatible_surface: surface,
-        ..Default::default()
-    }))
-    .map_err(|err| RendererError::backend_unavailable(format!("no wgpu adapter: {err}")))
+    instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            compatible_surface: surface,
+            ..Default::default()
+        })
+        .await
+        .map_err(|err| RendererError::backend_unavailable(format!("no wgpu adapter: {err}")))
 }
 
 fn check_format(texture: &wgpu::Texture) -> Result<(), RendererError> {
