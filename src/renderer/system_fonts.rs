@@ -18,7 +18,7 @@ const MAX_FACES_PER_FILE: u32 = 16;
 /// Font files by family, probed in order; missing files are skipped. macOS
 /// first, then the paths Debian, Fedora and Arch install common families to,
 /// each Linux text family with its bold face so `bold()` text has one.
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 const FONT_CANDIDATES: [(&str, &str); 44] = [
     ("Arial", "/System/Library/Fonts/Supplemental/Arial.ttf"),
     ("Arial", "/System/Library/Fonts/Supplemental/Arial Bold.ttf"),
@@ -154,11 +154,17 @@ const WINDOWS_FONT_CANDIDATES: [(&str, &str); 7] = [
     ("Consolas", "consola.ttf"),
 ];
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn font_candidates() -> impl Iterator<Item = (&'static str, Cow<'static, str>)> {
     FONT_CANDIDATES
         .into_iter()
         .map(|(family, path)| (family, Cow::Borrowed(path)))
+}
+
+// A browser has no process font filesystem. It uses its registered font data.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) fn font_candidates() -> impl Iterator<Item = (&'static str, Cow<'static, str>)> {
+    std::iter::empty()
 }
 
 #[cfg(windows)]

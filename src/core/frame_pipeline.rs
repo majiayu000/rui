@@ -16,8 +16,11 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::sync::OnceLock;
+#[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 use taffy::prelude::{AvailableSpace, NodeId, TaffyTree};
+#[cfg(target_arch = "wasm32")]
+use web_time::Instant;
 
 /// Whether `RUI_VERIFY_REPLAY=1` asks every painted frame to be checked
 /// against a full repaint.

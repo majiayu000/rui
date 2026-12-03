@@ -15,14 +15,31 @@ pub struct WindowSurface {
 impl WgpuRenderer {
     /// A renderer on an adapter that can present to `surface`, and the surface
     /// configured for it at `width` by `height` device pixels.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn with_surface(
         instance: &wgpu::Instance,
         surface: wgpu::Surface<'static>,
         (width, height): (u32, u32),
         limits: RendererResourceLimits,
     ) -> Result<(Self, WindowSurface), RendererError> {
-        let adapter = request_adapter(instance, Some(&surface))?;
-        let renderer = Self::on_adapter(&adapter, limits)?;
+        pollster::block_on(Self::with_surface_async(
+            instance,
+            surface,
+            (width, height),
+            limits,
+        ))
+    }
+
+    /// A renderer and its configured surface without blocking the event loop.
+    /// In a browser, create the surface from `wgpu::SurfaceTarget::Canvas`.
+    pub async fn with_surface_async(
+        instance: &wgpu::Instance,
+        surface: wgpu::Surface<'static>,
+        (width, height): (u32, u32),
+        limits: RendererResourceLimits,
+    ) -> Result<(Self, WindowSurface), RendererError> {
+        let adapter = request_adapter(instance, Some(&surface)).await?;
+        let renderer = Self::on_adapter(&adapter, limits).await?;
         let mut config = surface
             .get_default_config(&adapter, width.max(1), height.max(1))
             .ok_or_else(|| {

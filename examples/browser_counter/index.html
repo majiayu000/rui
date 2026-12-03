@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RUI browser counter</title>
+<style>
+  body { margin: 20px 32px; }
+  canvas { display: block; width: calc(100vw - 64px); height: calc(100vh - 40px); }
+  canvas[hidden] { display: none; }
+</style>
+<canvas tabindex="0" aria-label="RUI counter"></canvas>
+<p role="alert" hidden></p>
+<script type="module">
+  import init, { CounterCanvas } from "./rui_browser_counter.js";
+
+  const canvas = document.querySelector("canvas");
+  const errorMessage = document.querySelector("[role=alert]");
+
+  function resizeBuffer() {
+    const scale = window.devicePixelRatio;
+    const width = Math.round(canvas.clientWidth * scale);
+    const height = Math.round(canvas.clientHeight * scale);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    return scale;
+  }
+
+  function showError(error) {
+    canvas.hidden = true;
+    errorMessage.hidden = false;
+    errorMessage.textContent = String(error);
+  }
+
+  async function start() {
+    if (!navigator.gpu) throw new Error("WebGPU is unavailable in this browser.");
+    await init();
+    const response = await fetch("./JetBrainsMono-Regular.ttf");
+    if (!response.ok) throw new Error("Unable to load the counter font.");
+    const font = new Uint8Array(await response.arrayBuffer());
+    let scale = resizeBuffer();
+    const app = await CounterCanvas.open(canvas, font, scale);
+    let pendingFrame;
+    function draw() {
+      if (pendingFrame !== undefined || canvas.hidden) return;
+      pendingFrame = requestAnimationFrame(() => {
+        pendingFrame = undefined;
+        if (!canvas.clientWidth || !canvas.clientHeight) return;
+        try {
+          const { width, height } = canvas;
+          const nextScale = resizeBuffer();
+          if (width !== canvas.width || height !== canvas.height || scale !== nextScale) {
+            scale = nextScale;
+            app.resize(canvas.width, canvas.height, scale);
+          }
+          if (app.present()) {
+            canvas.dataset.countLabel = app.counter_label();
+          } else {
+            draw();
+          }
+        } catch (error) {
+          showError(error);
+        }
+      });
+    }
+
+    let pointerId = null;
+    function releaseCapture() {
+      const id = pointerId;
+      pointerId = null;
+      if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
+    }
+    function forwardPointer(event, down) {
+      const bounds = canvas.getBoundingClientRect();
+      app.pointer(event.clientX - bounds.left, event.clientY - bounds.top, down);
+      draw();
+    }
+    function cancelPointer() {
+      if (pointerId === null) return;
+      releaseCapture();
+      app.cancel_pointer();
+      draw();
+    }
+
+    canvas.addEventListener("pointerdown", (event) => {
+      if (!event.isPrimary || event.button !== 0 || pointerId !== null) return;
+      canvas.setPointerCapture(event.pointerId);
+      pointerId = event.pointerId;
+      canvas.focus();
+      forwardPointer(event, true);
+    });
+    canvas.addEventListener("pointerup", (event) => {
+      if (event.pointerId !== pointerId) return;
+      if (event.button !== 0) {
+        cancelPointer();
+        return;
+      }
+      releaseCapture();
+      forwardPointer(event, false);
+    });
+    for (const type of ["pointercancel", "lostpointercapture"]) {
+      canvas.addEventListener(type, (event) => {
+        if (event.pointerId === pointerId) cancelPointer();
+      });
+    }
+    canvas.addEventListener("pointermove", (event) => {
+      // With multiple mouse buttons held, releasing the primary button can
+      // arrive as a move before the last button generates pointerup.
+      if (event.pointerId === pointerId && event.pointerType === "mouse" && !(event.buttons & 1)) {
+        cancelPointer();
+      }
+    });
+    const focus = (focused) => {
+      if (!focused) cancelPointer();
+      app.focus(focused);
+      draw();
+    };
+    canvas.addEventListener("focus", () => focus(true));
+    canvas.addEventListener("blur", () => focus(false));
+    if (document.activeElement === canvas) focus(true);
+    canvas.addEventListener("keydown", (event) => {
+      if ((event.key === "Enter" || event.key === " ") &&
+          !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+        event.preventDefault();
+        app.key(event.key, event.repeat);
+        draw();
+      }
+    });
+
+    new ResizeObserver(draw).observe(canvas);
+    window.addEventListener("resize", draw);
+    function watchScale() {
+      matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener("change", () => {
+        draw();
+        watchScale();
+      }, { once: true });
+    }
+    watchScale();
+    draw();
+  }
+
+  start().catch(showError);
+</script>
+</html>
