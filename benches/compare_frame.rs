@@ -61,6 +61,7 @@ const CASES: [&str; 20] = [
 ];
 mod compare_editor;
 mod compare_grid;
+#[path = "compare_frame/measure.rs"]
 mod compare_measure;
 use compare_measure::measure;
 mod compare_paths;
@@ -79,6 +80,7 @@ mod complex_text;
 #[cfg(target_os = "macos")]
 #[path = "../benchmarks/gpui_compare/gpu_time.rs"]
 mod gpu_time;
+#[path = "compare_frame/process_counters.rs"]
 mod process_counters;
 
 #[cfg(not(any(all(target_os = "macos", feature = "metal"), feature = "wgpu")))]

@@ -20,7 +20,7 @@ from device memory and window presentation.
 
 ## What the bench counts on Linux
 
-`benches/process_counters.rs` reads the process on both systems:
+`benches/compare_frame/process_counters.rs` reads the process on both systems:
 
 | | macOS | Linux |
 |---|---|---|

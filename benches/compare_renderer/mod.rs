@@ -253,7 +253,10 @@ impl BenchRenderer {
     /// Whether each frame commits exactly one command buffer, as Metal's does.
     #[cfg(target_os = "macos")]
     pub fn one_buffer_per_frame(&self) -> bool {
-        matches!(self, Self::Metal(_))
+        #[cfg(feature = "metal")]
+        return matches!(self, Self::Metal(_));
+        #[cfg(not(feature = "metal"))]
+        false
     }
 
     /// Draw calls and instances of the last frame.
