@@ -183,6 +183,7 @@ impl<T> FrameData<T> {
 
     /// The tiles and edges of kept paths at the start of `path_tiles` and
     /// `path_edges`.
+    #[cfg(feature = "wgpu")]
     pub(crate) fn kept_paths(&self) -> ArenaMark {
         self.arena
     }
