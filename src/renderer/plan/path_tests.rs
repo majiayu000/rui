@@ -167,6 +167,36 @@ fn tiles_inside_merge_and_only_visible_ones_are_made() {
 }
 
 #[test]
+fn clipped_tile_bands_keep_edges_from_above_and_on_boundaries() {
+    let path = geometry(
+        &[
+            (4.5, -48.0),
+            (53.25, -48.0),
+            (52.0, -16.0),
+            (62.75, 0.0),
+            (41.0, 16.0),
+            (60.25, 32.0),
+            (29.0, 64.0),
+            (2.5, 32.0),
+        ],
+        None,
+    );
+    let visible = [9.0, -31.0, 59.0, 48.0];
+    let (tiles, edges) = tiled(&path, visible);
+    for y in -31..48 {
+        for x in 9..59 {
+            let point = [x as f32 + 0.5, y as f32 + 0.5];
+            let whole = coverage(&path.edges, point);
+            let tiled = tile_coverage(&tiles, &edges, point);
+            assert!(
+                (whole - tiled).abs() < 1e-3,
+                "{point:?}: {whole} vs {tiled}"
+            );
+        }
+    }
+}
+
+#[test]
 fn kept_tiles_match_new_ones_in_the_new_color() {
     let star: Vec<(f32, f32)> = (0..10)
         .map(|point| {
