@@ -218,37 +218,69 @@ impl PathGeometry {
         };
         let first = tiles.len();
         let size = TILE as f32;
-        // Edges by top, so each band takes up only the edges reaching it.
-        scratch.by_top.clear();
-        scratch
-            .by_top
-            .extend((0..self.edges.len() as u32).filter(|&index| {
-                let [_, ay, _, by] = self.edges[index as usize];
-                ay != by
-            }));
+        let first_band = (area[1] / size).floor();
+        let band_count = ((area[3] / size).ceil() - first_band) as usize;
+        let mut top = first_band * size;
         let path_edges = &self.edges;
         let top_of = |index: u32| {
             let [_, ay, _, by] = path_edges[index as usize];
             ay.min(by)
         };
-        scratch
-            .by_top
-            .sort_unstable_by(|&a, &b| top_of(a).total_cmp(&top_of(b)));
+        let by_top = &mut scratch.by_top;
         scratch.reaching.clear();
-        let mut next = 0;
-        let mut top = (area[1] / size).floor() * size;
-        while top < area[3] {
-            let bottom = top + size;
-            while next < scratch.by_top.len() && top_of(scratch.by_top[next]) < bottom {
-                scratch.reaching.push(scratch.by_top[next]);
-                next += 1;
+        if band_count > 1 && band_count <= path_edges.len() {
+            // Winding is a sum. When the first affected band is known,
+            // it can take its edges directly without sorting their y values.
+            bucket(
+                path_edges,
+                band_count,
+                |&[_, ay, _, by]| {
+                    if ay == by || ay.max(by) <= top {
+                        return -1;
+                    }
+                    ((ay.min(by) / size).floor() - first_band).max(0.0) as i64
+                },
+                by_top,
+            );
+            for row in 0..band_count {
+                scratch.reaching.retain(|&index| {
+                    let [_, ay, _, by] = path_edges[index as usize];
+                    ay.max(by) > top
+                });
+                scratch
+                    .reaching
+                    .extend_from_slice(scratch.by_top.column(row));
+                self.push_band(&band, top, scratch, tiles, edges);
+                top += size;
             }
-            scratch.reaching.retain(|&index| {
-                let [_, ay, _, by] = path_edges[index as usize];
-                ay.max(by) > top
-            });
-            self.push_band(&band, top, scratch, tiles, edges);
-            top = bottom;
+        } else {
+            // A sparse path can span many bands with only a few edges.
+            by_top.items.clear();
+            by_top
+                .items
+                .extend((0..path_edges.len() as u32).filter(|&index| {
+                    let [_, ay, _, by] = path_edges[index as usize];
+                    ay != by
+                }));
+            by_top
+                .items
+                .sort_unstable_by(|&a, &b| top_of(a).total_cmp(&top_of(b)));
+            let mut next = 0;
+            while top < area[3] {
+                let bottom = top + size;
+                while next < scratch.by_top.items.len()
+                    && top_of(scratch.by_top.items[next]) < bottom
+                {
+                    scratch.reaching.push(scratch.by_top.items[next]);
+                    next += 1;
+                }
+                scratch.reaching.retain(|&index| {
+                    let [_, ay, _, by] = path_edges[index as usize];
+                    ay.max(by) > top
+                });
+                self.push_band(&band, top, scratch, tiles, edges);
+                top = bottom;
+            }
         }
         tiles[first..]
             .iter()
@@ -567,7 +599,7 @@ struct Band {
 /// Storage `push_tiles` reuses.
 #[derive(Default)]
 pub(super) struct TileScratch {
-    by_top: Vec<u32>,
+    by_top: Buckets,
     /// The edges reaching the current band.
     reaching: Vec<u32>,
     band: Vec<BandEdge>,
@@ -585,7 +617,7 @@ struct BandEdge {
     leave: i64,
 }
 
-/// Indices grouped by column, by counting sort.
+/// Indices grouped by tile band or column, by counting sort.
 #[derive(Default)]
 struct Buckets {
     starts: Vec<u32>,
@@ -599,15 +631,10 @@ impl Buckets {
 }
 
 /// Groups `edges` into `columns` buckets by `key`; keys outside are dropped.
-fn bucket(
-    edges: &[BandEdge],
-    columns: usize,
-    key: impl Fn(&BandEdge) -> i64,
-    buckets: &mut Buckets,
-) {
+fn bucket<E>(edges: &[E], columns: usize, key: impl Fn(&E) -> i64, buckets: &mut Buckets) {
     buckets.starts.clear();
     buckets.starts.resize(columns + 2, 0);
-    let slot = |edge: &BandEdge| usize::try_from(key(edge)).ok().filter(|&k| k < columns);
+    let slot = |edge: &E| usize::try_from(key(edge)).ok().filter(|&k| k < columns);
     for edge in edges {
         if let Some(k) = slot(edge) {
             buckets.starts[k + 2] += 1;
