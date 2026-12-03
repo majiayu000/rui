@@ -293,7 +293,13 @@ impl Element for ScrollView {
             .map(|child| child.layout(cx))
             .collect();
 
-        let style = style_to_taffy(&self.style);
+        let mut style = style_to_taffy(&self.style);
+        // This view paints through a clip. Its nested content must not enlarge
+        // an ancestor scroll view.
+        style.overflow = taffy::geometry::Point {
+            x: taffy::style::Overflow::Clip,
+            y: taffy::style::Overflow::Clip,
+        };
         let node = cx
             .new_with_children(style, &child_nodes)
             .expect("Failed to create scroll view layout node");
@@ -325,16 +331,12 @@ impl Element for ScrollView {
         cx.scene.push_layer(bounds);
 
         // Paint children with scroll offset
-        let mut content_right = bounds.x();
-        let mut content_bottom = bounds.y();
         for (child, node) in self
             .children
             .iter_mut()
             .zip(self.child_nodes.iter().copied())
         {
             let child_bounds = cx.child_bounds(node).unwrap_or(bounds);
-            content_right = content_right.max(child_bounds.max_x());
-            content_bottom = content_bottom.max(child_bounds.max_y());
 
             let scrolled_bounds = Bounds::from_xywh(
                 child_bounds.x() - self.state.offset_x,
@@ -346,10 +348,16 @@ impl Element for ScrollView {
             child.paint(&mut child_cx);
         }
 
-        self.state.content_size = Size::new(
-            (content_right - bounds.x()).max(0.0),
-            (content_bottom - bounds.y()).max(0.0),
-        );
+        // A stretched child's box can match the viewport while its content extends beyond it.
+        self.state.content_size = self
+            .layout_node
+            .and_then(|node| cx.taffy.layout(node).ok())
+            .map_or(Size::ZERO, |layout| {
+                Size::new(
+                    bounds.width() + layout.scroll_width(),
+                    bounds.height() + layout.scroll_height(),
+                )
+            });
 
         // Pop clipping mask
         cx.scene.pop_layer();
