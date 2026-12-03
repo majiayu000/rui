@@ -164,18 +164,37 @@ Your application chooses how to handle RUI's `log` output. To enable
 
 ## Hot reload
 
-With the opt-in `hot-reload` feature, edits to a `View::render` body show up in
-the running window without a restart, and every view keeps its state. It uses
-the Dioxus `dx` CLI, whose version must match rui's `subsecond` dependency:
+On macOS, the opt-in `hot-reload` feature patches a `View::render` body while
+the app is running, keeping the view's state. The crates.io release
+`ruikit 0.3.0-rc.1` predates this feature. To try it from the standalone
+counter above, replace its RUI dependency and add a feature that forwards
+to the library:
+
+```toml
+[dependencies]
+rui = { package = "ruikit", git = "https://github.com/majiayu000/rui.git", rev = "a238962c33af879f556b691a1d006d1c4593b699" }
+
+[features]
+hot-reload = ["rui/hot-reload"]
+```
+
+Use the Dioxus CLI version that matches RUI's `subsecond` dependency. Check
+`dx --version` for `dioxus 0.7.10`. If another `dx` is earlier on your
+PATH, use the full path to the Dioxus binary.
 
 ```bash
 cargo install dioxus-cli@0.7.10 --locked
-dx serve --hot-patch --platform macos --example counter --features hot-reload
+dx serve --hot-patch --platform macos --features hot-reload
 ```
 
-Change the title or a color in `examples/counter.rs` and save; the patch
-arrives in a few seconds and the count stays. Only your own binary crate is
-patched: edits to rui, to other crates, or to a view struct's fields need a
-restart. Listener closures and spawned tasks keep their old code until they are
-created again. Without the feature, or without `dx serve`, nothing changes.
-See `docs/adr/0003-hot-reload.md` for the design and its limits.
+From a RUI checkout, add `--example counter` to the same command. Once the app
+opens, increment the counter, change the heading or spacing inside
+`View::render`, and save. Check that the window shows the edit and keeps the
+count. A syntax error can leave the last successful render on screen. If
+`dx` does not print a diagnostic, run `cargo check --features hot-reload` in
+a second terminal, then fix the code and save again.
+
+Edits to RUI, to other libraries, or to a view struct's fields need a restart.
+Existing listener closures and spawned tasks may keep their old code until
+they are created again. See [the hot reload design](adr/0003-hot-reload.md)
+for the full limits.
