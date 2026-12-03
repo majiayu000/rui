@@ -370,6 +370,31 @@ pub fn moving(shapes: &[Shape], turn: usize) -> Shape {
     }
 }
 
+/// Bend each path with a moving piecewise-linear horizontal displacement.
+pub fn deform(shape: &Shape, turn: usize) -> Shape {
+    let phase = turn as f32 * 0.7;
+    let bend = |[x, y]: Point| {
+        let saw = (y / 13.0 + phase).rem_euclid(4.0);
+        [x + (saw - 2.0).abs() - 1.0, y]
+    };
+    match shape {
+        Shape::Fill { outline, color } => Shape::Fill {
+            outline: outline.map(bend),
+            color: *color,
+        },
+        Shape::Stroke { outline, width, color } => Shape::Stroke {
+            outline: outline.map(bend),
+            width: *width,
+            color: *color,
+        },
+        Shape::Circle { center, radius, color } => Shape::Circle {
+            center: bend(*center),
+            radius: *radius,
+            color: *color,
+        },
+    }
+}
+
 /// The 12 icon designs, each 20 paths in a 24 by 24 box.
 pub fn icon_designs() -> Vec<Vec<Shape>> {
     let mut random = Random(0x5eed_0002);
