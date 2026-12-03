@@ -5,6 +5,7 @@ import os
 import re
 import socket
 import struct
+import subprocess
 import sys
 from pathlib import Path
 
@@ -12,6 +13,7 @@ from atspi_tree import Atspi, check, find_node, find_window, wait_for
 from wayland_virtual_pointer import events, message, string
 
 DISPLAY, REGISTRY, FIRST_SYNC, SEAT, MANAGER, IME = range(1, 7)
+POINTER, KEYBOARD = 1, 2
 OBJECTS = {
     "wl_seat": SEAT,
     "zwp_input_method_manager_v2": MANAGER,
@@ -28,6 +30,7 @@ class InputMethod:
         self.events = events(self.sock)
         self.serial = 0
         self.active = False
+        self.capabilities = None
         self.callback = IME
         self.globals = {}
         self.sock.sendall(
@@ -64,6 +67,8 @@ class InputMethod:
                 interface = data[8 : 8 + length - 1].decode()
                 if interface in OBJECTS:
                     self.globals.setdefault(interface, name)
+            if obj == SEAT and opcode == 0:  # wl_seat.capabilities
+                self.capabilities = struct.unpack_from("=I", data)[0]
             if obj == IME:
                 if opcode in (0, 1):  # activate / deactivate
                     self.active = opcode == 0
@@ -74,6 +79,11 @@ class InputMethod:
             if ready(obj):
                 return
         raise RuntimeError("Wayland compositor disconnected")
+
+    def wait_capabilities(self, expected):
+        if self.capabilities != expected:
+            self.receive_until(lambda _: self.capabilities == expected)
+        print(f"Wayland seat capabilities {self.capabilities}")
 
     def update_text(self, opcode, data):
         self.sync()  # use the most recent compositor done serial
@@ -98,6 +108,66 @@ def caret_rectangles(log):
             log.read_text(errors="replace"),
         )
     ]
+
+
+def check_pointer_removal(ime, field, value, sway_log, caret_after):
+    """Keep the active text-input object through a keyboard-only seat transition."""
+    ime.wait_capabilities(KEYBOARD)
+    with subprocess.Popen([
+        sys.executable, str(Path(__file__).with_name("wayland_virtual_pointer.py"))
+    ]) as pointer:
+        try:
+            ime.wait_capabilities(POINTER | KEYBOARD)
+            ime.commit("先")
+            wait_for(
+                "first IME commit with pointer attached",
+                lambda: value("Filter") == "先中文" or None,
+            )
+        finally:
+            trace_start = sway_log.stat().st_size
+            pointer.terminate()
+    ime.wait_capabilities(KEYBOARD)
+
+    def new_requests():
+        with sway_log.open("rb") as log:
+            log.seek(trace_start)
+            return log.read()
+
+    # This request comes from the app, so its dispatch of the capability
+    # update has finished before testing the next IME event.
+    wait_for(
+        "application released its pointer object",
+        lambda: re.search(rb"wl_pointer[@#]\d+\.release\(\)", new_requests()),
+    )
+    print(f"Filter after pointer removal {value('Filter')!r}")
+
+    subprocess.run(["wtype", "-s", "100", "-k", "q"], check=True)
+    wait_for("plain key after removing the pointer", lambda: value("Filter") == "先q中文" or None)
+    subprocess.run(["wtype", "-s", "100", "-k", "BackSpace"], check=True)
+    wait_for("restored the original text", lambda: value("Filter") == "先中文" or None)
+    check(True, "plain keyboard input still reaches the focused field")
+
+    destroyed = re.search(rb"zwp_text_input_v3[@#]\d+\.destroy\(\)", new_requests())
+    if destroyed:
+        print("the app destroyed its text-input object on pointer removal")
+    ime.preedit("候")
+    wait_for(
+        "Chinese preedit after pointer removal",
+        lambda: value("Filter") == "先候中文" or None,
+    )
+    check(True, "AT-SPI read preedit '候' at the same insertion point")
+    before_commit = len(caret_rectangles(sway_log))
+    ime.commit("后")
+    wait_for("Chinese commit after pointer removal", lambda: value("Filter") == "先后中文" or None)
+    check(not destroyed, "the app retained the text-input object")
+    check(value("Draft") == "", "committed '先后中文' to Filter, leaving Draft empty")
+    states = field("Filter").get_state_set()
+    check(states.contains(Atspi.StateType.FOCUSED), "Filter is still focused")
+    rect = wait_for(
+        "updated IME caret rectangle after pointer removal",
+        lambda: caret_after(lambda rect: rect[2] > 0 and rect[3] > 1, before_commit),
+    )
+    print(f"caret rectangle after pointer removal {rect}")
 
 
 def main():
@@ -148,6 +218,8 @@ def main():
     )
     print(f"caret rectangle at end {right}, at start {left}")
     check(True, "compositor received the updated IME cursor rectangle")
+    if os.environ.get("RUI_WAYLAND_IME_HOTPLUG") == "1":
+        check_pointer_removal(ime, field, value, sway_log, caret_after)
     ime.sock.close()
 
 

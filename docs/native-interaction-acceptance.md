@@ -111,3 +111,26 @@ text owners now enter `interpretKeyEvents`.
 
 This scripted native check is separate from physical keyboard testing, live IME
 candidate selection, and VoiceOver speech; those were not verified for this change.
+
+## Wayland IME after removing a pointer
+
+On Linux with headless sway, wtype, AT-SPI and a Vulkan driver, run:
+
+```sh
+cargo build --locked --no-default-features --features winit \
+  --example interaction_acceptance --example controls
+RUI_WAYLAND_IME_HOTPLUG=1 dbus-run-session -- scripts/wayland_atspi_tree.sh
+```
+
+The opt-in check keeps a keyboard attached while it adds and removes a virtual
+pointer. It waits for the app to release the pointer, then verifies that plain
+keyboard input and a new Chinese preedit and commit reach the same focused
+field. Filter should read `先候中文` during preedit and `先后中文` after commit.
+Draft stays empty, and the compositor receives the updated caret rectangle.
+
+The registry version of winit 0.30.13 times out at the second preedit. For an
+isolated passing comparison, add a local Cargo patch of winit 0.30.13 that
+[moves text-input destruction to seat removal](https://github.com/rust-windowing/winit/commit/f0a83481c233c714d061356305f89bace0106f39)
+in `src/platform_impl/linux/wayland/seat/mod.rs`, update the local lockfile and
+rebuild both examples. This check is opt-in until the project's stable winit
+dependency carries the fix. See [RUI #403](https://github.com/majiayu000/rui/issues/403).
