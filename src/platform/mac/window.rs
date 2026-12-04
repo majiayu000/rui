@@ -132,9 +132,9 @@ impl MacWindow {
         self.metal_layer.nextDrawable()
     }
 
-    pub(crate) fn drawable_extent(&self) -> (u64, u64) {
+    pub(crate) fn drawable_extent(&self) -> (usize, usize) {
         let size: NSSize = unsafe { msg_send![&*self.metal_layer, drawableSize] };
-        (size.width as u64, size.height as u64)
+        (size.width as usize, size.height as usize)
     }
 
     fn scale_factor(&self) -> f32 {

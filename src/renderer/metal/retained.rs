@@ -106,7 +106,7 @@ impl RetainedTarget {
         Self::default()
     }
 
-    pub(crate) fn keep_same_paint(&mut self, scene: &Scene, extent: (u64, u64)) -> bool {
+    pub(crate) fn keep_same_paint(&mut self, scene: &Scene, extent: (usize, usize)) -> bool {
         self.font_generation == crate::renderer::system_fonts::system_font_generation()
             && self
                 .texture
