@@ -1,10 +1,12 @@
 //! AppKit delegate-backed lifecycle signals.
 
+use super::events::{MAC_REDRAW_EVENT_DATA, post_application_event};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationDelegate, NSApplicationTerminateReply, NSWindow, NSWindowDelegate,
+    NSWindowOcclusionState,
 };
 use objc2_foundation::{MainThreadMarker, NSNotification, NSObject, NSObjectProtocol};
 use std::cell::RefCell;
@@ -121,6 +123,24 @@ define_class!(
         #[unsafe(method(windowDidResignKey:))]
         fn window_did_resign_key(&self, _notification: &NSNotification) {
             self.push_event(MacLifecycleEvent::FocusChanged(false));
+        }
+
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn window_did_change_occlusion_state(&self, notification: &NSNotification) {
+            let Some(window) = notification
+                .object()
+                .and_then(|object| object.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+            if window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+                && let Err(err) =
+                    post_application_event(window.windowNumber(), MAC_REDRAW_EVENT_DATA)
+            {
+                log::error!("failed to request redraw when a window became visible: {err}");
+            }
         }
 
         #[unsafe(method(windowDidMiniaturize:))]

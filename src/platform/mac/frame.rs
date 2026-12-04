@@ -17,7 +17,7 @@ use crate::platform::frame_driver::dispatch_key;
 #[cfg(test)]
 use crate::platform::frame_driver::should_forward_key_event_to_tree;
 use crate::platform::mac::accessibility::MacAccessibilityActionRequest;
-use crate::platform::mac::app::{OrderedInputEvent, schedule_platform_redraw};
+use crate::platform::mac::app::OrderedInputEvent;
 use crate::platform::mac::ime_state::{
     NativeImeState, cancel_composition_if_owner_lost, dispatch_text_input_event,
 };
@@ -36,7 +36,8 @@ pub(crate) struct NativeFrameEvents {
 /// Runs the `DispatchEvents` stage for the native runner.
 ///
 /// Returns whether a resize was applied, so the caller can advance the size it
-/// compares against on the next poll.
+/// compares against on the next poll. Changes here are painted by this frame.
+/// Notifications for rebuilds remain pending and drive the next iteration.
 pub(crate) fn dispatch_native_events<E>(
     presenter: &mut Presenter<E>,
     context: &mut AppContext,
@@ -48,7 +49,7 @@ where
     E: Element,
 {
     if cancel_composition_if_owner_lost(presenter, window, ime_state) {
-        schedule_platform_redraw(window, context, RedrawSource::PlatformInput);
+        context.mark_redraw_from(RedrawSource::PlatformInput);
     }
 
     if events.viewport_changed {
@@ -61,24 +62,24 @@ where
     if let Some(is_focused) = events.focus_changed {
         presenter.handle_window_focus(is_focused);
         cancel_composition_if_owner_lost(presenter, window, ime_state);
-        schedule_platform_redraw(window, context, RedrawSource::PlatformFocus);
+        context.mark_redraw_from(RedrawSource::PlatformFocus);
     }
 
     if events.close_requested {
         // The app loop closes the window, and quits if that was the last one.
         presenter.handle_window_event(&Event::WindowClose);
-        schedule_platform_redraw(window, context, RedrawSource::PlatformLifecycle);
+        context.mark_redraw_from(RedrawSource::PlatformLifecycle);
     }
 
     if let Some(focused) = events.automation_focused_element {
         presenter.set_focused_element(Some(focused));
         if cancel_composition_if_owner_lost(presenter, window, ime_state) {
-            schedule_platform_redraw(window, context, RedrawSource::PlatformInput);
+            context.mark_redraw_from(RedrawSource::PlatformInput);
         }
     }
 
     if presenter.dispatch_menu_actions(context) {
-        schedule_platform_redraw(window, context, RedrawSource::PlatformInput);
+        context.mark_redraw_from(RedrawSource::PlatformInput);
     }
 
     for event in &events.ordered_input_events {
@@ -127,12 +128,15 @@ where
         };
         let focus_cancelled = cancel_composition_if_owner_lost(presenter, window, ime_state);
         if handled || redraw_requested || focus_cancelled {
-            schedule_platform_redraw(window, context, redraw_source);
+            context.mark_redraw_from(redraw_source);
         }
     }
 
+    // A child-view listener can have queued changes without setting a frame
+    // flag yet. Promote those notifications before AppKit decides to wait.
+    context.notify_queued_views();
     if context.consume_runtime_view_notification() {
-        schedule_platform_redraw(window, context, RedrawSource::ViewNotification);
+        context.mark_redraw_from(RedrawSource::ViewNotification);
     }
 
     events.viewport_changed

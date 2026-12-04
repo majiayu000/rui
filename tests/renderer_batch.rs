@@ -176,9 +176,10 @@ fn clips_hold_inside_a_shared_draw() {
     ]);
     let pixels = capture(&mut renderer, &frame);
 
-    // The background inside its clip draws with the simple pipeline; the two
-    // quads crossing theirs share the next draw.
-    assert_eq!(renderer.last_frame_stats().draw_calls, 2);
+    // Metal clears to the opaque background before drawing both clipped quads
+    // in one batch. Check that both quads were encoded as well as their pixels.
+    let stats = renderer.last_frame_stats();
+    assert_eq!((stats.draw_calls, stats.instances), (1, 2));
     for (x, y, inside) in [
         (10, 10, true),
         (29, 29, true),

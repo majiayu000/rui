@@ -207,6 +207,61 @@ fn overlap_order_draws_what_scene_order_draws() {
     );
 }
 
+#[test]
+fn opaque_attachment_clear_matches_an_equivalent_drawn_background() {
+    let mut renderer = match MetalRenderer::new() {
+        Ok(renderer) => renderer,
+        Err(RendererError::BackendUnavailable(_)) => return,
+        Err(err) => panic!("metal renderer should initialize: {err}"),
+    };
+    let viewport = Size::new(WIDTH, HEIGHT);
+    let quad = |bounds, background| Primitive::Quad {
+        bounds,
+        background,
+        border_color: Rgba::new(0.0, 0.0, 0.0, 0.0),
+        border_widths: Edges::ZERO,
+        corner_radii: Corners::ZERO,
+    };
+    for color in [
+        Rgba::new(0.07, 0.11, 0.15, 1.0),
+        Rgba::new(0.95, 0.5, 0.04, 1.0),
+    ] {
+        let mut clear = Scene::new();
+        clear.insert(quad(Bounds::from_xywh(0.0, 0.0, WIDTH, HEIGHT), color));
+        let mut drawn = Scene::new();
+        drawn.insert(quad(
+            Bounds::from_xywh(0.0, 0.0, WIDTH / 2.0, HEIGHT),
+            color,
+        ));
+        drawn.insert(quad(
+            Bounds::from_xywh(WIDTH / 2.0, 0.0, WIDTH / 2.0, HEIGHT),
+            color,
+        ));
+        for scene in [&mut clear, &mut drawn] {
+            scene.insert(quad(
+                Bounds::from_xywh(35.0, 10.5, 79.0, 75.0),
+                Rgba::new(0.33, 0.75, 0.6, 0.45),
+            ));
+        }
+        for scale in [1.0, 2.0] {
+            let actual = renderer
+                .capture_frame_pixels_at_scale(&clear, viewport, scale)
+                .unwrap();
+            let expected = renderer
+                .capture_frame_pixels_at_scale(&drawn, viewport, scale)
+                .unwrap();
+            if let Some(first) = actual.iter().zip(&expected).position(|(a, b)| a != b) {
+                let pixel = first / 4 * 4;
+                panic!(
+                    "background differs at {scale}x, byte {first}: {:?} != {:?}",
+                    &actual[pixel..pixel + 4],
+                    &expected[pixel..pixel + 4]
+                );
+            }
+        }
+    }
+}
+
 /// Coverage of each device pixel by the exact shape, from 16 x 16 samples: a
 /// fill's nonzero winding, or a stroke's segment rectangles.
 fn reference_coverage(

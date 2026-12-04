@@ -98,11 +98,21 @@ impl RetainedPipelines {
 pub struct RetainedTarget {
     texture: Option<Retained<Texture>>,
     shown: RetainedFrame,
+    font_generation: usize,
 }
 
 impl RetainedTarget {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn keep_same_paint(&mut self, scene: &Scene, extent: (usize, usize)) -> bool {
+        self.font_generation == crate::renderer::system_fonts::system_font_generation()
+            && self
+                .texture
+                .as_ref()
+                .is_some_and(|texture| (texture.width(), texture.height()) == extent)
+            && self.shown.keep_same_paint(scene)
     }
 
     /// The texture to draw `width` by `height` device pixels into, and the
@@ -137,7 +147,8 @@ impl RetainedTarget {
     }
 
     /// Record that the texture now shows `scene`.
-    pub(super) fn drew(&mut self, scene: &Scene) {
+    pub(super) fn drew(&mut self, scene: &Scene, font_generation: usize) {
         self.shown.drew(scene);
+        self.font_generation = font_generation;
     }
 }
