@@ -358,20 +358,7 @@ impl PathGeometry {
         }
         let first = first.max(leftmost);
         let columns = (last - first + 1) as usize;
-        bucket(
-            &scratch.band,
-            columns,
-            // An edge crossing no column enters at i64::MIN, which no
-            // column takes.
-            |edge| edge.enter.saturating_sub(first),
-            &mut scratch.enter,
-        );
-        bucket(
-            &scratch.band,
-            columns,
-            |edge| edge.leave - first,
-            &mut scratch.leave,
-        );
+        scratch.columns.reset(&scratch.band, first, columns);
 
         let tile = |x0: f32, x1: f32, edges: [u32; 2], backdrop: [f32; TILE]| {
             let (y0, y1) = (top.max(band.area[1]), bottom.min(band.area[3]));
@@ -393,15 +380,19 @@ impl PathGeometry {
         for offset in (0..columns).rev() {
             let x = (first + offset as i64) as f32 * size;
             let (x0, x1) = (x.max(band.area[0]), (x + size).min(band.area[2]));
-            let entering = scratch.enter.column(offset);
-            if uncrossed && entering.is_empty() && !backdrop.stale {
+            let mut entering = scratch.columns.heads[offset].enter;
+            if uncrossed && entering == 0 && !backdrop.stale {
                 // Crossed by nothing, with the backdrop of the column to its
                 // right: the same as that column.
                 if let Some(run) = solid.as_mut() {
                     run.0 = x0;
                 }
             } else {
-                scratch.active.extend_from_slice(entering);
+                while entering != 0 {
+                    let index = entering - 1;
+                    scratch.active.push(index);
+                    entering = scratch.columns.next[index as usize].enter;
+                }
                 uncrossed = scratch.active.is_empty();
                 self.push_column(
                     [x0, x1],
@@ -415,10 +406,12 @@ impl PathGeometry {
                 );
             }
             // Edges starting in this column are wholly right of the next one.
-            let leaving = scratch.leave.column(offset);
-            if !leaving.is_empty() {
-                for &index in leaving {
+            let mut leaving = scratch.columns.heads[offset].leave;
+            if leaving != 0 {
+                while leaving != 0 {
+                    let index = leaving - 1;
                     backdrop.add(scratch.band[index as usize].edge, top);
+                    leaving = scratch.columns.next[index as usize].leave;
                 }
                 let band_edges = &scratch.band;
                 scratch
@@ -603,9 +596,7 @@ pub(super) struct TileScratch {
     /// The edges reaching the current band.
     reaching: Vec<u32>,
     band: Vec<BandEdge>,
-    /// Band edges by the column they enter the sweep in, and leave it in.
-    enter: Buckets,
-    leave: Buckets,
+    columns: ColumnEdges,
     /// The band edges crossing the column being swept.
     active: Vec<u32>,
 }
@@ -615,6 +606,40 @@ struct BandEdge {
     edge: [f32; 4],
     enter: i64,
     leave: i64,
+}
+
+/// Each column links the edges entering and leaving it in input order.
+#[derive(Default)]
+struct ColumnEdges {
+    heads: Vec<EdgeLinks>,
+    next: Vec<EdgeLinks>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct EdgeLinks {
+    /// One-based index into the band, with zero marking the end.
+    enter: u32,
+    leave: u32,
+}
+
+impl ColumnEdges {
+    fn reset(&mut self, band: &[BandEdge], first: i64, count: usize) {
+        self.heads.clear();
+        self.heads.resize(count, EdgeLinks::default());
+        self.next.resize(band.len(), EdgeLinks::default());
+        // Prepend in reverse so winding sums and edge lists keep their order.
+        for (index, (edge, links)) in band.iter().zip(&mut self.next).enumerate().rev() {
+            let id = index as u32 + 1;
+            links.enter = usize::try_from(edge.enter.saturating_sub(first))
+                .ok()
+                .and_then(|column| self.heads.get_mut(column))
+                .map_or(0, |column| std::mem::replace(&mut column.enter, id));
+            links.leave = usize::try_from(edge.leave.saturating_sub(first))
+                .ok()
+                .and_then(|column| self.heads.get_mut(column))
+                .map_or(0, |column| std::mem::replace(&mut column.leave, id));
+        }
+    }
 }
 
 /// Indices grouped by tile band or column, by counting sort.
