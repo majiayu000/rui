@@ -1,10 +1,13 @@
 //! Glyph sprites and the atlas page textures they sample.
 
 use super::batch::InstancePool;
+use super::capture::new_texture;
+use super::{Buffer, CommandBuffer, Device, Texture};
 use crate::renderer::text::{GlyphAtlas, GlyphUpload};
-use metal::{
-    Buffer, CommandBufferRef, DeviceRef, MTLBlitOption, MTLOrigin, MTLPixelFormat, MTLSize,
-    MTLStorageMode, MTLTextureType, MTLTextureUsage, Texture, TextureDescriptor,
+use objc2::rc::Retained;
+use objc2_metal::{
+    MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder,
+    MTLOrigin, MTLPixelFormat, MTLSize, MTLStorageMode, MTLTextureUsage,
 };
 
 /// Rows in the staging buffer start on this many bytes.
@@ -19,7 +22,7 @@ pub(super) struct GlyphPages {
     format: MTLPixelFormat,
     bytes_per_pixel: usize,
     epoch: u64,
-    textures: Vec<Texture>,
+    textures: Vec<Retained<Texture>>,
 }
 
 impl GlyphPages {
@@ -50,14 +53,14 @@ impl GlyphPages {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sync(
         &mut self,
-        device: &DeviceRef,
+        device: &Device,
         epoch: u64,
         atlas: &GlyphAtlas,
         mut cleared: Vec<usize>,
         uploads: Vec<GlyphUpload>,
-        command_buffer: &CommandBufferRef,
+        command_buffer: &CommandBuffer,
         staging: &mut InstancePool,
-    ) -> Option<Buffer> {
+    ) -> Option<Retained<Buffer>> {
         if epoch != self.epoch {
             self.textures.clear();
             self.epoch = epoch;
@@ -66,14 +69,13 @@ impl GlyphPages {
             let Some((width, height)) = atlas.page_extent(page) else {
                 break;
             };
-            let desc = TextureDescriptor::new();
-            desc.set_texture_type(MTLTextureType::D2);
-            desc.set_pixel_format(self.format);
-            desc.set_width(u64::from(width));
-            desc.set_height(u64::from(height));
-            desc.set_storage_mode(MTLStorageMode::Private);
-            desc.set_usage(MTLTextureUsage::ShaderRead);
-            self.textures.push(device.new_texture(&desc));
+            self.textures.push(new_texture(
+                device,
+                self.format,
+                (width as usize, height as usize),
+                Some(MTLStorageMode::Private),
+                MTLTextureUsage::ShaderRead,
+            ));
             // A private texture starts undefined. Sprites sample their texels at
             // the centers, but rounding in the filter may weigh in a neighbour,
             // and the padding between glyphs is meant to read 0.
@@ -101,7 +103,7 @@ impl GlyphPages {
             .map(|upload| row_bytes(upload.slot.rect.width) * upload.slot.rect.height as usize)
             .sum();
         let buffer = staging.acquire(device, zero_bytes + upload_bytes);
-        let contents = buffer.contents() as *mut u8;
+        let contents = buffer.contents().cast::<u8>().as_ptr();
         // SAFETY: `acquire` returned a buffer of at least `zero_bytes +
         // upload_bytes`, no command buffer the GPU has not finished reads it,
         // and every write below stays within those bytes.
@@ -117,56 +119,72 @@ impl GlyphPages {
             }
         }
 
-        let blit = command_buffer.new_blit_command_encoder();
+        let blit = command_buffer
+            .blitCommandEncoder()
+            .expect("Metal could not create a blit encoder");
+        // SAFETY: every copy reads within the staging buffer, laid out above,
+        // and writes within its page, which the atlas placed the glyph in.
+        let copy = |offset: usize, row: usize, size: MTLSize, page: usize, origin: MTLOrigin| unsafe {
+            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
+                &buffer,
+                offset,
+                row,
+                0,
+                size,
+                &self.textures[page],
+                0,
+                0,
+                origin,
+                MTLBlitOption::empty(),
+            );
+        };
         for &page in &cleared {
             let Some((width, height)) = atlas.page_extent(page) else {
                 continue;
             };
             for y in (0..height).step_by(CLEAR_ROWS as usize) {
-                blit.copy_from_buffer_to_texture(
-                    &buffer,
+                copy(
                     0,
-                    row_bytes(width) as u64,
-                    0,
-                    MTLSize::new(u64::from(width), u64::from(CLEAR_ROWS.min(height - y)), 1),
-                    &self.textures[page],
-                    0,
-                    0,
+                    row_bytes(width),
+                    MTLSize {
+                        width: width as usize,
+                        height: CLEAR_ROWS.min(height - y) as usize,
+                        depth: 1,
+                    },
+                    page,
                     MTLOrigin {
                         x: 0,
-                        y: u64::from(y),
+                        y: y as usize,
                         z: 0,
                     },
-                    MTLBlitOption::empty(),
                 );
             }
         }
         let mut offset = zero_bytes;
         for upload in &uploads {
             let rect = upload.slot.rect;
-            blit.copy_from_buffer_to_texture(
-                &buffer,
-                offset as u64,
-                row_bytes(rect.width) as u64,
-                0,
-                MTLSize::new(u64::from(rect.width), u64::from(rect.height), 1),
-                &self.textures[upload.slot.page],
-                0,
-                0,
+            copy(
+                offset,
+                row_bytes(rect.width),
+                MTLSize {
+                    width: rect.width as usize,
+                    height: rect.height as usize,
+                    depth: 1,
+                },
+                upload.slot.page,
                 MTLOrigin {
-                    x: u64::from(rect.x),
-                    y: u64::from(rect.y),
+                    x: rect.x as usize,
+                    y: rect.y as usize,
                     z: 0,
                 },
-                MTLBlitOption::empty(),
             );
             offset += row_bytes(rect.width) * rect.height as usize;
         }
-        blit.end_encoding();
+        blit.endEncoding();
         Some(buffer)
     }
 
     pub(super) fn page(&self, page: usize) -> Option<&Texture> {
-        self.textures.get(page)
+        self.textures.get(page).map(|texture| &**texture)
     }
 }

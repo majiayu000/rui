@@ -18,7 +18,7 @@ name = "rui"
 
 [features]
 default = ["metal", "markdown"]
-metal = ["dep:metal", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:objc2-quartz-core"]
+metal = ["dep:objc2-metal", "dep:dispatch2", "dep:objc2", "dep:objc2-foundation", "dep:objc2-app-kit", "dep:objc2-quartz-core"]
 # Cross-platform rendering through wgpu (ADR 0002): Vulkan, DX12 and Metal.
 wgpu = ["dep:wgpu", "dep:pollster"]
 # Window and input through winit, drawn by the wgpu backend: the runner for
@@ -51,9 +51,8 @@ bytemuck = { version = "1.21", features = ["derive"] }
 taffy = "0.7"
 
 # Metal rendering (macOS)
-metal = { version = "0.31", optional = true }
 objc2 = { version = "0.6", optional = true }
-objc2-foundation = { version = "0.3", features = ["NSRunLoop", "NSDate", "NSString", "NSThread"], optional = true }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSError", "NSRunLoop", "NSDate", "NSString", "NSThread", "NSURL"], optional = true }
 objc2-app-kit = { version = "0.3", features = [
     "NSApplication",
     "NSWindow",
@@ -67,7 +66,31 @@ objc2-app-kit = { version = "0.3", features = [
     "NSCursor",
     "NSPasteboard",
 ], optional = true }
-objc2-quartz-core = { version = "0.3", features = ["CAMetalLayer", "CALayer"], optional = true }
+objc2-quartz-core = { version = "0.3", features = ["CAMetalLayer", "CALayer", "objc2-metal"], optional = true }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "dispatch2",
+    "MTLAllocation",
+    "MTLBinaryArchive",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLSampler",
+    "MTLTexture",
+    "MTLTypes",
+    "objc2-core-foundation",
+], optional = true }
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "block2"], optional = true }
 
 # wgpu rendering. The sprite pipeline needs vertex-stage storage buffers,
 # so the wasm target uses WebGPU. Native entry points block with pollster.
@@ -128,7 +151,17 @@ x11-dl = { version = "2.21", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"], optional = true }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
-metal = "0.31"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLBinaryArchive",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderPipeline",
+] }
 
 [dev-dependencies]
 env_logger = "0.11"

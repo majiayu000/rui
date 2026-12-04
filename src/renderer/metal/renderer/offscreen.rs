@@ -76,7 +76,7 @@ impl MetalRenderer {
         // Every frame listed was committed, so each wait ends.
         while self.frames_in_flight.len() >= MAX_OFFSCREEN_FRAMES_IN_FLIGHT {
             let (_, oldest) = self.frames_in_flight.remove(0);
-            oldest.wait_until_completed();
+            oldest.waitUntilCompleted();
         }
         self.render_to_texture(
             scene,

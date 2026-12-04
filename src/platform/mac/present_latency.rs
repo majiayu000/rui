@@ -45,11 +45,11 @@ fn pending() -> &'static Mutex<HashMap<DrawableKey, PendingPresent>> {
 
 /// Report when `drawable` reaches the screen. Call right before rendering into it.
 pub(crate) fn track(
-    drawable: &metal::MetalDrawableRef,
+    drawable: &crate::renderer::metal::Drawable,
     frame_index: u64,
     event_observed_at: Option<f64>,
 ) {
-    let drawable = drawable as *const metal::MetalDrawableRef as *mut AnyObject;
+    let drawable = drawable as *const crate::renderer::metal::Drawable as *mut AnyObject;
     let key = drawable_key(drawable);
     let present = PendingPresent {
         frame_index,

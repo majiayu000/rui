@@ -1,10 +1,11 @@
 //! Metal renderer implementation
 
 use super::batch::{BufferLayout, InstancePool, bind_vertex_value, write_slice};
-use super::capture::{create_capture_texture, read_texture_rgba, texture_extent};
+use super::capture::{create_capture_texture, new_texture, read_texture_rgba, texture_extent};
 use super::glyph::GlyphPages;
 use super::retained::{RetainedPipelines, RetainedTarget};
 use super::shader_cache::ShaderLibrary;
+use super::{CommandBuffer, Device, Drawable, PipelineState, Texture};
 use crate::core::geometry::{Bounds, Size};
 use crate::renderer::plan::{Draw, FrameData, FramePlanner, ScissorRect, clear_linear};
 use crate::renderer::{
@@ -12,7 +13,10 @@ use crate::renderer::{
     RendererPrimitiveSupport, RendererResourceError, RendererResourceKind, RendererResourceLimits,
     RendererTelemetryRecorder, Scene,
 };
-use metal::*;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_metal::*;
+use objc2_quartz_core::CAMetalDrawable;
 
 mod encoding;
 #[cfg(test)]
@@ -24,7 +28,7 @@ mod resources;
 const MAX_OFFSCREEN_FRAMES_IN_FLIGHT: usize = 3;
 
 /// Steps, in pixels, the kept offscreen texture grows by.
-const OFFSCREEN_GROWTH: u64 = 256;
+const OFFSCREEN_GROWTH: usize = 256;
 
 /// Pixel format of every render target: drawables, captures and offscreen
 /// textures. Blending happens in linear light and stores sRGB-encoded bytes.
@@ -51,19 +55,19 @@ pub struct MetalFrameStats {
 }
 
 /// A frame drawn into a [`RetainedTarget`] and copied to `copy_to`.
-struct Retained<'a> {
+struct RetainedCopy<'a> {
     /// What to draw again, in logical pixels; `None` draws everything.
     damage: Option<Bounds>,
-    copy_to: &'a TextureRef,
+    copy_to: &'a Texture,
 }
 
 impl From<ScissorRect> for MTLScissorRect {
     fn from(rect: ScissorRect) -> Self {
         Self {
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
+            x: rect.x as usize,
+            y: rect.y as usize,
+            width: rect.width as usize,
+            height: rect.height as usize,
         }
     }
 }
@@ -87,27 +91,27 @@ impl PendingMetalRenderer {
 
 /// Metal-based renderer
 pub struct MetalRenderer {
-    device: Device,
-    command_queue: CommandQueue,
-    sprite_pipeline: RenderPipelineState,
+    device: Retained<Device>,
+    command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    sprite_pipeline: Retained<PipelineState>,
     /// Glyphs and aligned plain quads inside their clips: see `simple_fragment`.
-    simple_pipeline: RenderPipelineState,
-    image_pipeline: RenderPipelineState,
+    simple_pipeline: Retained<PipelineState>,
+    image_pipeline: Retained<PipelineState>,
     retained_pipelines: RetainedPipelines,
-    sampler: SamplerState,
+    sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     /// Bound for sprite draws that sample no atlas page.
-    empty_page: Texture,
+    empty_page: Retained<Texture>,
     /// Bound for sprite draws that sample no color atlas page.
-    empty_color_page: Texture,
+    empty_color_page: Retained<Texture>,
     /// Glyph, image and path caches, and the image textures uploaded for them.
-    planner: FramePlanner<Texture>,
+    planner: FramePlanner<Retained<Texture>>,
     glyph_pages: GlyphPages,
     color_pages: GlyphPages,
-    offscreen_target: Option<Texture>,
-    frame: FrameData<Texture>,
+    offscreen_target: Option<Retained<Texture>>,
+    frame: FrameData<Retained<Texture>>,
     instances: InstancePool,
     /// Command buffers the GPU has not finished, with the frame each drew.
-    frames_in_flight: Vec<(u64, CommandBuffer)>,
+    frames_in_flight: Vec<(u64, Retained<CommandBuffer>)>,
     frame_stats: MetalFrameStats,
     /// GPU time of the last frame that waited for completion.
     gpu_time: Option<std::time::Duration>,
@@ -137,26 +141,30 @@ fn pipeline_from(
     library: &ShaderLibrary,
     vertex: &str,
     fragment: &str,
-) -> Result<(RenderPipelineState, RenderPipelineDescriptor), RendererError> {
+) -> Result<
+    (
+        Retained<PipelineState>,
+        Retained<MTLRenderPipelineDescriptor>,
+    ),
+    RendererError,
+> {
     let function = |name: &str| {
         library
             .function(name)
             .map_err(|err| RendererError::render_failed(format!("missing {name} shader: {err}")))
     };
-    let desc = RenderPipelineDescriptor::new();
+    let desc = MTLRenderPipelineDescriptor::new();
     let (vertex_function, fragment_function) = (function(vertex)?, function(fragment)?);
-    desc.set_vertex_function(Some(&vertex_function));
-    desc.set_fragment_function(Some(&fragment_function));
-    let color = desc
-        .color_attachments()
-        .object_at(0)
-        .ok_or_else(|| RendererError::render_failed("render pipeline has no color attachment"))?;
-    color.set_pixel_format(TARGET_PIXEL_FORMAT);
-    color.set_blending_enabled(true);
-    color.set_source_rgb_blend_factor(MTLBlendFactor::SourceAlpha);
-    color.set_destination_rgb_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
-    color.set_source_alpha_blend_factor(MTLBlendFactor::One);
-    color.set_destination_alpha_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
+    desc.setVertexFunction(Some(&vertex_function));
+    desc.setFragmentFunction(Some(&fragment_function));
+    // SAFETY: attachment 0 is within the attachments Metal supports.
+    let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+    color.setPixelFormat(TARGET_PIXEL_FORMAT);
+    color.setBlendingEnabled(true);
+    color.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+    color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
     let pipeline = library.pipeline(device, &desc).map_err(|err| {
         RendererError::render_failed(format!("failed to create {fragment} pipeline: {err}"))
     })?;
@@ -170,7 +178,7 @@ fn blended_pipelines<const N: usize>(
     name: &str,
     source: &str,
     pipelines: [(&str, &str); N],
-) -> Result<([RenderPipelineState; N], String), RendererError> {
+) -> Result<([Retained<PipelineState>; N], String), RendererError> {
     let mut functions: Vec<&str> = Vec::with_capacity(N * 2);
     for (vertex, fragment) in pipelines {
         for function in [vertex, fragment] {
@@ -189,7 +197,7 @@ fn blended_pipelines<const N: usize>(
         descs.push(desc);
     }
     let elapsed = started.elapsed();
-    let descs: Vec<&RenderPipelineDescriptorRef> = descs.iter().map(|desc| &**desc).collect();
+    let descs: Vec<&MTLRenderPipelineDescriptor> = descs.iter().map(|desc| &**desc).collect();
     library.store(device, &descs);
     let states = states
         .try_into()
@@ -200,14 +208,19 @@ fn blended_pipelines<const N: usize>(
 /// The GPU to draw with. `MTLCreateSystemDefaultDevice` picks the GPU of the
 /// main display, which took 35-60 ms in a fresh process, against 13-30 ms to
 /// list the devices. With one GPU, as on Apple silicon, there is no choice to make.
-fn default_device() -> Option<Device> {
-    let mut devices = Device::all();
-    if devices.len() == 1 {
-        devices.pop()
+fn default_device() -> Option<Retained<Device>> {
+    let devices = MTLCopyAllDevices();
+    if devices.count() == 1 {
+        devices.firstObject()
     } else {
-        Device::system_default()
+        MTLCreateSystemDefaultDevice()
     }
 }
+
+// SAFETY: Metal devices, queues, pipelines, samplers, textures and buffers may
+// be used from any thread, and a command buffer here is only touched by the
+// renderer that owns it, so moving the renderer to another thread is sound.
+unsafe impl Send for MetalRenderer {}
 
 impl MetalRenderer {
     pub fn new() -> Result<Self, RendererError> {
@@ -234,7 +247,9 @@ impl MetalRenderer {
         let started = std::time::Instant::now();
         let device = default_device()
             .ok_or_else(|| RendererError::backend_unavailable("Metal device is unavailable"))?;
-        let command_queue = device.new_command_queue();
+        let command_queue = device.newCommandQueue().ok_or_else(|| {
+            RendererError::backend_unavailable("Metal command queue is unavailable")
+        })?;
         let device_time = started.elapsed();
 
         // The shaders load at the same time: compiled from source on a first
@@ -278,22 +293,19 @@ impl MetalRenderer {
         let shaders_time = started.elapsed() - device_time;
 
         // Sampler for images/text
-        let sampler_desc = SamplerDescriptor::new();
-        sampler_desc.set_min_filter(MTLSamplerMinMagFilter::Linear);
-        sampler_desc.set_mag_filter(MTLSamplerMinMagFilter::Linear);
-        sampler_desc.set_address_mode_s(MTLSamplerAddressMode::ClampToEdge);
-        sampler_desc.set_address_mode_t(MTLSamplerAddressMode::ClampToEdge);
-        let sampler = device.new_sampler(&sampler_desc);
+        let sampler_desc = MTLSamplerDescriptor::new();
+        sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
+        sampler_desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        sampler_desc.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        sampler_desc.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        let sampler = device
+            .newSamplerStateWithDescriptor(&sampler_desc)
+            .ok_or_else(|| RendererError::render_failed("failed to create the sampler"))?;
 
-        let page_desc = TextureDescriptor::new();
-        page_desc.set_texture_type(MTLTextureType::D2);
-        page_desc.set_pixel_format(MTLPixelFormat::R8Unorm);
-        page_desc.set_width(1);
-        page_desc.set_height(1);
-        page_desc.set_usage(MTLTextureUsage::ShaderRead);
-        let empty_page = device.new_texture(&page_desc);
-        page_desc.set_pixel_format(MTLPixelFormat::RGBA8Unorm_sRGB);
-        let empty_color_page = device.new_texture(&page_desc);
+        let empty =
+            |format| new_texture(&device, format, (1, 1), None, MTLTextureUsage::ShaderRead);
+        let empty_page = empty(MTLPixelFormat::R8Unorm);
+        let empty_color_page = empty(MTLPixelFormat::RGBA8Unorm_sRGB);
 
         let renderer = Self {
             device,
@@ -388,7 +400,7 @@ impl MetalRenderer {
 
     /// The kept offscreen texture.
     #[cfg(test)]
-    pub(super) fn offscreen_target(&self) -> Option<Texture> {
+    pub(super) fn offscreen_target(&self) -> Option<Retained<Texture>> {
         self.offscreen_target.clone()
     }
 
@@ -404,14 +416,14 @@ impl MetalRenderer {
         &mut self,
         scene: &Scene,
         target: &mut RetainedTarget,
-        drawable: &MetalDrawableRef,
+        drawable: &Drawable,
         viewport_size: Size,
     ) -> Result<(), RendererError> {
         let output = drawable.texture();
         self.render_retained_to(
             scene,
             target,
-            output,
+            &output,
             (output.width(), output.height()),
             viewport_size,
             Some(drawable),
@@ -426,10 +438,10 @@ impl MetalRenderer {
         &mut self,
         scene: &Scene,
         target: &mut RetainedTarget,
-        output: &TextureRef,
-        extent: (u64, u64),
+        output: &Texture,
+        extent: (usize, usize),
         viewport_size: Size,
-        present_drawable: Option<&MetalDrawableRef>,
+        present_drawable: Option<&Drawable>,
         wait_until_completed: bool,
     ) -> Result<(), RendererError> {
         let (texture, damage) =
@@ -441,7 +453,7 @@ impl MetalRenderer {
             viewport_size,
             present_drawable,
             wait_until_completed,
-            Some(Retained {
+            Some(RetainedCopy {
                 damage,
                 copy_to: output,
             }),
@@ -454,13 +466,13 @@ impl MetalRenderer {
     pub fn render(
         &mut self,
         scene: &Scene,
-        drawable: &MetalDrawableRef,
+        drawable: &Drawable,
         viewport_size: Size,
     ) -> Result<(), RendererError> {
         let texture = drawable.texture();
         self.render_to_texture(
             scene,
-            texture,
+            &texture,
             (texture.width(), texture.height()),
             viewport_size,
             Some(drawable),
@@ -474,12 +486,12 @@ impl MetalRenderer {
     fn render_to_texture(
         &mut self,
         scene: &Scene,
-        texture: &TextureRef,
-        extent: (u64, u64),
+        texture: &Texture,
+        extent: (usize, usize),
         viewport_size: Size,
-        present_drawable: Option<&MetalDrawableRef>,
+        present_drawable: Option<&Drawable>,
         wait_until_completed: bool,
-        retained: Option<Retained<'_>>,
+        retained: Option<RetainedCopy<'_>>,
     ) -> Result<(), RendererError> {
         RendererPrimitiveSupport::metal().validate_scene(scene)?;
 
@@ -512,10 +524,10 @@ impl MetalRenderer {
         let built = self.planner.build(
             &mut frame,
             scene,
-            extent,
+            (extent.0 as u64, extent.1 as u64),
             viewport_size,
             damage,
-            &self.device,
+            &*self.device,
         );
         let result = built.and_then(|()| {
             self.encode_frame(
@@ -539,7 +551,7 @@ fn with_color(source: &str) -> String {
 }
 
 impl Renderer for MetalRenderer {
-    type Target = MetalDrawableRef;
+    type Target = Drawable;
 
     fn render(
         &mut self,
@@ -555,11 +567,9 @@ impl Renderer for MetalRenderer {
             RendererDeviceDiagnostics {
                 backend: String::from("metal"),
                 device_name: self.device.name().to_string(),
-                is_headless: self.device.is_headless(),
-                unified_memory: Some(self.device.has_unified_memory()),
-                recommended_max_working_set_size: Some(
-                    self.device.recommended_max_working_set_size(),
-                ),
+                is_headless: self.device.isHeadless(),
+                unified_memory: Some(self.device.hasUnifiedMemory()),
+                recommended_max_working_set_size: Some(self.device.recommendedMaxWorkingSetSize()),
             },
             vec![
                 self.planner.textures.stats(),
@@ -572,19 +582,8 @@ impl Renderer for MetalRenderer {
     }
 }
 
-/// `GPUEndTime - GPUStartTime` of a completed command buffer; metal-rs does not
-/// wrap these properties.
-fn gpu_time(command_buffer: &CommandBufferRef) -> std::time::Duration {
-    // SAFETY: a metal-rs `CommandBufferRef` is the `MTLCommandBuffer` object itself.
-    let object = unsafe {
-        &*(command_buffer as *const CommandBufferRef as *const objc2::runtime::AnyObject)
-    };
-    // SAFETY: both properties are `CFTimeInterval` (f64) getters on MTLCommandBuffer.
-    let (start, end): (f64, f64) = unsafe {
-        (
-            objc2::msg_send![object, GPUStartTime],
-            objc2::msg_send![object, GPUEndTime],
-        )
-    };
+/// `GPUEndTime - GPUStartTime` of a completed command buffer.
+fn gpu_time(command_buffer: &CommandBuffer) -> std::time::Duration {
+    let (start, end) = (command_buffer.GPUStartTime(), command_buffer.GPUEndTime());
     std::time::Duration::from_secs_f64((end - start).max(0.0))
 }

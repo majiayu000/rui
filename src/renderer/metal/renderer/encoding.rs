@@ -1,24 +1,27 @@
 //! Encoding a planned frame into render passes.
 
 use super::*;
+use objc2::Message;
 
 impl MetalRenderer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn encode_frame(
         &mut self,
-        frame: &mut FrameData<Texture>,
-        texture: &TextureRef,
+        frame: &mut FrameData<Retained<Texture>>,
+        texture: &Texture,
         drawable_size: Size,
         viewport_size: Size,
-        present_drawable: Option<&MetalDrawableRef>,
+        present_drawable: Option<&Drawable>,
         wait_until_completed: bool,
-        retained: Option<&Retained<'_>>,
+        retained: Option<&RetainedCopy<'_>>,
     ) -> Result<(), RendererError> {
         // Glyphs placed while building are copied into their pages before any
         // draw samples them.
 
-        let command_queue = self.command_queue.to_owned();
-        let command_buffer = command_queue.new_command_buffer();
+        let command_buffer = self.command_queue.commandBuffer().ok_or_else(|| {
+            RendererError::render_failed("Metal could not create a command buffer")
+        })?;
+        let command_buffer = &*command_buffer;
         let epoch = self.planner.text_cache.epoch();
         let (cleared, uploads) = (
             self.planner.text_cache.take_cleared_pages(),
@@ -47,28 +50,41 @@ impl MetalRenderer {
             &mut self.instances,
         );
 
-        let render_pass_desc = RenderPassDescriptor::new();
+        let render_pass_desc = MTLRenderPassDescriptor::new();
         // Only the drawn extent: a kept offscreen texture may be larger, and
         // every tile of the pass is cleared and stored.
-        render_pass_desc.set_render_target_width(drawable_size.width as u64);
-        render_pass_desc.set_render_target_height(drawable_size.height as u64);
-        let color_attachment = render_pass_desc.color_attachments().object_at(0).unwrap();
-        color_attachment.set_texture(Some(texture));
-        color_attachment.set_store_action(MTLStoreAction::Store);
+        render_pass_desc.setRenderTargetWidth(drawable_size.width as usize);
+        render_pass_desc.setRenderTargetHeight(drawable_size.height as usize);
+        // SAFETY: attachment 0 is within the attachments Metal supports.
+        let color_attachment = unsafe {
+            render_pass_desc
+                .colorAttachments()
+                .objectAtIndexedSubscript(0)
+        };
+        color_attachment.setTexture(Some(texture));
+        color_attachment.setStoreAction(MTLStoreAction::Store);
         // The clear color is linear; this is 0.1 in sRGB, as before.
         let clear = clear_linear();
         // A retained frame keeps what the target shows outside the damage.
         let damage = frame.damage;
         if damage.is_some() {
-            color_attachment.set_load_action(MTLLoadAction::Load);
+            color_attachment.setLoadAction(MTLLoadAction::Load);
         } else {
-            color_attachment.set_load_action(MTLLoadAction::Clear);
-            color_attachment.set_clear_color(MTLClearColor::new(clear, clear, clear, 1.0));
+            color_attachment.setLoadAction(MTLLoadAction::Clear);
+            color_attachment.setClearColor(MTLClearColor {
+                red: clear,
+                green: clear,
+                blue: clear,
+                alpha: 1.0,
+            });
         }
 
-        let encoder = command_buffer.new_render_command_encoder(render_pass_desc);
+        let encoder = command_buffer
+            .renderCommandEncoderWithDescriptor(&render_pass_desc)
+            .ok_or_else(|| RendererError::render_failed("Metal could not begin a render pass"))?;
+        let encoder = &*encoder;
         // Clip space maps onto the drawn extent, which a kept texture may exceed.
-        encoder.set_viewport(MTLViewport {
+        encoder.setViewport(MTLViewport {
             originX: 0.0,
             originY: 0.0,
             width: f64::from(drawable_size.width),
@@ -82,18 +98,22 @@ impl MetalRenderer {
             drawable_size: [drawable_size.width, drawable_size.height],
         };
         let full = MTLScissorRect::from(frame.scissors[0]);
-        encoder.set_scissor_rect(full);
-        self.frame_stats.redrawn_pixels = full.width * full.height;
+        encoder.setScissorRect(full);
+        self.frame_stats.redrawn_pixels = (full.width * full.height) as u64;
         if damage.is_some() && full.width > 0 && full.height > 0 {
             // The damage starts as a cleared target would.
-            encoder.set_render_pipeline_state(&self.retained_pipelines.clear);
+            encoder.setRenderPipelineState(&self.retained_pipelines.clear);
             let color = [clear as f32, clear as f32, clear as f32, 1.0f32];
-            encoder.set_fragment_bytes(
-                0,
-                std::mem::size_of_val(&color) as u64,
-                color.as_ptr() as *const _,
-            );
-            encoder.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
+            // SAFETY: Metal copies the color's bytes; the clear shader reads a
+            // float4 at buffer 0 and draws one triangle.
+            unsafe {
+                encoder.setFragmentBytes_length_atIndex(
+                    std::ptr::NonNull::from(&color).cast(),
+                    std::mem::size_of_val(&color),
+                    0,
+                );
+                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
             self.count_draw(1);
         }
         let mut scissor = 0;
@@ -127,14 +147,23 @@ impl MetalRenderer {
         write_slice(&instances, sprite_data[3].1, &frame.clip_edges);
         write_slice(&instances, paths_at, &frame.path_tiles);
         write_slice(&instances, edges_at, &frame.path_edges);
+        // SAFETY: every offset was reserved within the instance buffer, which
+        // holds the data the shaders read at these indices.
+        let bind = |stage_vertex: bool, index: usize, offset: usize| unsafe {
+            if stage_vertex {
+                encoder.setVertexBuffer_offset_atIndex(Some(&instances), offset, index);
+            } else {
+                encoder.setFragmentBuffer_offset_atIndex(Some(&instances), offset, index);
+            }
+        };
         // Fragments read quads, shadows and clips by the index their vertices pass.
         for (index, offset) in sprite_data {
-            encoder.set_vertex_buffer(index, Some(&instances), offset as u64);
-            encoder.set_fragment_buffer(index, Some(&instances), offset as u64);
+            bind(true, index, offset);
+            bind(false, index, offset);
         }
-        encoder.set_vertex_buffer(6, Some(&instances), paths_at as u64);
-        encoder.set_fragment_buffer(0, Some(&instances), edges_at as u64);
-        encoder.set_fragment_buffer(1, Some(&instances), paths_at as u64);
+        bind(true, 6, paths_at);
+        bind(false, 0, edges_at);
+        bind(false, 1, paths_at);
 
         for &draw in &frame.plan.draws {
             match draw {
@@ -145,12 +174,13 @@ impl MetalRenderer {
                     simple,
                 } => {
                     if sprites_bound.is_none() {
-                        encoder.set_vertex_buffer(0, Some(&instances), refs_at as u64);
+                        bind(true, 0, refs_at);
                         bind_vertex_value(encoder, 1, &uniforms);
-                        encoder.set_fragment_sampler_state(0, Some(&self.sampler));
+                        // SAFETY: the sprite shaders sample with sampler 0.
+                        unsafe { encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0) };
                     }
                     if sprites_bound != Some(simple) {
-                        encoder.set_render_pipeline_state(if simple {
+                        encoder.setRenderPipelineState(if simple {
                             &self.simple_pipeline
                         } else {
                             &self.sprite_pipeline
@@ -158,7 +188,7 @@ impl MetalRenderer {
                         sprites_bound = Some(simple);
                     }
                     if scissor != 0 {
-                        encoder.set_scissor_rect(full);
+                        encoder.setScissorRect(full);
                         scissor = 0;
                     }
                     let page_texture = match pages.coverage {
@@ -173,48 +203,64 @@ impl MetalRenderer {
                         })?,
                         None => &self.empty_color_page,
                     };
-                    encoder.set_fragment_texture(0, Some(page_texture));
-                    encoder.set_fragment_texture(1, Some(color_texture));
-                    encoder.draw_primitives_instanced_base_instance(
-                        MTLPrimitiveType::TriangleStrip,
-                        0,
-                        4,
-                        u64::from(count),
-                        u64::from(start),
-                    );
+                    // SAFETY: the sprite shaders sample these two textures, and
+                    // the instances drawn lie within the buffers bound above.
+                    unsafe {
+                        encoder.setFragmentTexture_atIndex(Some(page_texture), 0);
+                        encoder.setFragmentTexture_atIndex(Some(color_texture), 1);
+                        encoder.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::TriangleStrip,
+                            0,
+                            4,
+                            count as usize,
+                            start as usize,
+                        );
+                    }
                     self.count_draw(count as usize);
                 }
                 Draw::Image(index) => {
                     let image = &frame.images[index as usize];
                     if scissor != image.clip {
-                        encoder.set_scissor_rect(frame.scissors[image.clip as usize].into());
+                        encoder.setScissorRect(frame.scissors[image.clip as usize].into());
                         scissor = image.clip;
                     }
-                    encoder.set_render_pipeline_state(&self.image_pipeline);
+                    encoder.setRenderPipelineState(&self.image_pipeline);
                     bind_vertex_value(encoder, 0, &image.instance);
                     bind_vertex_value(encoder, 1, &uniforms);
-                    encoder.set_fragment_texture(0, Some(&image.texture));
-                    encoder.set_fragment_sampler_state(0, Some(&self.sampler));
-                    encoder.draw_primitives_instanced(MTLPrimitiveType::Triangle, 0, 6, 1);
+                    // SAFETY: the image shader samples texture 0 with sampler 0
+                    // and draws one quad from the instance bound at 0.
+                    unsafe {
+                        encoder.setFragmentTexture_atIndex(Some(&image.texture), 0);
+                        encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
+                        encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                            MTLPrimitiveType::Triangle,
+                            0,
+                            6,
+                            1,
+                        );
+                    }
                     self.count_draw(1);
                     sprites_bound = None;
                 }
             }
         }
 
-        encoder.end_encoding();
+        encoder.endEncoding();
         if let Some(retained) = retained {
             // A render pass, not a blit: see `retained`.
-            let copy_pass = RenderPassDescriptor::new();
-            let attachment = copy_pass.color_attachments().object_at(0).ok_or_else(|| {
-                RendererError::render_failed("render pass has no color attachment")
-            })?;
-            attachment.set_texture(Some(retained.copy_to));
-            attachment.set_load_action(MTLLoadAction::DontCare);
-            attachment.set_store_action(MTLStoreAction::Store);
-            let copy = command_buffer.new_render_command_encoder(copy_pass);
+            let copy_pass = MTLRenderPassDescriptor::new();
+            // SAFETY: attachment 0 is within the attachments Metal supports.
+            let attachment = unsafe { copy_pass.colorAttachments().objectAtIndexedSubscript(0) };
+            attachment.setTexture(Some(retained.copy_to));
+            attachment.setLoadAction(MTLLoadAction::DontCare);
+            attachment.setStoreAction(MTLStoreAction::Store);
+            let copy = command_buffer
+                .renderCommandEncoderWithDescriptor(&copy_pass)
+                .ok_or_else(|| {
+                    RendererError::render_failed("Metal could not begin the copy pass")
+                })?;
             // Only the frame's extent: `copy_to` may be a larger kept texture.
-            copy.set_viewport(MTLViewport {
+            copy.setViewport(MTLViewport {
                 originX: 0.0,
                 originY: 0.0,
                 width: f64::from(drawable_size.width),
@@ -223,23 +269,26 @@ impl MetalRenderer {
                 zfar: 1.0,
             });
             // The whole frame, not clip 0, which a retained frame cuts to its damage.
-            copy.set_scissor_rect(MTLScissorRect {
+            copy.setScissorRect(MTLScissorRect {
                 x: 0,
                 y: 0,
-                width: drawable_size.width as u64,
-                height: drawable_size.height as u64,
+                width: drawable_size.width as usize,
+                height: drawable_size.height as usize,
             });
-            copy.set_render_pipeline_state(&self.retained_pipelines.copy);
-            copy.set_fragment_texture(0, Some(texture));
-            copy.draw_primitives(MTLPrimitiveType::Triangle, 0, 3);
-            copy.end_encoding();
+            copy.setRenderPipelineState(&self.retained_pipelines.copy);
+            // SAFETY: the copy shader reads texture 0 and draws one triangle.
+            unsafe {
+                copy.setFragmentTexture_atIndex(Some(texture), 0);
+                copy.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
+            copy.endEncoding();
         }
         command_buffer.commit();
         // A layer that presents with its transaction needs the drawable presented
         // after its commands are scheduled; any other layer accepts the same.
         if let Some(drawable) = present_drawable {
             let waited_at = self.profiling.then(std::time::Instant::now);
-            command_buffer.wait_until_scheduled();
+            command_buffer.waitUntilScheduled();
             self.scheduled_wait = waited_at.map(|waited_at| waited_at.elapsed());
             drawable.present();
         }
@@ -248,9 +297,9 @@ impl MetalRenderer {
             self.instances.retire(command_buffer, staging);
         }
         self.frames_in_flight
-            .push((self.planner.text_cache.frame(), command_buffer.to_owned()));
+            .push((self.planner.text_cache.frame(), command_buffer.retain()));
         if wait_until_completed {
-            command_buffer.wait_until_completed();
+            command_buffer.waitUntilCompleted();
             if command_buffer.status() == MTLCommandBufferStatus::Error {
                 return Err(RendererError::render_failed(
                     "metal command buffer failed during offscreen capture",

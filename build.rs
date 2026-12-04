@@ -155,45 +155,48 @@ fn compile_on_device(
     pipelines: &[Pipeline],
     metallib: &Path,
 ) -> Result<(), String> {
-    use metal::*;
-    let device = Device::system_default().ok_or("this machine has no Metal device")?;
-    let library = device.new_library_with_source(source, &CompileOptions::new())?;
-    let archive = device.new_binary_archive_with_descriptor(&BinaryArchiveDescriptor::new())?;
+    use objc2_foundation::{NSError, NSString, NSURL};
+    use objc2_metal::*;
+
+    // `MTLCreateSystemDefaultDevice` finds no device unless CoreGraphics is loaded.
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {}
+
+    let text = |err: objc2::rc::Retained<NSError>| err.localizedDescription().to_string();
+    let device = MTLCreateSystemDefaultDevice().ok_or("this machine has no Metal device")?;
+    let library = device
+        .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+        .map_err(text)?;
+    let archive = device
+        .newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
+        .map_err(text)?;
     for &(vertex, fragment, blended) in pipelines {
-        let desc = RenderPipelineDescriptor::new();
-        let vertex = library.get_function(vertex, None)?;
-        let fragment = library.get_function(fragment, None)?;
-        desc.set_vertex_function(Some(&vertex));
-        desc.set_fragment_function(Some(&fragment));
-        let color = desc
-            .color_attachments()
-            .object_at(0)
-            .ok_or("no color attachment")?;
+        let desc = MTLRenderPipelineDescriptor::new();
+        let function = |name: &str| {
+            library
+                .newFunctionWithName(&NSString::from_str(name))
+                .ok_or(format!("function {name} not found"))
+        };
+        desc.setVertexFunction(Some(&*function(vertex)?));
+        desc.setFragmentFunction(Some(&*function(fragment)?));
+        // SAFETY: attachment 0 is within the attachments Metal supports.
+        let color = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
         // The renderer's target format and blending, so the GPU code matches.
-        color.set_pixel_format(MTLPixelFormat::BGRA8Unorm_sRGB);
-        color.set_blending_enabled(blended);
+        color.setPixelFormat(MTLPixelFormat::BGRA8Unorm_sRGB);
+        color.setBlendingEnabled(blended);
         if blended {
-            color.set_source_rgb_blend_factor(MTLBlendFactor::SourceAlpha);
-            color.set_destination_rgb_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
-            color.set_source_alpha_blend_factor(MTLBlendFactor::One);
-            color.set_destination_alpha_blend_factor(MTLBlendFactor::OneMinusSourceAlpha);
+            color.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+            color.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+            color.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+            color.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
         }
-        archive.add_render_pipeline_functions_with_descriptor(&desc)?;
+        archive
+            .addRenderPipelineFunctionsWithDescriptor_error(&desc)
+            .map_err(text)?;
     }
     let _ = std::fs::remove_file(metallib);
-    let path = metallib.to_str().ok_or("OUT_DIR is not UTF-8")?;
-    let mut url = String::from("file://");
-    for &byte in path.as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(byte as char);
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    // `URLWithString:` returns an autoreleased URL, which dropping a `URL`
-    // would release a second time.
-    let url = std::mem::ManuallyDrop::new(URL::new_with_string(&url));
-    archive.serialize_to_url(&url)?;
+    let url = NSURL::from_file_path(metallib).ok_or("OUT_DIR is not a file URL")?;
+    archive.serializeToURL_error(&url).map_err(text)?;
     Ok(())
 }
 

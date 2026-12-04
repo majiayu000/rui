@@ -12,6 +12,12 @@ All notable project changes should be recorded here.
 
 ### Rendering
 
+- The Metal backend talks to Metal through `objc2-metal` instead of the `metal`
+  crate, whose `block` 0.1 dependency holds code a future Rust will reject.
+  `MetalRenderer::device` now returns `rui::renderer::metal::Device`, and
+  `MetalRenderer::render` and `render_retained` take a
+  `rui::renderer::metal::Drawable` (a `CAMetalLayer` drawable from
+  `objc2-quartz-core`). Frames draw the same pixels.
 - Text is shaped with HarfRust and its glyphs are read through Skrifa, from
   one parsed font per face, instead of rustybuzz, rusttype and two ttf-parser
   versions, which are no longer maintained (#369). Glyph ids match, and

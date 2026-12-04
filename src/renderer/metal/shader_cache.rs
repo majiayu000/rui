@@ -16,8 +16,14 @@
 //! unreadable or mismatched one is compiled again and rewritten.
 
 use super::shader_hash::shader_hash;
-use metal::*;
-use std::mem::ManuallyDrop;
+use super::{Device, Library, PipelineState};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::{NSArray, NSError, NSString, NSURL};
+use objc2_metal::{
+    MTLBinaryArchive, MTLBinaryArchiveDescriptor, MTLDevice, MTLFunction, MTLLibrary,
+    MTLRenderPipelineDescriptor,
+};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -54,12 +60,12 @@ impl Origin {
 
 /// A shader library and the archive its pipelines are looked up in.
 pub(super) struct ShaderLibrary {
-    pub(super) library: Library,
+    pub(super) library: Retained<Library>,
     pub(super) origin: Origin,
     /// How long getting the library took.
     pub(super) load_time: Duration,
     /// The archive this library was loaded from.
-    archive: Option<BinaryArchive>,
+    archive: Option<Retained<BinaryArchive>>,
     /// Where to write the archive, for a library compiled from source.
     store_at: Option<PathBuf>,
     /// The functions the library must define.
@@ -114,7 +120,7 @@ impl ShaderLibrary {
         started: Instant,
     ) -> Result<Self, String> {
         let file = dir.map(|dir| {
-            let key = cache_key(source, device.name(), os_build());
+            let key = cache_key(source, &device.name().to_string(), os_build());
             dir.join(format!("{name}-{key:016x}.metallib"))
         });
         let functions_owned = functions
@@ -152,7 +158,7 @@ impl ShaderLibrary {
         }
         #[cfg(not(test))]
         let _ = miss;
-        let library = device.new_library_with_source(source, &CompileOptions::new())?;
+        let library = compile(device, source)?;
         Ok(Self {
             library,
             origin: Origin::Compiled,
@@ -166,20 +172,22 @@ impl ShaderLibrary {
         })
     }
 
-    pub(super) fn function(&self, name: &str) -> Result<Function, String> {
-        self.library.get_function(name, None)
+    pub(super) fn function(&self, name: &str) -> Result<Retained<Function>, String> {
+        function(&self.library, name)
     }
 
     /// A pipeline for `desc`, looked up in this library's archive first.
     pub(super) fn pipeline(
         &self,
         device: &Device,
-        desc: &RenderPipelineDescriptorRef,
-    ) -> Result<RenderPipelineState, String> {
+        desc: &MTLRenderPipelineDescriptor,
+    ) -> Result<Retained<PipelineState>, String> {
         if let Some(archive) = &self.archive {
-            desc.set_binary_archives(&[archive]);
+            desc.setBinaryArchives(Some(&NSArray::from_slice(&[&**archive])));
         }
-        device.new_render_pipeline_state(desc)
+        device
+            .newRenderPipelineStateWithDescriptor_error(desc)
+            .map_err(error_text)
     }
 
     /// `name=origin:load+pipelines` milliseconds, for the `RUI_PROFILE` line.
@@ -195,7 +203,7 @@ impl ShaderLibrary {
 
     /// Writes the archive of `pipelines` for the next launch, when this library
     /// was compiled from source. Failing only costs that launch the compile.
-    pub(super) fn store(&self, device: &Device, pipelines: &[&RenderPipelineDescriptorRef]) {
+    pub(super) fn store(&self, device: &Device, pipelines: &[&MTLRenderPipelineDescriptor]) {
         if let Err(err) = self.try_store(device, pipelines) {
             log::warn!("could not cache the {} shader: {err}", self.name);
         }
@@ -204,13 +212,51 @@ impl ShaderLibrary {
     fn try_store(
         &self,
         device: &Device,
-        pipelines: &[&RenderPipelineDescriptorRef],
+        pipelines: &[&MTLRenderPipelineDescriptor],
     ) -> Result<(), StoreError> {
         let Some(file) = &self.store_at else {
             return Ok(());
         };
         let functions: Vec<&str> = self.functions.iter().map(String::as_str).collect();
         store_archive(device, file, pipelines, &functions)
+    }
+}
+
+type BinaryArchive = ProtocolObject<dyn MTLBinaryArchive>;
+type Function = ProtocolObject<dyn MTLFunction>;
+
+/// What went wrong, as Metal describes it.
+pub(super) fn error_text(err: Retained<NSError>) -> String {
+    err.localizedDescription().to_string()
+}
+
+/// `source` compiled into a library.
+pub(super) fn compile(device: &Device, source: &str) -> Result<Retained<Library>, String> {
+    device
+        .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+        .map_err(error_text)
+}
+
+/// The function `name` of `library`.
+pub(super) fn function(library: &Library, name: &str) -> Result<Retained<Function>, String> {
+    library
+        .newFunctionWithName(&NSString::from_str(name))
+        .ok_or_else(|| format!("function {name} not found"))
+}
+
+/// Whether `library` defines every function in `functions`.
+fn defines_all(library: &Library, functions: &[&str]) -> Result<(), String> {
+    let names: Vec<String> = library
+        .functionNames()
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+    match functions
+        .iter()
+        .find(|function| !names.iter().any(|name| name == *function))
+    {
+        Some(missing) => Err(format!("it has no {missing} function")),
+        None => Ok(()),
     }
 }
 
@@ -284,32 +330,27 @@ fn cached_library(
     device: &Device,
     file: &Path,
     functions: &[&str],
-) -> Result<(Library, Option<BinaryArchive>), CacheMiss> {
+) -> Result<(Retained<Library>, Option<Retained<BinaryArchive>>), CacheMiss> {
     if !file.exists() {
         return Err(CacheMiss::Absent);
     }
+    let url = file_url(file).map_err(CacheMiss::Unusable)?;
     let library = device
-        .new_library_with_file(file)
-        .map_err(CacheMiss::Unusable)?;
-    let names = library.function_names();
-    if let Some(missing) = functions
-        .iter()
-        .find(|function| !names.iter().any(|name| name == *function))
-    {
-        return Err(CacheMiss::Unusable(format!("it has no {missing} function")));
-    }
+        .newLibraryWithURL_error(&url)
+        .map_err(|err| CacheMiss::Unusable(error_text(err)))?;
+    defines_all(&library, functions).map_err(CacheMiss::Unusable)?;
     // Without the archive the pipelines still build, compiling GPU code if the
     // system's cache lacks it.
-    let desc = BinaryArchiveDescriptor::new();
-    desc.set_url(&file_url(file));
-    let archive = device.new_binary_archive_with_descriptor(&desc).ok();
+    let desc = MTLBinaryArchiveDescriptor::new();
+    desc.setUrl(Some(&url));
+    let archive = device.newBinaryArchiveWithDescriptor_error(&desc).ok();
     Ok((library, archive))
 }
 
 fn store_archive(
     device: &Device,
     file: &Path,
-    pipelines: &[&RenderPipelineDescriptorRef],
+    pipelines: &[&MTLRenderPipelineDescriptor],
     functions: &[&str],
 ) -> Result<(), StoreError> {
     write_archive(device, file, pipelines).map_err(StoreError::Failed)?;
@@ -329,13 +370,17 @@ fn store_archive(
 fn write_archive(
     device: &Device,
     file: &Path,
-    pipelines: &[&RenderPipelineDescriptorRef],
+    pipelines: &[&MTLRenderPipelineDescriptor],
 ) -> Result<(), String> {
     let dir = file.parent().ok_or("the cache file has no directory")?;
     std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-    let archive = device.new_binary_archive_with_descriptor(&BinaryArchiveDescriptor::new())?;
+    let archive = device
+        .newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
+        .map_err(error_text)?;
     for desc in pipelines {
-        archive.add_render_pipeline_functions_with_descriptor(desc)?;
+        archive
+            .addRenderPipelineFunctionsWithDescriptor_error(desc)
+            .map_err(error_text)?;
     }
     // Written aside and renamed, so a reader never sees half a file.
     let file_name = file
@@ -343,7 +388,9 @@ fn write_archive(
         .and_then(|name| name.to_str())
         .unwrap_or("");
     let partial = dir.join(format!(".{file_name}.{}.partial", std::process::id()));
-    archive.serialize_to_url(&file_url(&partial))?;
+    archive
+        .serializeToURL_error(&*file_url(&partial)?)
+        .map_err(error_text)?;
     std::fs::rename(&partial, file).map_err(|err| {
         let _ = std::fs::remove_file(&partial);
         err.to_string()
@@ -374,19 +421,9 @@ fn remove_stale(dir: &Path, current: &str) {
     }
 }
 
-/// A `file://` URL for `path`, percent-encoding what a URL cannot hold.
-fn file_url(path: &Path) -> ManuallyDrop<URL> {
-    let mut url = String::from("file://");
-    for &byte in path.to_string_lossy().as_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(byte as char);
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    // `URLWithString:` returns an autoreleased URL, which dropping a `URL`
-    // would release a second time.
-    ManuallyDrop::new(URL::new_with_string(&url))
+/// A `file://` URL for `path`.
+fn file_url(path: &Path) -> Result<Retained<NSURL>, String> {
+    NSURL::from_file_path(path).ok_or_else(|| format!("{} is not a file URL", path.display()))
 }
 
 /// The embedded library named `name`, if the build embedded one compiled from
@@ -397,21 +434,23 @@ fn embedded_library(
     name: &str,
     source: &str,
     functions: &[&str],
-) -> Option<Library> {
+) -> Option<Retained<Library>> {
     let (hash, bytes) = embedded::library(name)?;
     if hash != shader_hash(&[source.as_bytes()]) {
         log::warn!("the embedded {name} shader was built from other source; not using it");
         return None;
     }
     let library = device
-        .new_library_with_data(bytes)
-        .map_err(|err| log::warn!("the embedded {name} shader does not load: {err}"))
+        .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(bytes))
+        .map_err(|err| {
+            log::warn!(
+                "the embedded {name} shader does not load: {}",
+                error_text(err)
+            )
+        })
         .ok()?;
-    let names = library.function_names();
-    functions
-        .iter()
-        .all(|function| names.iter().any(|name| name == *function))
-        .then_some(library)
+    defines_all(&library, functions).ok()?;
+    Some(library)
 }
 
 #[cfg(test)]
@@ -481,14 +520,13 @@ fragment float4 probe_fragment() { return float4(1.0); }
         }
     }
 
-    fn probe_pipeline(library: &LibraryRef, fragment: &str) -> RenderPipelineDescriptor {
-        let desc = RenderPipelineDescriptor::new();
-        desc.set_vertex_function(Some(&library.get_function("probe_vertex", None).unwrap()));
-        desc.set_fragment_function(Some(&library.get_function(fragment, None).unwrap()));
-        desc.color_attachments()
-            .object_at(0)
-            .unwrap()
-            .set_pixel_format(MTLPixelFormat::BGRA8Unorm_sRGB);
+    fn probe_pipeline(library: &Library, fragment: &str) -> Retained<MTLRenderPipelineDescriptor> {
+        let desc = MTLRenderPipelineDescriptor::new();
+        desc.setVertexFunction(Some(&function(library, "probe_vertex").unwrap()));
+        desc.setFragmentFunction(Some(&function(library, fragment).unwrap()));
+        // SAFETY: attachment 0 is within the attachments Metal supports.
+        unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) }
+            .setPixelFormat(objc2_metal::MTLPixelFormat::BGRA8Unorm_sRGB);
         desc
     }
 
@@ -504,12 +542,10 @@ fragment float4 probe_fragment() { return float4(1.0); }
     /// The system device, if its archives load back as libraries. Some
     /// (GitHub's virtual macOS GPUs) write archives of GPU code only; there the
     /// renderer stores nothing, and these tests have nothing to check.
-    fn device() -> Option<Device> {
-        let device = Device::system_default()?;
+    fn device() -> Option<Retained<Device>> {
+        let device = objc2_metal::MTLCreateSystemDefaultDevice()?;
         let dir = scratch_dir("probe-device");
-        let library = device
-            .new_library_with_source(SOURCE, &CompileOptions::new())
-            .unwrap();
+        let library = compile(&device, SOURCE).unwrap();
         let desc = probe_pipeline(&library, "probe_fragment");
         let result = store_archive(&device, &dir.join("probe-0.metallib"), &[&desc], FUNCTIONS);
         let _ = std::fs::remove_dir_all(&dir);
@@ -575,9 +611,7 @@ fragment float4 probe_fragment() { return float4(1.0); }
         // Another shader's archive under this one's name.
         let other = scratch_dir("mismatch-other");
         let renamed = SOURCE.replace("probe_fragment", "other_fragment");
-        let library = device
-            .new_library_with_source(&renamed, &CompileOptions::new())
-            .unwrap();
+        let library = compile(&device, &renamed).unwrap();
         let desc = probe_pipeline(&library, "other_fragment");
         store_archive(
             &device,
@@ -641,7 +675,7 @@ fragment float4 probe_fragment() { return float4(1.0); }
     #[cfg(rui_embedded_metallib)]
     #[test]
     fn embedded_libraries_load() {
-        let Some(system) = Device::system_default() else {
+        let Some(system) = objc2_metal::MTLCreateSystemDefaultDevice() else {
             return;
         };
         // An archive the build compiled on a device that cannot hold libraries
