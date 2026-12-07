@@ -7,26 +7,42 @@ if ($prefix -eq $helper) { throw 'Could not isolate the WindowPixels helpers' }
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class WindowOwners {
     [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X, Y; }
-    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string className, string title);
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hwnd);
+    delegate bool WindowCallback(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll")] static extern bool EnumWindows(WindowCallback callback, IntPtr param);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder title, int capacity);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT pt);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     public static IntPtr RootAt(int x, int y) {
         return GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), 2);
     }
+    public static IntPtr FindOwned(string title, uint expectedPid) {
+        IntPtr hwnd = FindWindow(null, title);
+        uint owner;
+        GetWindowThreadProcessId(hwnd, out owner);
+        return owner == expectedPid && IsWindowVisible(hwnd) ? hwnd : IntPtr.Zero;
+    }
+    public static string Describe(uint expectedPid) {
+        var output = new StringBuilder();
+        EnumWindows((hwnd, _) => {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            if (owner == expectedPid) {
+                var title = new StringBuilder(256);
+                GetWindowText(hwnd, title, title.Capacity);
+                output.AppendFormat("hwnd={0} visible={1} title={2}; ", hwnd, IsWindowVisible(hwnd), title);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return output.ToString();
+    }
 }
 '@
-
-function Owned-Window($title, $pidExpected) {
-    $hwnd = [WindowOwners]::FindWindow($null, $title)
-    $owner = [uint32]0
-    [WindowOwners]::GetWindowThreadProcessId($hwnd, [ref]$owner) | Out-Null
-    if ($owner -eq $pidExpected -and [WindowOwners]::IsWindowVisible($hwnd)) { return $hwnd }
-    return [IntPtr]::Zero
-}
 
 function Snap($hwnd, $file) {
     $area = [WindowPixels]::ClientArea($hwnd)
@@ -46,13 +62,14 @@ try {
     $second = [IntPtr]::Zero
     for ($i = 0; $i -lt 200; $i++) {
         if ($app.HasExited) { throw 'multi_window exited before both windows presented' }
-        $first = Owned-Window 'RUI first' $app.Id
-        $second = Owned-Window 'RUI second' $app.Id
+        $first = [WindowOwners]::FindOwned('RUI first', $app.Id)
+        $second = [WindowOwners]::FindOwned('RUI second', $app.Id)
         $presented = @(Select-String -Path $log -Pattern 'winit window presenting through').Count
         if ($first -ne [IntPtr]::Zero -and $second -ne [IntPtr]::Zero -and $presented -ge 2) { break }
         Start-Sleep -Milliseconds 100
     }
     if ($first -eq [IntPtr]::Zero -or $second -eq [IntPtr]::Zero -or $first -eq $second -or $presented -lt 2) {
+        Write-Output "PID=$($app.Id) first=$first second=$second presents=$presented found=$([WindowOwners]::Describe($app.Id))"
         throw 'Expected two distinct presented windows owned by the example process'
     }
     Write-Output "PID=$($app.Id) first=$first second=$second presents=$presented"

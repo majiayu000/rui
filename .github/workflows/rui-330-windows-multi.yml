@@ -1,4 +1,4 @@
-name: RUI #330 Windows two-window evidence
+name: 'RUI #330 Windows two-window evidence'
 
 on:
   push:
