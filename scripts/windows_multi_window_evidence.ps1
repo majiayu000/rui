@@ -18,8 +18,13 @@ public static class WindowOwners {
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT pt);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
     public static IntPtr RootAt(int x, int y) {
         return GetAncestor(WindowFromPoint(new POINT { X = x, Y = y }), 2);
+    }
+    public static bool MoveTopmost(IntPtr hwnd, int x, int y) {
+        const uint KeepSize = 0x0001, KeepFocus = 0x0010;
+        return SetWindowPos(hwnd, new IntPtr(-1), x, y, 0, 0, KeepSize | KeepFocus);
     }
     public static IntPtr FindOwned(string title, uint expectedPid) {
         IntPtr hwnd = FindWindow(null, title);
@@ -73,10 +78,9 @@ try {
         throw 'Expected two distinct presented windows owned by the example process'
     }
     Write-Output "PID=$($app.Id) first=$first second=$second presents=$presented"
-    $flags = 0x0001 -bor 0x0010 # Keep each window's size, and leave focus alone.
-    if (![WindowPixels]::SetWindowPos($first, [IntPtr](-1), 10, 80, 0, 0, $flags)) { throw 'Could not position first window' }
+    if (![WindowOwners]::MoveTopmost($first, 10, 80)) { throw 'Could not position first window' }
     $firstArea = [WindowPixels]::ClientArea($first)
-    if (![WindowPixels]::SetWindowPos($second, [IntPtr](-1), $firstArea.Right + 24, 80, 0, 0, $flags)) { throw 'Could not position second window' }
+    if (![WindowOwners]::MoveTopmost($second, $firstArea.Right + 24, 80)) { throw 'Could not position second window' }
     $secondArea = [WindowPixels]::ClientArea($second)
     if ($firstArea.IntersectsWith($secondArea)) { throw 'Client windows overlap' }
 
