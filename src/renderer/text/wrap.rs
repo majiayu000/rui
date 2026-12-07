@@ -227,7 +227,11 @@ impl TextMeasureCache {
         max_width: f32,
         max_lines: Option<usize>,
     ) -> Result<Size, TextError> {
-        self.with_wrapped(request, max_width, max_lines, false, |wrapped| wrapped.size)
+        // Layout uses zero width for min-content, which can make one line per
+        // cluster. At ordinary widths the final layout can reuse the kept lines.
+        self.with_wrapped(request, max_width, max_lines, max_width != 0.0, |wrapped| {
+            wrapped.size
+        })
     }
 
     fn with_wrapped<R>(
@@ -622,6 +626,17 @@ mod tests {
         assert_eq!(cache.stats().shapes, shapes);
         let reused = cache.wrap_shared(request(PARAGRAPH), width, None).unwrap();
         assert!(Arc::ptr_eq(&laid_out, &reused));
+
+        let final_width = 120.0;
+        let size = cache
+            .wrapped_size(request(PARAGRAPH), final_width, None)
+            .unwrap();
+        let misses = cache.stats().wrap_misses;
+        let laid_out = cache
+            .wrap_shared(request(PARAGRAPH), final_width, None)
+            .unwrap();
+        assert_eq!(laid_out.size, size);
+        assert_eq!(cache.stats().wrap_misses, misses);
     }
 
     #[test]
