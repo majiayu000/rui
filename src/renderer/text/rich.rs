@@ -118,7 +118,7 @@ struct RichParagraph {
 
 struct RichEntry {
     paragraphs: Vec<RichParagraph>,
-    results: Vec<WrapResult<RichWrapped>>,
+    results: Vec<WrapResult<Arc<RichWrapped>>>,
 }
 
 pub(super) struct RichCache {
@@ -313,7 +313,7 @@ impl TextMeasureCache {
         paragraphs: &[RichParagraph],
         max_width: f32,
         max_lines: Option<usize>,
-    ) -> WrapResult<RichWrapped> {
+    ) -> WrapResult<Arc<RichWrapped>> {
         let line_limit = max_lines.unwrap_or(usize::MAX);
         let mut fits = WidthRange::ANY;
         let mut line_spans = Vec::new();
