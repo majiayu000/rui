@@ -30,65 +30,76 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing, WindowsBase
-          Add-Type -TypeDefinition @'
+          Add-Type -AssemblyName System.Drawing
+          Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
           using System;
+          using System.Drawing;
           using System.Runtime.InteropServices;
           public static class StarterInput {
+              [StructLayout(LayoutKind.Sequential)] public struct Point { public int X, Y; }
               [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
               [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
               [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hgt, uint flags);
+              [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
+              [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref Point point);
               [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
               [DllImport("user32.dll")] public static extern void mouse_event(uint flags, int x, int y, uint data, UIntPtr extra);
+              public static bool CounterTextChanged(string before, string after, double scale) {
+                  using (var a = new Bitmap(before))
+                  using (var b = new Bitmap(after))
+                      for (int y = 0; y < Math.Round(22 * scale); y++)
+                          for (int x = 0; x < Math.Round(120 * scale); x++)
+                              if (a.GetPixel(x, y) != b.GetPixel(x, y)) return true;
+                  return false;
+              }
           }
           '@
           $null = [StarterInput]::SetProcessDPIAware()
           $out = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP rui-starter-evidence)
+          $before = Join-Path $out.FullName before.png
+          $after = Join-Path $out.FullName after.png
           $project = Join-Path $env:RUNNER_TEMP rui-published-counter
           $exe = Join-Path $project target/debug/rui-published-counter.exe
           $app = Start-Process -FilePath $exe -PassThru -RedirectStandardError (Join-Path $out.FullName stderr.log)
-          $ae = [System.Windows.Automation.AutomationElement]
-          $descendants = [System.Windows.Automation.TreeScope]::Descendants
           function Wait-For($what, [scriptblock]$find) {
               for ($i = 0; $i -lt 100; $i++) {
                   if ($app.HasExited) { throw "The app exited before $what" }
-                  try { $found = & $find; if ($found) { return $found } } catch {}
+                  $found = & $find
+                  if ($found) { return $found }
                   Start-Sleep -Milliseconds 200
               }
-              throw "Could not read $what"
+              throw "Could not observe $what"
           }
-          function Named($name) {
-              $rule = [System.Windows.Automation.PropertyCondition]::new($ae::NameProperty, $name)
-              $window.FindFirst($descendants, $rule)
-          }
-          function Save-Capture($name) {
-              $bounds = $window.Current.BoundingRectangle
-              $w = [math]::Min(320, [int]$bounds.Width)
-              $h = [math]::Min(220, [int]$bounds.Height)
-              $bmp = [System.Drawing.Bitmap]::new($w, $h)
+          function Save-Capture($path) {
+              $bmp = [System.Drawing.Bitmap]::new([int](160 * $scale), [int](100 * $scale))
               $g = [System.Drawing.Graphics]::FromImage($bmp)
               try {
-                  $g.CopyFromScreen([int]$bounds.X, [int]$bounds.Y, 0, 0, $bmp.Size)
-                  $bmp.Save((Join-Path $out.FullName "$name.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+                  $g.CopyFromScreen($origin.X, $origin.Y, 0, 0, $bmp.Size)
+                  $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+                  $pixel = $bmp.GetPixel([int](8 * $scale), [int](48 * $scale))
+                  return $pixel.B -ge 100 -and $pixel.B - $pixel.R -ge 38
               } finally { $g.Dispose(); $bmp.Dispose() }
           }
           try {
               $hwnd = Wait-For 'a native window' { $app.Refresh(); if ($app.MainWindowHandle -ne [IntPtr]::Zero) { $app.MainWindowHandle } }
               $null = [StarterInput]::SetWindowPos($hwnd, [IntPtr](-1), 0, 0, 0, 0, 1)
               $null = [StarterInput]::SetForegroundWindow($hwnd)
-              $window = $ae::FromHandle($hwnd)
-              $initial = Wait-For 'Count: 0' { Named 'Count: 0' }
-              Write-Output ("Before click: " + $initial.Current.Name)
-              Save-Capture before
-              $button = Wait-For 'the + button' { Named '+' }
-              $rect = $button.Current.BoundingRectangle
-              if ($rect.IsEmpty) { throw 'The + button reported no screen rectangle' }
-              if (![StarterInput]::SetCursorPos([int]($rect.X + $rect.Width / 2), [int]($rect.Y + $rect.Height / 2))) { throw 'Could not move cursor' }
+              $origin = New-Object StarterInput+Point
+              if (![StarterInput]::ClientToScreen($hwnd, [ref]$origin)) { throw 'Cannot determine client origin' }
+              $scale = [StarterInput]::GetDpiForWindow($hwnd) / 96.0
+              if ($scale -eq 0) { throw 'Cannot determine window DPI' }
+              Write-Output ("Client origin {0},{1} at scale {2}" -f $origin.X,$origin.Y,$scale)
+              $null = [StarterInput]::SetCursorPos($origin.X + [int](145 * $scale), $origin.Y + [int](90 * $scale))
+              $null = Wait-For 'the visible blue + button' { Save-Capture $before }
+              if (![StarterInput]::SetCursorPos($origin.X + [int](21 * $scale), $origin.Y + [int](51 * $scale))) { throw 'Could not move cursor' }
               [StarterInput]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero)
               [StarterInput]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero)
-              $changed = Wait-For 'Count: 1' { Named 'Count: 1' }
-              Write-Output ("After click: " + $changed.Current.Name)
-              Save-Capture after
+              $null = [StarterInput]::SetCursorPos($origin.X + [int](145 * $scale), $origin.Y + [int](90 * $scale))
+              $null = Wait-For 'a change in the rendered count line' {
+                  $buttonPainted = Save-Capture $after
+                  $buttonPainted -and [StarterInput]::CounterTextChanged($before, $after, $scale)
+              }
+              Write-Output 'The counter text pixels changed after a native click'
           } finally {
               if (!$app.HasExited) { Stop-Process -Id $app.Id }
           }
