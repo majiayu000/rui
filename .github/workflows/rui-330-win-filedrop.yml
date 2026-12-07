@@ -1,0 +1,30 @@
+name: 'RUI #330 Windows Explorer file drop evidence'
+
+on:
+  push:
+    branches: [evidence/rui-330-win-filedrop-20261207]
+
+permissions:
+  contents: read
+
+jobs:
+  drag-drop:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the native file drop receiver
+        run: cargo build --locked --no-default-features --features winit --example windows_drop_acceptance
+      - name: Drag two synthetic files from Explorer to RUI
+        shell: powershell
+        env:
+          RUI_PIXELS_OUT: target/windows-filedrop
+        run: ./scripts/windows_file_drop_evidence.ps1
+      - name: Upload captured pixels and callback log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-filedrop
+          path: target/windows-filedrop
