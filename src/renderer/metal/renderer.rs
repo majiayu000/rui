@@ -445,8 +445,14 @@ impl MetalRenderer {
         wait_until_completed: bool,
     ) -> Result<(), RendererError> {
         let font_generation = crate::renderer::system_fonts::system_font_generation();
-        let (texture, damage) =
-            target.prepare(&self.device, scene, extent.0, extent.1, viewport_size);
+        let (texture, damage) = target.prepare(
+            &self.device,
+            scene,
+            extent.0,
+            extent.1,
+            viewport_size,
+            font_generation,
+        );
         self.render_to_texture(
             scene,
             &texture,
@@ -459,7 +465,7 @@ impl MetalRenderer {
                 copy_to: output,
             }),
         )?;
-        target.drew(scene, font_generation);
+        target.drew(scene, viewport_size, font_generation);
         Ok(())
     }
 
