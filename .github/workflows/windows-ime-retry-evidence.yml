@@ -1,0 +1,44 @@
+name: Windows native Pinyin evidence
+
+on:
+  push:
+    branches: [evidence/windows-ime-retry-20261207]
+    paths: [.github/workflows/windows-ime-retry-evidence.yml, scripts/windows_ime_evidence.ps1]
+
+permissions:
+  contents: read
+
+jobs:
+  winit-windows:
+    runs-on: windows-latest
+    timeout-minutes: 19
+    defaults:
+      run:
+        shell: powershell
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify Microsoft Pinyin in an owned WinForms Edit control
+        id: native
+        run: ./scripts/windows_ime_evidence.ps1 -Phase Native
+      - uses: dtolnay/rust-toolchain@stable
+        if: steps.native.outputs.ready == 'true'
+      - uses: Swatinem/rust-cache@v2
+        if: steps.native.outputs.ready == 'true'
+        with:
+          save-if: 'false'
+      - name: Build the existing interaction example from the unchanged RUI source
+        if: steps.native.outputs.ready == 'true'
+        timeout-minutes: 6
+        run: cargo build --locked --no-default-features --features winit --example interaction_acceptance
+      - name: Send native Pinyin keystrokes to RUI and read back the committed value
+        if: steps.native.outputs.ready == 'true'
+        timeout-minutes: 2
+        run: ./scripts/windows_ime_evidence.ps1 -Phase Rui
+      - name: Preserve owned window evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-native-pinyin-evidence
+          path: target/windows-ime-evidence
