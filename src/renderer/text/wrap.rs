@@ -110,7 +110,7 @@ pub(super) struct WrapResult<T> {
     /// For a cut off result, the same for the room left beside the ellipsis,
     /// and the ellipsis width that room is measured without.
     pub(super) ellipsis: Option<(WidthRange, f32)>,
-    pub(super) wrapped: Arc<T>,
+    pub(super) wrapped: T,
 }
 
 impl<T> WrapResult<T> {
@@ -126,7 +126,12 @@ impl<T> WrapResult<T> {
 /// wrap first reaches them, and its most recent results.
 struct WrapEntry {
     paragraphs: Vec<Option<BreakParagraph>>,
-    results: Vec<WrapResult<WrappedText>>,
+    results: Vec<WrapResult<PlainWrap>>,
+}
+
+struct PlainWrap {
+    size: Size,
+    lines: Option<Arc<WrappedText>>,
 }
 
 impl WrapEntry {
@@ -140,7 +145,8 @@ impl WrapEntry {
         let lines: usize = self
             .results
             .iter()
-            .flat_map(|result| &result.wrapped.lines)
+            .filter_map(|result| result.wrapped.lines.as_ref())
+            .flat_map(|wrapped| &wrapped.lines)
             .map(|line| line.content.len() + size_of::<TextLine>())
             .sum();
         key.text.retained_bytes() + paragraphs + lines
@@ -198,7 +204,8 @@ impl TextMeasureCache {
         max_width: f32,
         max_lines: Option<usize>,
     ) -> Result<WrappedText, TextError> {
-        self.with_wrapped(request, max_width, max_lines, |wrapped| (**wrapped).clone())
+        self.wrap_shared(request, max_width, max_lines)
+            .map(|wrapped| (*wrapped).clone())
     }
 
     /// [`Self::wrap`] sharing the kept result instead of copying its lines.
@@ -208,7 +215,9 @@ impl TextMeasureCache {
         max_width: f32,
         max_lines: Option<usize>,
     ) -> Result<Arc<WrappedText>, TextError> {
-        self.with_wrapped(request, max_width, max_lines, Arc::clone)
+        self.with_wrapped(request, max_width, max_lines, true, |wrapped| {
+            Arc::clone(wrapped.lines.as_ref().expect("line requests keep lines"))
+        })
     }
 
     /// The size [`Self::wrap`] would report, without copying its lines.
@@ -218,7 +227,7 @@ impl TextMeasureCache {
         max_width: f32,
         max_lines: Option<usize>,
     ) -> Result<Size, TextError> {
-        self.with_wrapped(request, max_width, max_lines, |wrapped| wrapped.size)
+        self.with_wrapped(request, max_width, max_lines, false, |wrapped| wrapped.size)
     }
 
     fn with_wrapped<R>(
@@ -226,10 +235,14 @@ impl TextMeasureCache {
         request: TextRequest<'_>,
         max_width: f32,
         max_lines: Option<usize>,
-        read: impl FnOnce(&Arc<WrappedText>) -> R,
+        include_lines: bool,
+        read: impl FnOnce(&PlainWrap) -> R,
     ) -> Result<R, TextError> {
         if request.content.is_empty() || request.font_size <= 0.0 || request.line_height <= 0.0 {
-            return Ok(read(&Arc::new(WrappedText::empty())));
+            return Ok(read(&PlainWrap {
+                size: Size::ZERO,
+                lines: include_lines.then(|| Arc::new(WrappedText::empty())),
+            }));
         }
         let primary_index = self.primary_font_index(request.font_family, request.font_weight)?;
         let mut hasher = request_hasher(&request, primary_index);
@@ -240,10 +253,9 @@ impl TextMeasureCache {
         };
 
         if let Some(entry) = self.wraps.entries.get_mut(hash, matches)
-            && let Some(index) = entry
-                .results
-                .iter()
-                .position(|result| result.holds(max_width))
+            && let Some(index) = entry.results.iter().position(|result| {
+                result.holds(max_width) && (!include_lines || result.wrapped.lines.is_some())
+            })
         {
             self.stats.wrap_hits += 1;
             entry.results[..=index].rotate_right(1);
@@ -263,7 +275,16 @@ impl TextMeasureCache {
                 paragraphs: request.content.split('\n').map(|_| None).collect(),
                 results: Vec::new(),
             });
-        let result = self.wrap_uncached(request, primary_index, max_width, max_lines, &mut entry);
+        let result = self.wrap_uncached(
+            request,
+            primary_index,
+            max_width,
+            max_lines,
+            &mut entry,
+            include_lines,
+        );
+        // A line-bearing result can answer the same size requests as the old one.
+        entry.results.retain(|old| !old.holds(max_width));
         let value = read(&result.wrapped);
         entry.results.truncate(KEPT_RESULTS - 1);
         entry.results.insert(0, result);
@@ -279,7 +300,8 @@ impl TextMeasureCache {
         max_width: f32,
         max_lines: Option<usize>,
         entry: &mut WrapEntry,
-    ) -> WrapResult<WrappedText> {
+        include_lines: bool,
+    ) -> WrapResult<PlainWrap> {
         let line_limit = max_lines.unwrap_or(usize::MAX);
         let paragraphs: Vec<&str> = request.content.split('\n').collect();
         let directions: SmallVec<[BaseDirection; 8]> = paragraphs
@@ -314,22 +336,7 @@ impl TextMeasureCache {
 
         let truncated = spans.len() > line_limit;
         spans.truncate(line_limit);
-        // One copy of the text that every line slices.
-        let text: Arc<str> = Arc::from(request.content);
-        let mut lines: Vec<TextLine> = spans
-            .iter()
-            .map(|span| {
-                let start = paragraphs[span.paragraph].as_ptr() as usize
-                    - request.content.as_ptr() as usize;
-                TextLine {
-                    content: SharedStr::slice(&text, start + span.start..start + span.end),
-                    width: span.width.ceil(),
-                    direction: directions[span.paragraph],
-                }
-            })
-            .collect();
-        let mut ellipsis = None;
-        if truncated && let (Some(span), Some(line)) = (spans.last(), lines.last_mut()) {
+        let (clipped, ellipsis) = if let Some(span) = spans.last().filter(|_| truncated) {
             let clusters = &entry.paragraphs[span.paragraph]
                 .as_ref()
                 .expect("a paragraph with lines was shaped")
@@ -342,19 +349,41 @@ impl TextMeasureCache {
                 span,
                 max_width,
             );
-            *line = cut;
-            ellipsis = Some(room);
-        }
-
-        let width = lines.iter().map(|line| line.width).fold(0.0, f32::max);
-        let height = lines.len() as f32 * request.font_size * request.line_height;
+            (Some(cut), Some(room))
+        } else {
+            (None, None)
+        };
+        let whole = &spans[..spans.len() - usize::from(clipped.is_some())];
+        let width = whole
+            .iter()
+            .map(|span| span.width.ceil())
+            .chain(clipped.iter().map(|line| line.width))
+            .fold(0.0, f32::max);
+        let height = spans.len() as f32 * request.font_size * request.line_height;
+        let size = Size::new(width, height);
+        // Layout queries only need the dimensions. In particular, a min-content
+        // query can produce a line per cluster that will never be painted.
+        let lines = include_lines.then(|| {
+            let text: Arc<str> = Arc::from(request.content);
+            let lines = whole
+                .iter()
+                .map(|span| {
+                    let start = paragraphs[span.paragraph].as_ptr() as usize
+                        - request.content.as_ptr() as usize;
+                    TextLine {
+                        content: SharedStr::slice(&text, start + span.start..start + span.end),
+                        width: span.width.ceil(),
+                        direction: directions[span.paragraph],
+                    }
+                })
+                .chain(clipped)
+                .collect();
+            Arc::new(WrappedText { lines, size })
+        });
         WrapResult {
             fits,
             ellipsis,
-            wrapped: Arc::new(WrappedText {
-                lines,
-                size: Size::new(width, height),
-            }),
+            wrapped: PlainWrap { size, lines },
         }
     }
 
@@ -563,9 +592,36 @@ pub(super) fn break_paragraph(
 mod tests {
     use super::super::tests::PARAGRAPH;
     use super::*;
+    use crate::renderer::text_shaping::{FontBytes, TextShapingFont};
 
     fn request(content: &str) -> TextRequest<'_> {
         TextRequest::new(content, 20.0, 400, None, 1.2)
+    }
+
+    #[test]
+    fn a_size_only_wrap_materializes_lines_from_kept_clusters() {
+        let bytes = include_bytes!("../../../tests/fonts/JetBrainsMono-subset.ttf");
+        let font = TextShapingFont::new("JetBrains Mono", 0, Arc::new(FontBytes::Static(bytes)))
+            .expect("fixture face");
+        let mut cache = TextMeasureCache::with_fonts(Arc::new(vec![font]), false, false);
+        let width = 0.0;
+        let size = cache.wrapped_size(request(PARAGRAPH), width, None).unwrap();
+        let mut measured = 0;
+        cache.wraps.entries.for_each_value(|entry| {
+            for result in &entry.results {
+                assert!(result.wrapped.lines.is_none());
+                measured += 1;
+            }
+        });
+        assert_eq!(measured, 1);
+
+        let shapes = cache.stats().shapes;
+        let laid_out = cache.wrap_shared(request(PARAGRAPH), width, None).unwrap();
+        assert!(!laid_out.lines.is_empty());
+        assert_eq!(laid_out.size, size);
+        assert_eq!(cache.stats().shapes, shapes);
+        let reused = cache.wrap_shared(request(PARAGRAPH), width, None).unwrap();
+        assert!(Arc::ptr_eq(&laid_out, &reused));
     }
 
     #[test]
