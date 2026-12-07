@@ -1,0 +1,74 @@
+name: Windows IME capability evidence
+
+on:
+  push:
+    branches: [evidence/windows-ime-capability-20261207]
+    paths: [.github/workflows/windows-ime-capability-evidence.yml]
+
+permissions: {}
+
+jobs:
+  ime-inventory:
+    runs-on: windows-latest
+    timeout-minutes: 4
+    steps:
+      - name: Read current desktop and language capabilities
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -Namespace RuiEvidence -Name WindowsIme -MemberDefinition @'
+          [System.Runtime.InteropServices.DllImport("user32.dll")]
+          public static extern int GetSystemMetrics(int index);
+          [System.Runtime.InteropServices.DllImport("user32.dll")]
+          public static extern System.IntPtr GetForegroundWindow();
+          [System.Runtime.InteropServices.DllImport("imm32.dll")]
+          [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+          public static extern bool ImmIsIME(System.IntPtr layout);
+          [System.Runtime.InteropServices.DllImport("user32.dll")]
+          private static extern int GetKeyboardLayoutList(
+              int count,
+              [System.Runtime.InteropServices.Out] System.IntPtr[] layouts);
+          public static System.IntPtr[] Layouts() {
+              var layouts = new System.IntPtr[GetKeyboardLayoutList(0, null)];
+              int copied = GetKeyboardLayoutList(layouts.Length, layouts);
+              System.Array.Resize(ref layouts, copied);
+              return layouts;
+          }
+          '@
+          $languages = @(Get-WinUserLanguageList | ForEach-Object {
+            [ordered]@{
+              language_tag = $_.LanguageTag
+              input_method_tips = @($_.InputMethodTips)
+            }
+          })
+          $layouts = @([RuiEvidence.WindowsIme]::Layouts() | ForEach-Object {
+            [ordered]@{
+              hkl = $_.ToInt64().ToString('X')
+              imm_is_ime = [RuiEvidence.WindowsIme]::ImmIsIME($_)
+            }
+          })
+          $capabilities = @()
+          $capabilityError = $null
+          try {
+            $capabilities = @(Get-WindowsCapability -Online -Name 'Language.Basic*' |
+              Where-Object { $_.Name -match '^Language\.Basic~~~(zh-CN|zh-TW|ja-JP|ko-KR)~' } |
+              Sort-Object Name |
+              ForEach-Object { [ordered]@{ name = $_.Name; state = $_.State.ToString() } })
+          } catch {
+            $capabilityError = $_.Exception.Message
+          }
+          $inventory = [ordered]@{
+            image_os = $env:AGENT_OS_NAME
+            image_version = $env:ImageVersion
+            windows_version = [System.Environment]::OSVersion.Version.ToString()
+            user_interactive = [System.Environment]::UserInteractive
+            foreground_window_present = [RuiEvidence.WindowsIme]::GetForegroundWindow() -ne [System.IntPtr]::Zero
+            sm_immenabled = [RuiEvidence.WindowsIme]::GetSystemMetrics(82)
+            user_languages = $languages
+            loaded_layouts = $layouts
+            cjk_basic_capabilities = $capabilities
+            capability_error = $capabilityError
+          }
+          'RUI_WINDOWS_IME_CAPABILITY_BEGIN'
+          $inventory | ConvertTo-Json -Depth 6
+          'RUI_WINDOWS_IME_CAPABILITY_END'
