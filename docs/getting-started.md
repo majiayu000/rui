@@ -73,6 +73,20 @@ and `&mut ViewContext<Self>`, then the view renders with the updated state.
 No explicit `notify()` is needed for that owning view. Do not rely on the mutation
 having happened synchronously when the raw callback returns.
 
+## Edit and rebuild the published starter on Linux
+
+With the counter open, click `+`, then change the label and the `.gap(...)`
+value in `src/main.rs`. In a second terminal at the project root, run:
+
+```bash
+cargo build
+```
+
+The running counter stays open while Cargo builds. If Cargo reports an error,
+fix the source and run `cargo build` again. After a successful build, stop the
+old `cargo run` with Ctrl-C and run `cargo run` again to see the change. The
+new process starts with the count reset to zero.
+
 ## Text and other event values
 
 For a view with a `draft: String` field, bind the current value and update it with
