@@ -1,0 +1,30 @@
+name: RUI #330 Windows two-window evidence
+
+on:
+  push:
+    branches: [evidence/rui-330-windows-multi-20261207]
+
+permissions:
+  contents: read
+
+jobs:
+  winit-windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the two-window example
+        run: cargo build --locked --no-default-features --features winit --example multi_window
+      - name: Click only the second native window
+        shell: powershell
+        env:
+          RUI_PIXELS_OUT: target/windows-multi-window
+        run: ./scripts/windows_multi_window_evidence.ps1
+      - name: Upload captures and runtime log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-multi-window
+          path: target/windows-multi-window
