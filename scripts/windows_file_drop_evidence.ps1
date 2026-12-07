@@ -16,6 +16,10 @@ public static class DropEvidence {
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT point);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("user32.dll")] static extern void mouse_event(uint flags, int dx, int dy, uint data, UIntPtr extra);
+    public static void HoldLeftButton(bool down) {
+        mouse_event(down ? 0x2u : 0x4u, 0, 0, 0, UIntPtr.Zero);
+    }
     public static uint Owner(IntPtr hwnd) {
         uint pid;
         GetWindowThreadProcessId(hwnd, out pid);
@@ -64,7 +68,7 @@ function DragFileSelection($fromX, $fromY, $toX, $toY, $source, $destination, $i
     if ([DropEvidence]::RootAt($toX, $toY) -ne $destination) { throw 'Drop point is not the owned RUI window' }
     Write-Output "Pointer drag from ($fromX,$fromY) to ($toX,$toY), source HWND=$source, target HWND=$destination"
     if (![WindowPixels]::SetCursorPos($fromX, $fromY)) { throw 'Could not position the test cursor' }
-    [WindowPixels]::mouse_event(0x2, 0, 0, 0, [UIntPtr]::Zero)
+    [DropEvidence]::HoldLeftButton($true)
     try {
         Start-Sleep -Milliseconds 150
         foreach ($i in 1..24) {
@@ -76,7 +80,7 @@ function DragFileSelection($fromX, $fromY, $toX, $toY, $source, $destination, $i
         Start-Sleep -Milliseconds 250
         Snap $destination $image
     } finally {
-        [WindowPixels]::mouse_event(0x4, 0, 0, 0, [UIntPtr]::Zero)
+        [DropEvidence]::HoldLeftButton($false)
     }
 }
 
