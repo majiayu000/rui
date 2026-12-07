@@ -57,6 +57,15 @@ fn main() {
 }
 ```
 
+With `ruikit 0.3.0-rc.1` installed from crates.io in fresh projects, this
+program built on macOS with the default Metal features. On Linux X11 under
+Xvfb and Mesa lavapipe, and on a
+[Windows hosted desktop](https://github.com/majiayu000/rui/actions/runs/47802524779),
+clicking `+` changed the window text from `Count: 0` to `Count: 1`. The macOS
+check for this exact published example covered compilation. The checkout's
+[native interaction tests](native-interaction-acceptance.md) cover other
+desktop paths, including Wayland and assistive technology.
+
 `render` builds an element tree from the view's current state. `cx.listener`
 returns the callback expected by `on_click`. When the event fires, it queues your
 closure. Before the owning view renders again, the closure receives `&mut Self`
