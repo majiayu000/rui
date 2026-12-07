@@ -2,6 +2,7 @@
 //!
 //! Each reply is an entity-backed row. Appending a chunk notifies only the
 //! active reply, so the settled history keeps its elements and selection state.
+//! Scroll to the end of the conversation to watch the active reply grow.
 
 use rui::core::entity::Entity;
 use rui::elements::{AnyElement, SelectionScope};
@@ -34,7 +35,7 @@ impl View for StreamingReply {
         if self.replies.is_empty() {
             self.replies = conversation_replies(cx.app_mut());
         }
-        let active = self.replies[0];
+        let active = self.replies[HISTORY_COUNT];
         let rows = cx.rows(&self.replies, |reply, _| render_reply(reply));
         conversation(
             button("Stream reply")
@@ -46,18 +47,21 @@ impl View for StreamingReply {
 }
 
 fn conversation_replies(cx: &mut AppContext) -> Vec<Entity<Reply>> {
-    (0..=HISTORY_COUNT)
+    let mut replies: Vec<_> = (1..=HISTORY_COUNT)
         .map(|index| {
             cx.create(Reply {
-                text: if index == 0 {
-                    TITLE.to_owned()
-                } else {
-                    format!("## History {index:02}\n\n{PAST_REPLY}")
-                },
+                text: format!("## History {index:02}\n\n{PAST_REPLY}"),
                 streaming: false,
             })
         })
-        .collect()
+        .collect();
+    // Keep the growing row after the history so its height cannot move
+    // settled replies above it.
+    replies.push(cx.create(Reply {
+        text: TITLE.to_owned(),
+        streaming: false,
+    }));
+    replies
 }
 
 fn render_reply(reply: &Reply) -> SelectionScope {
@@ -141,7 +145,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rui::core::event::{KeyCode, KeyEvent, Modifiers, ScrollEvent};
+    use rui::core::event::{Cursor, KeyCode, KeyEvent, Modifiers, ScrollEvent};
     use rui::core::text_editing::ClipboardItem;
     use rui::renderer::Primitive;
     use rui::testing::mount;
@@ -172,7 +176,7 @@ mod tests {
         let mut session = mount(Size::new(656.0, 480.0), |cx| {
             let view = view.get().unwrap_or_else(|| {
                 let replies = conversation_replies(cx);
-                active.set(Some(replies[0]));
+                active.set(Some(replies[HISTORY_COUNT]));
                 let entity = cx.new_view(StreamingReply { replies });
                 view.set(Some(entity));
                 entity
@@ -181,12 +185,22 @@ mod tests {
         })
         .expect("mount");
         let handle = active.get().expect("active reply entity");
-        let initial_y = text_y(session.primitives(), "Active reply").expect("title");
+        assert!(session.dispatch_scroll_event(&wheel(1200.0)));
+        let (heading, initial_y) = (1..=HISTORY_COUNT)
+            .find_map(|index| {
+                let heading = format!("History {index:02}");
+                let y = text_y(session.primitives(), &heading)?;
+                (y > 60.0 && y < 300.0).then_some((heading, y))
+            })
+            .expect("settled heading in the viewport");
         let from = Point::new(29.0, initial_y + 5.0);
         let to = Point::new(260.0, initial_y + 5.0);
-        session.pointer_down(from);
-        session.pointer_move(to);
-        session.pointer_up(to);
+        let select_heading = |session: &mut rui::testing::HeadlessSession<_, _>| {
+            session.pointer_down(from);
+            session.pointer_move(to);
+            session.pointer_up(to);
+        };
+        select_heading(&mut session);
 
         let copy = |session: &mut rui::testing::HeadlessSession<_, _>| {
             session
@@ -202,23 +216,44 @@ mod tests {
                 .text()
                 .to_owned()
         };
-        assert_eq!(copy(&mut session), "Active reply");
+        assert_eq!(copy(&mut session), heading);
 
         for index in 0..CHUNKS {
             append_chunk(session.app_context_mut(), handle, index);
             session.frame().expect("streamed frame");
-            if index == 16 {
-                assert!(session.dispatch_scroll_event(&wheel(50.0)));
-                let scrolled = text_y(session.primitives(), "Active reply");
-                assert!(scrolled.is_none_or(|y| y < initial_y));
-                assert!(session.dispatch_scroll_event(&wheel(-50.0)));
+            assert_eq!(
+                text_y(session.primitives(), &heading),
+                Some(initial_y),
+                "history moved after chunk {index}"
+            );
+            if index + 1 == CHUNKS / 2 {
+                assert_eq!(copy(&mut session), heading);
+                let link = session
+                    .primitives()
+                    .iter()
+                    .find_map(|primitive| match primitive {
+                        Primitive::Text {
+                            content, bounds, ..
+                        } if content.as_ref() == "link"
+                            && bounds.y() > initial_y
+                            && bounds.y() < 400.0 =>
+                        {
+                            Some(Point::new(
+                                bounds.x() + 4.0,
+                                bounds.y() + bounds.height() / 2.0,
+                            ))
+                        }
+                        _ => None,
+                    })
+                    .expect("visible link in settled history");
+                session.pointer_move(link);
+                assert_eq!(session.cursor(), Cursor::Pointer);
+                session.pointer_down(link);
+                assert!(session.pointer_up(link));
+                select_heading(&mut session);
             }
         }
-        assert_eq!(copy(&mut session), "Active reply");
-        assert_eq!(
-            text_y(session.primitives(), "Active reply"),
-            Some(initial_y)
-        );
+        assert_eq!(copy(&mut session), heading);
 
         let mut expected = TITLE.to_owned();
         for index in 0..CHUNKS {
@@ -234,6 +269,6 @@ mod tests {
         drop(reply);
 
         assert!(session.dispatch_scroll_event(&wheel(20_000.0)));
-        assert!(text_y(session.primitives(), "History 32").is_some());
+        assert!(text_y(session.primitives(), "Reply complete.").is_some());
     }
 }
