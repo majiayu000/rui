@@ -20,6 +20,12 @@ impl Scene {
     /// goes through the renderer.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     pub(crate) fn has_same_paint(&self) -> bool {
+        self.same_replay_order_and_gaps(same_paint_command)
+    }
+
+    /// Compare repaint gaps after checking that replays leave no holes at a
+    /// different index or after a move. The consumed slots now contain pops.
+    fn same_replay_order_and_gaps(&self, same: impl Fn(&Primitive, &Primitive) -> bool) -> bool {
         if self.primitives.len() != self.previous_primitives.len() {
             return false;
         }
@@ -27,7 +33,7 @@ impl Scene {
             self.primitives[start..end]
                 .iter()
                 .zip(&self.previous_primitives[start..end])
-                .all(|(current, previous)| same_paint_command(current, previous))
+                .all(|(current, previous)| same(current, previous))
         };
         let (mut cursor, mut replayed) = (0, 0);
         for source in &self.in_place_sources {
@@ -56,6 +62,7 @@ impl Scene {
         let mut repainted = Vec::new();
         let mut before = 0;
         let mut index = 0;
+        let mut clips_unchanged = None;
         while index < self.primitives.len() {
             if let Some(range) = unchanged.peek()
                 && range.start == index
@@ -71,7 +78,14 @@ impl Scene {
             {
                 before += 1;
             }
-            if index < end && self.repainted_same(index, before) {
+            let same = index < end
+                && (self.repainted_same(index, before)
+                    || (end == self.previous_primitives.len()
+                        && matches!(self.primitives[index], Primitive::PushClip { .. })
+                        && *clips_unchanged.get_or_insert_with(|| {
+                            self.same_replay_order_and_gaps(same_clip_scope)
+                        })));
+            if same {
                 repainted.push(index);
             } else {
                 damage = union(damage, seen(damage_reach(&self.primitives[index])));
@@ -113,6 +127,27 @@ impl Scene {
                 .get(before)
                 .is_none_or(|next| next.previous_start > index);
         in_order && draws_the_same(&self.primitives[index], &self.previous_primitives[index])
+    }
+}
+
+/// Paint commands agree on every clip's scope when the pushes and pops
+/// occur at the same positions in both complete command streams.
+fn same_clip_scope(a: &Primitive, b: &Primitive) -> bool {
+    match (a, b) {
+        (
+            Primitive::PushClip {
+                bounds,
+                corner_radii,
+            },
+            Primitive::PushClip {
+                bounds: previous_bounds,
+                corner_radii: previous_radii,
+            },
+        ) => bounds == previous_bounds && corner_radii == previous_radii,
+        (Primitive::PopClip, Primitive::PopClip) => true,
+        (Primitive::PushClip { .. } | Primitive::PopClip, _)
+        | (_, Primitive::PushClip { .. } | Primitive::PopClip) => false,
+        _ => true,
     }
 }
 
@@ -172,16 +207,7 @@ fn draws_the_same(a: &Primitive, b: &Primitive) -> bool {
 #[cfg(all(target_os = "macos", feature = "metal"))]
 fn same_paint_command(current: &Primitive, previous: &Primitive) -> bool {
     match (current, previous) {
-        (
-            Primitive::PushClip {
-                bounds,
-                corner_radii,
-            },
-            Primitive::PushClip {
-                bounds: b_bounds,
-                corner_radii: b_corner_radii,
-            },
-        ) => bounds == b_bounds && corner_radii == b_corner_radii,
+        (Primitive::PushClip { .. } | Primitive::PopClip, _) => same_clip_scope(current, previous),
         (
             Primitive::Text {
                 bounds,
@@ -219,7 +245,6 @@ fn same_paint_command(current: &Primitive, previous: &Primitive) -> bool {
                 && align == b_align
                 && direction == b_direction
         }
-        (Primitive::PopClip, Primitive::PopClip) => true,
         _ => draws_the_same(current, previous),
     }
 }
@@ -297,6 +322,101 @@ mod tests {
         assert_eq!(scene.replay(1..2, 0.0, 0.0), Some(0..1));
         scene.insert(quad(0.0, 100.0));
         assert!(!scene.has_same_paint());
+    }
+
+    #[test]
+    fn stable_nested_clips_only_damage_the_repainted_quad() {
+        let mut scene = Scene::new();
+        let outer = Bounds::from_xywh(0.0, 0.0, 200.0, 50.0);
+        let inner = Bounds::from_xywh(15.0, 0.0, 60.0, 30.0);
+        scene.push_layer(outer);
+        scene.push_layer(inner);
+        scene.insert(quad(20.0, 10.0));
+        scene.insert(quad(40.0, 10.0));
+        scene.pop_layer();
+        scene.pop_layer();
+        scene.clear();
+        scene.push_layer(outer);
+        scene.push_layer(inner);
+        assert_eq!(scene.replay(2..3, 0.0, 0.0), Some(2..3));
+        scene.insert(quad(41.0, 10.0));
+        scene.pop_layer();
+        scene.pop_layer();
+        assert_eq!(
+            scene.damage(window()),
+            Reach::Within(Bounds::from_xywh(39.0, 0.0, 13.0, 11.0))
+        );
+        assert_eq!(
+            scene.damage_before_previous(window(), 5),
+            Reach::Within(outer)
+        );
+    }
+
+    #[test]
+    fn popping_a_nested_clip_across_an_unmoved_replay_is_damage() {
+        let mut scene = Scene::new();
+        let outer = Bounds::from_xywh(0.0, 0.0, 200.0, 50.0);
+        let inner = Bounds::from_xywh(15.0, 0.0, 60.0, 30.0);
+        scene.push_layer(outer);
+        scene.push_layer(inner);
+        scene.pop_layer();
+        scene.insert(quad(100.0, 10.0));
+        scene.pop_layer();
+        scene.clear();
+        scene.push_layer(outer);
+        scene.push_layer(inner);
+        assert_eq!(scene.replay(3..4, 0.0, 0.0), Some(2..3));
+        scene.pop_layer();
+        scene.pop_layer();
+        assert_eq!(scene.damage(window()), Reach::Within(outer));
+    }
+
+    #[test]
+    fn a_shifted_pop_changes_the_clip_scope_even_with_same_index_replay() {
+        let mut scene = Scene::new();
+        let outer = Bounds::from_xywh(0.0, 0.0, 200.0, 50.0);
+        let inner = Bounds::from_xywh(15.0, 0.0, 60.0, 30.0);
+        scene.push_layer(outer);
+        scene.push_layer(inner);
+        scene.pop_layer();
+        scene.insert(quad(100.0, 10.0));
+        scene.insert(quad(20.0, 10.0));
+        scene.pop_layer();
+        scene.clear();
+        scene.push_layer(outer);
+        scene.push_layer(inner);
+        scene.insert(quad(20.0, 10.0));
+        assert_eq!(scene.replay(3..4, 0.0, 0.0), Some(3..4));
+        scene.pop_layer();
+        scene.pop_layer();
+        assert!(scene.same_replay_order_and_gaps(|_, _| true));
+        assert!(!scene.same_replay_order_and_gaps(same_clip_scope));
+        assert_eq!(scene.damage(window()), Reach::Within(outer));
+    }
+
+    #[test]
+    fn mismatched_radius_or_moved_replay_keeps_conservative_clip_damage() {
+        let mut scene = Scene::new();
+        let bounds = Bounds::from_xywh(0.0, 0.0, 200.0, 50.0);
+        scene.push_layer(bounds);
+        scene.insert(quad(20.0, 10.0));
+        scene.pop_layer();
+        scene.clear();
+        scene.insert(Primitive::PushClip {
+            bounds,
+            corner_radii: Corners::all(4.0),
+        });
+        assert_eq!(scene.replay(1..2, 0.0, 0.0), Some(1..2));
+        scene.insert(Primitive::PopClip);
+        assert_eq!(scene.damage(window()), Reach::Within(bounds));
+        scene.clear();
+        scene.insert(Primitive::PushClip {
+            bounds,
+            corner_radii: Corners::all(4.0),
+        });
+        assert_eq!(scene.replay(1..2, 1.0, 0.0), Some(1..2));
+        scene.insert(Primitive::PopClip);
+        assert_eq!(scene.damage(window()), Reach::Within(bounds));
     }
 
     #[test]

@@ -22,6 +22,10 @@ pub(crate) struct ScissorRect {
 pub(crate) struct RetainedFrame {
     /// [`Scene::frame`] of the scene the texture shows; 0 when it shows none.
     frame: u64,
+    /// Logical size used for the kept pixels, even if the device size is unchanged.
+    viewport_size: Size,
+    /// Font set used for the kept texture's pixels.
+    font_generation: usize,
 }
 
 impl RetainedFrame {
@@ -33,8 +37,10 @@ impl RetainedFrame {
         kept: bool,
         scene: &Scene,
         viewport_size: Size,
+        font_generation: usize,
     ) -> Option<Bounds> {
-        let shows_previous = self.frame != 0 && self.frame == scene.previous_frame();
+        let shows_previous =
+            self.shows_previous(scene, font_generation) && self.viewport_size == viewport_size;
         self.frame = 0;
         if !(kept && shows_previous) {
             return None;
@@ -51,20 +57,30 @@ impl RetainedFrame {
         }
     }
 
-    /// Advance a texture that already shows this exact paint.
+    /// Advance a texture that already shows this exact paint. The window
+    /// driver has checked that the logical viewport did not change.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     pub(crate) fn keep_same_paint(&mut self, scene: &Scene) -> bool {
-        if self.frame != 0 && self.frame == scene.previous_frame() && scene.has_same_paint() {
-            self.drew(scene);
+        let font_generation = crate::renderer::system_fonts::system_font_generation();
+        if self.shows_previous(scene, font_generation) && scene.has_same_paint() {
+            self.frame = scene.frame();
             true
         } else {
             false
         }
     }
 
+    fn shows_previous(&self, scene: &Scene, font_generation: usize) -> bool {
+        self.frame != 0
+            && self.frame == scene.previous_frame()
+            && self.font_generation == font_generation
+    }
+
     /// Record that the texture now shows `scene`.
-    pub(crate) fn drew(&mut self, scene: &Scene) {
+    pub(crate) fn drew(&mut self, scene: &Scene, viewport_size: Size, font_generation: usize) {
         self.frame = scene.frame();
+        self.viewport_size = viewport_size;
+        self.font_generation = font_generation;
     }
 }
 
@@ -105,5 +121,64 @@ pub(crate) fn intersect_scissors(a: ScissorRect, b: ScissorRect) -> ScissorRect 
         y: y0,
         width: x1.saturating_sub(x0),
         height: y1.saturating_sub(y0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{color::Rgba, geometry::Edges, style::Corners};
+    use crate::renderer::Primitive;
+
+    #[test]
+    fn retained_damage_requires_the_viewport_and_font_generation_used_to_draw() {
+        let mut retained = RetainedFrame::default();
+        let mut scene = Scene::new();
+        let viewport = Size::new(200.0, 100.0);
+        let paint = |scene: &mut Scene, x| {
+            scene.insert(Primitive::Quad {
+                bounds: Bounds::from_xywh(x, 20.0, 10.0, 10.0),
+                background: Rgba::WHITE,
+                border_color: Rgba::TRANSPARENT,
+                border_widths: Edges::ZERO,
+                corner_radii: Corners::ZERO,
+            });
+        };
+        paint(&mut scene, 20.0);
+        retained.drew(&scene, viewport, 1);
+
+        scene.clear();
+        paint(&mut scene, 21.0);
+        assert_eq!(
+            retained.damage(true, &scene, viewport, 1),
+            Some(Bounds::from_xywh(19.0, 19.0, 13.0, 12.0))
+        );
+        retained.drew(&scene, viewport, 1);
+
+        scene.clear();
+        paint(&mut scene, 22.0);
+        assert_eq!(retained.damage(true, &scene, viewport, 2), None);
+        retained.drew(&scene, viewport, 2);
+
+        scene.clear();
+        paint(&mut scene, 23.0);
+        assert_eq!(
+            retained.damage(true, &scene, viewport, 2),
+            Some(Bounds::from_xywh(21.0, 19.0, 13.0, 12.0))
+        );
+        retained.drew(&scene, viewport, 2);
+
+        let narrower_viewport = Size::new(100.0, 50.0);
+        scene.clear();
+        paint(&mut scene, 24.0);
+        assert_eq!(retained.damage(true, &scene, narrower_viewport, 2), None);
+        retained.drew(&scene, narrower_viewport, 2);
+
+        scene.clear();
+        paint(&mut scene, 25.0);
+        assert_eq!(
+            retained.damage(true, &scene, narrower_viewport, 2),
+            Some(Bounds::from_xywh(23.0, 19.0, 13.0, 12.0))
+        );
     }
 }

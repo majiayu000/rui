@@ -28,13 +28,16 @@ impl RetainedTarget {
         scene: &Scene,
         (width, height): (u32, u32),
         viewport_size: Size,
+        font_generation: usize,
     ) -> (wgpu::TextureView, Option<crate::core::geometry::Bounds>) {
         let kept = self
             .view
             .as_ref()
             .filter(|view| view.texture().width() == width && view.texture().height() == height)
             .cloned();
-        let damage = self.shown.damage(kept.is_some(), scene, viewport_size);
+        let damage = self
+            .shown
+            .damage(kept.is_some(), scene, viewport_size, font_generation);
         let view = kept.unwrap_or_else(|| {
             let view = target_texture(
                 device,
@@ -111,7 +114,9 @@ impl WgpuRenderer {
         extent: (u32, u32),
         viewport_size: Size,
     ) -> Result<(), RendererError> {
-        let (kept, damage) = target.prepare(&self.device, scene, extent, viewport_size);
+        let font_generation = crate::renderer::system_fonts::system_font_generation();
+        let (kept, damage) =
+            target.prepare(&self.device, scene, extent, viewport_size, font_generation);
         self.render_to_view(
             scene,
             &kept,
@@ -122,7 +127,7 @@ impl WgpuRenderer {
                 copy_to: output,
             }),
         )?;
-        target.shown.drew(scene);
+        target.shown.drew(scene, viewport_size, font_generation);
         Ok(())
     }
 

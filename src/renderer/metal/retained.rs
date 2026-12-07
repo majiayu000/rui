@@ -98,7 +98,6 @@ impl RetainedPipelines {
 pub struct RetainedTarget {
     texture: Option<Retained<Texture>>,
     shown: RetainedFrame,
-    font_generation: usize,
 }
 
 impl RetainedTarget {
@@ -107,11 +106,9 @@ impl RetainedTarget {
     }
 
     pub(crate) fn keep_same_paint(&mut self, scene: &Scene, extent: (usize, usize)) -> bool {
-        self.font_generation == crate::renderer::system_fonts::system_font_generation()
-            && self
-                .texture
-                .as_ref()
-                .is_some_and(|texture| (texture.width(), texture.height()) == extent)
+        self.texture
+            .as_ref()
+            .is_some_and(|texture| (texture.width(), texture.height()) == extent)
             && self.shown.keep_same_paint(scene)
     }
 
@@ -124,6 +121,7 @@ impl RetainedTarget {
         width: usize,
         height: usize,
         viewport_size: Size,
+        font_generation: usize,
     ) -> (Retained<Texture>, Option<Bounds>) {
         let kept = match &self.texture {
             Some(texture) if texture.width() == width && texture.height() == height => {
@@ -131,7 +129,9 @@ impl RetainedTarget {
             }
             _ => None,
         };
-        let damage = self.shown.damage(kept.is_some(), scene, viewport_size);
+        let damage = self
+            .shown
+            .damage(kept.is_some(), scene, viewport_size, font_generation);
         let texture = kept.unwrap_or_else(|| {
             let texture = new_texture(
                 device,
@@ -147,8 +147,7 @@ impl RetainedTarget {
     }
 
     /// Record that the texture now shows `scene`.
-    pub(super) fn drew(&mut self, scene: &Scene, font_generation: usize) {
-        self.shown.drew(scene);
-        self.font_generation = font_generation;
+    pub(super) fn drew(&mut self, scene: &Scene, viewport_size: Size, font_generation: usize) {
+        self.shown.drew(scene, viewport_size, font_generation);
     }
 }
