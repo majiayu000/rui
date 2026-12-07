@@ -1,0 +1,72 @@
+name: Windows Chinese Basic prerequisite evidence
+
+on:
+  push:
+    branches: [evidence/windows-ime-capability-20261207]
+    paths: [.github/workflows/windows-ime-zh-basic-evidence.yml]
+
+permissions: {}
+
+jobs:
+  zh-basic-prerequisite:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - name: Attempt only Chinese Simplified Basic using Windows Update
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $capability = 'Language.Basic~~~zh-CN~0.0.1.0'
+          $tip = '0804:{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}{FA550B04-5AD7-411F-A5AC-CA038EC515D7}'
+          $profile = 'SOFTWARE\Microsoft\CTF\TIP\{81D4E9C9-1D3B-41BC-9E6C-4B40BF79E35E}\LanguageProfile\0x00000804\{FA550B04-5AD7-411F-A5AC-CA038EC515D7}'
+          function Read-LanguageUser {
+            $languages = @(Get-WinUserLanguageList | ForEach-Object {
+              [ordered]@{ language_tag = $_.LanguageTag; input_method_tips = @($_.InputMethodTips) }
+            })
+            [ordered]@{
+              languages = $languages
+              microsoft_pinyin_configured = @($languages | Where-Object { $_.input_method_tips -contains $tip }).Count -gt 0
+              microsoft_pinyin_machine_profile_registered = Test-Path -LiteralPath ('HKLM:\' + $profile)
+              microsoft_pinyin_user_profile_present = Test-Path -LiteralPath ('HKCU:\' + $profile)
+            }
+          }
+          $before = (Get-WindowsCapability -Online -Name $capability).State.ToString()
+          Write-Output "Before capability state: $before"
+          Read-LanguageUser | ConvertTo-Json -Depth 5
+          $install = $null
+          $failure = $null
+          try {
+            if ($before -ne 'Installed') {
+              $install = Add-WindowsCapability -Online -Name $capability
+            }
+          } catch {
+            $failure = [ordered]@{
+              message = $_.Exception.Message
+              hresult = '0x{0:X8}' -f $_.Exception.HResult
+              error_id = $_.FullyQualifiedErrorId
+            }
+          }
+          $capabilityAfter = $null
+          $queryError = $null
+          try {
+            $capabilityAfter = (Get-WindowsCapability -Online -Name $capability).State.ToString()
+          } catch {
+            $queryError = $_.Exception.Message
+          }
+          $inventory = [ordered]@{
+            image_version = $env:ImageVersion
+            interactive = [System.Environment]::UserInteractive
+            capability_name = $capability
+            before_state = $before
+            after_state = $capabilityAfter
+            reboot_required = if ($null -ne $install) { $install.RestartNeeded } else { $null }
+            add_error = $failure
+            query_error = $queryError
+            user = Read-LanguageUser
+          }
+          'RUI_WINDOWS_ZH_BASIC_BEGIN'
+          $inventory | ConvertTo-Json -Depth 6
+          'RUI_WINDOWS_ZH_BASIC_END'
+          if ($failure -or $queryError -or $capabilityAfter -ne 'Installed' -or ($install -and $install.RestartNeeded)) {
+            throw 'Chinese Basic not available for this unrestarted runner'
+          }
