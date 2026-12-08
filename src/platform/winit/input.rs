@@ -19,6 +19,7 @@ pub(super) struct InputState {
     pub(super) scale_factor: f64,
     cursor: Point,
     modifiers: Modifiers,
+    pressed_button: Option<MouseButton>,
 }
 
 impl InputState {
@@ -27,6 +28,7 @@ impl InputState {
             scale_factor,
             cursor: Point::new(0.0, 0.0),
             modifiers: Modifiers::none(),
+            pressed_button: None,
         }
     }
 
@@ -34,6 +36,10 @@ impl InputState {
     pub(super) fn logical_size(&self, physical: winit::dpi::PhysicalSize<u32>) -> Size {
         let logical = physical.to_logical::<f32>(self.scale_factor);
         Size::new(logical.width, logical.height)
+    }
+
+    pub(super) fn cursor_position(&self) -> Point {
+        self.cursor
     }
 
     /// The platform event `event` is, if it is one the frame driver uses.
@@ -52,6 +58,7 @@ impl InputState {
             WindowEvent::Focused(focused) => {
                 if !focused {
                     self.modifiers = Modifiers::none();
+                    self.pressed_button = None;
                 }
                 Some(PlatformWindowEvent::FocusChanged(*focused))
             }
@@ -71,14 +78,27 @@ impl InputState {
             WindowEvent::CursorMoved { position, .. } => {
                 let position = position.to_logical::<f32>(self.scale_factor);
                 self.cursor = Point::new(position.x, position.y);
+                input(self.mouse(PlatformMouseEventKind::Move, self.pressed_button))
+            }
+            WindowEvent::CursorLeft { .. } if self.pressed_button.is_none() => {
+                self.cursor = Point::new(-1.0e6, -1.0e6);
                 input(self.mouse(PlatformMouseEventKind::Move, None))
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                let button = mouse_button(*button);
                 let kind = match state {
-                    ElementState::Pressed => PlatformMouseEventKind::Down,
-                    ElementState::Released => PlatformMouseEventKind::Up,
+                    ElementState::Pressed => {
+                        self.pressed_button = Some(button);
+                        PlatformMouseEventKind::Down
+                    }
+                    ElementState::Released => {
+                        if self.pressed_button == Some(button) {
+                            self.pressed_button = None;
+                        }
+                        PlatformMouseEventKind::Up
+                    }
                 };
-                input(self.mouse(kind, Some(mouse_button(*button))))
+                input(self.mouse(kind, Some(button)))
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (delta_x, delta_y) = match delta {

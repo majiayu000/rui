@@ -23,7 +23,8 @@ use objc2_app_kit::{
     NSAccessibilityPriorityKey, NSAccessibilityPriorityLevel, NSAccessibilityProgressIndicatorRole,
     NSAccessibilityRadioButtonRole, NSAccessibilityRadioGroupRole, NSAccessibilityRole,
     NSAccessibilityRowRole, NSAccessibilityScrollAreaRole,
-    NSAccessibilitySelectedTextChangedNotification, NSAccessibilitySliderRole,
+    NSAccessibilitySecureTextFieldSubrole, NSAccessibilitySelectedTextChangedNotification,
+    NSAccessibilitySliderRole,
     NSAccessibilitySplitterRole, NSAccessibilityStaticTextRole, NSAccessibilitySubrole,
     NSAccessibilitySwitchSubrole, NSAccessibilityTabButtonSubrole, NSAccessibilityTabGroupRole,
     NSAccessibilityTextAreaRole, NSAccessibilityTextFieldRole,
@@ -522,8 +523,14 @@ impl AppKitAccessibilityHost {
         element.update_semantics(node.a11y_actions(), bounds);
         element.setAccessibilityElement(true);
         element.setAccessibilityRole(Some(native_node_role(node)));
-        element.setAccessibilitySubrole(native_subrole(node.a11y_role()));
+        element.setAccessibilitySubrole(native_node_subrole(node));
         element.setAccessibilityEnabled(node.a11y_enabled());
+        if let Some(expanded) = node.a11y_expanded() {
+            element.setAccessibilityExpanded(expanded);
+            if node.a11y_role() == AccessibilityRole::DataTreeItem {
+                element.setAccessibilityDisclosed(expanded);
+            }
+        }
         element.set_native_focused(node.a11y_focused());
         element.setAccessibilityFrameInParentSpace(native_frame_in_parent(bounds, parent_bounds));
         // Static text carries its words as its value, as AppKit's own does;

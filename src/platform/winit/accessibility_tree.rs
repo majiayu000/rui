@@ -196,6 +196,12 @@ fn accesskit_node(node: &AccessibilityNode) -> Node {
     if node.a11y_invalid() {
         out.set_invalid(Invalid::True);
     }
+    if node.a11y_modal() {
+        out.set_modal();
+    }
+    if let Some(expanded) = node.a11y_expanded() {
+        out.set_expanded(expanded);
+    }
     if role == AccessibilityRole::Status {
         out.set_live(Live::Polite);
     }
@@ -262,6 +268,7 @@ fn accesskit_role(node: &AccessibilityNode) -> Role {
         AccessibilityRole::TabList => Role::TabList,
         AccessibilityRole::TabPanel => Role::TabPanel,
         AccessibilityRole::Text => Role::Label,
+        AccessibilityRole::TextInput if node.a11y_password() => Role::PasswordInput,
         AccessibilityRole::TextInput if node.a11y_multiline() => Role::MultilineTextInput,
         AccessibilityRole::TextInput => Role::TextInput,
         AccessibilityRole::ScrollArea => Role::ScrollView,

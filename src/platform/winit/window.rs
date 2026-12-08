@@ -12,7 +12,7 @@ use crate::core::event::{Cursor, Event};
 use crate::core::frame_pipeline::{
     FramePipeline, FramePipelineError, FramePresentation, FrameStage, IdlePolicy,
 };
-use crate::core::geometry::{Point, Size};
+use crate::core::geometry::{Bounds, Point, Size};
 use crate::core::presenter::Presenter;
 use crate::core::text_editing::TextInputCommand;
 use crate::core::window::{WindowId, WindowOptions};
@@ -48,6 +48,7 @@ pub(super) struct WinitWindow {
     /// The cursor last shown, so a pointer move over the same element sets none.
     cursor: Cell<Cursor>,
     ime: Cell<ImeSession>,
+    last_ime_area: Cell<Option<Bounds>>,
     clipboard: WindowClipboard,
     /// The title last set, which names the window to screen readers. winit
     /// cannot read it back on X11.
@@ -72,7 +73,9 @@ impl WinitWindow {
             }
             if matches!(self.ime.get(), ImeSession::Active(_))
                 && let Some(bounds) = text.caret_bounds()
+                && self.last_ime_area.get() != Some(bounds)
             {
+                self.last_ime_area.set(Some(bounds));
                 self.window.set_ime_cursor_area(
                     LogicalPosition::new(bounds.x(), bounds.y()),
                     LogicalSize::new(bounds.width().max(1.0), bounds.height().max(1.0)),
@@ -91,6 +94,7 @@ impl WinitWindow {
         let (released, redraw) = session.release_if_focus_changed(presenter, focused);
         if released {
             self.ime.set(session);
+            self.last_ime_area.set(None);
             self.window.set_ime_allowed(false);
         }
         redraw
@@ -279,6 +283,7 @@ where
     let root = build_root(context);
     let presenter = Presenter::with_root(parts.viewport_size, root);
     parts.window.request_redraw();
+    let physical = parts.window.inner_size();
     Box::new(WindowDriver {
         id: parts.id,
         window: WinitWindow {
@@ -286,6 +291,7 @@ where
             cursor: Cell::new(Cursor::Default),
             title: parts.title,
             ime: Cell::new(ImeSession::Inactive),
+            last_ime_area: Cell::new(None),
             clipboard: parts.clipboard,
         },
         renderer: parts.renderer,
@@ -296,8 +302,10 @@ where
         accessibility: parts.accessibility,
         input: parts.input,
         last_viewport_size: parts.viewport_size,
+        last_physical_size: (physical.width, physical.height),
         events: Vec::new(),
         file_drop: None,
+        hovered_files: Vec::new(),
     })
 }
 
@@ -320,6 +328,7 @@ enum QueuedEvent {
     Platform(PlatformWindowEvent),
     Ime(Ime),
     FileDrop(FileDrop),
+    FileDrag(FileDragEvent),
 }
 
 struct WindowDriver<F, E> {
@@ -334,9 +343,12 @@ struct WindowDriver<F, E> {
     accessibility: WindowAccessibility,
     input: InputState,
     last_viewport_size: Size,
+    last_physical_size: (u32, u32),
     events: Vec<QueuedEvent>,
     /// winit sends one consecutive event for each file in a native drop.
     file_drop: Option<FileDrop>,
+    /// Files currently hovering over the window during a native file drag.
+    hovered_files: Vec<PathBuf>,
 }
 
 impl<F, E> WinitWindowDriver for WindowDriver<F, E>
@@ -355,18 +367,39 @@ where
     fn push_event(&mut self, event: &WindowEvent) {
         self.accessibility
             .process_window_event(&self.window.window, event);
-        if let WindowEvent::DroppedFile(path) = event {
-            if let Some(drop) = &mut self.file_drop {
-                drop.paths.push(path.clone());
-            } else if let Some(position) = file_drop_position(&self.window.window) {
-                self.file_drop = Some(FileDrop {
-                    position,
-                    paths: vec![path.clone()],
-                });
-            } else {
-                log::warn!("winit file drop did not have a native cursor position");
+        match event {
+            WindowEvent::HoveredFile(path) => {
+                self.hovered_files.push(path.clone());
+                let position = file_drop_position(&self.window.window)
+                    .unwrap_or_else(|| self.input.cursor_position());
+                self.events
+                    .push(QueuedEvent::FileDrag(FileDragEvent::Entered {
+                        position,
+                        paths: self.hovered_files.clone(),
+                    }));
+                return;
             }
-            return;
+            WindowEvent::HoveredFileCancelled => {
+                self.hovered_files.clear();
+                self.events
+                    .push(QueuedEvent::FileDrag(FileDragEvent::Exited));
+                return;
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.hovered_files.clear();
+                if let Some(drop) = &mut self.file_drop {
+                    drop.paths.push(path.clone());
+                } else {
+                    let position = file_drop_position(&self.window.window)
+                        .unwrap_or_else(|| self.input.cursor_position());
+                    self.file_drop = Some(FileDrop {
+                        position,
+                        paths: vec![path.clone()],
+                    });
+                }
+                return;
+            }
+            _ => {}
         }
         if let Some(drop) = self.file_drop.take() {
             self.events.push(QueuedEvent::FileDrop(drop));
@@ -408,10 +441,18 @@ where
                     drop.append(&mut ordered);
                     continue;
                 }
+                QueuedEvent::FileDrag(drag) => {
+                    context.mark_redraw_from(RedrawSource::PlatformInput);
+                    ordered.push(OrderedInputEvent::FileDrag(drag));
+                    continue;
+                }
             };
             mark_platform_event_redraw(&event, context);
             match event {
                 PlatformWindowEvent::Resized(size) => viewport_size = size,
+                PlatformWindowEvent::ScaleFactorChanged(_) => {
+                    viewport_size = self.input.logical_size(self.window.window.inner_size());
+                }
                 PlatformWindowEvent::FocusChanged(focused) => {
                     ordered.push(OrderedInputEvent::WinitFocus(focused))
                 }
@@ -426,10 +467,11 @@ where
             viewport_size,
             self.last_viewport_size,
         );
-        if viewport_changed {
-            let physical = self.window.window.inner_size();
-            self.surface
-                .resize(&self.renderer, (physical.width, physical.height));
+        let physical = self.window.window.inner_size();
+        let physical_size = (physical.width, physical.height);
+        if viewport_changed || physical_size != self.last_physical_size {
+            self.last_physical_size = physical_size;
+            self.surface.resize(&self.renderer, physical_size);
             schedule_platform_redraw(&self.window, context, RedrawSource::PlatformResize);
         }
 
