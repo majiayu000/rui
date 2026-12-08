@@ -299,7 +299,9 @@ fn empty_raster_requests_do_not_require_fonts() {
         measurer: TextMeasureCache::without_font(),
         font_generation: 0,
         resources: RendererResourceCache::unbounded(RendererResourceKind::Glyph),
-        entries: HashMap::new(),
+        entries: FastMap::default(),
+        id_to_hash: FastMap::default(),
+        next_slot_id: 1,
     };
 
     assert!(matches!(cache.resolve(request("")), Ok(None)));
@@ -319,9 +321,12 @@ fn raster_cache_hits_do_not_require_reshaping() {
         measurer: TextMeasureCache::without_font(),
         font_generation: 0,
         resources: RendererResourceCache::unbounded(RendererResourceKind::Glyph),
-        entries: HashMap::new(),
+        entries: FastMap::default(),
+        id_to_hash: FastMap::default(),
+        next_slot_id: 2,
     };
     let key = GlyphResourceKey::new("Cached", 20.0, 400, None, 1.2);
+    let hash = key.fast_hash();
     let entry = Arc::new(TextRasterEntry {
         id: 7,
         metrics: TextMetrics {
@@ -331,7 +336,12 @@ fn raster_cache_hits_do_not_require_reshaping() {
         },
         pixels: vec![255, 255, 255, 255],
     });
-    cache.entries.insert(key, entry.clone());
+    cache
+        .entries
+        .entry(hash)
+        .or_default()
+        .push((key, 1, entry.clone()));
+    cache.id_to_hash.insert(1, hash);
 
     let resolved = match cache.resolve(request("Cached")) {
         Ok(Some(entry)) => entry,
@@ -484,18 +494,22 @@ fn raster_cache_hit_is_invalidated_through_resolve_when_font_generation_changes(
         measurer: TextMeasureCache::without_font(),
         font_generation: 0,
         resources: RendererResourceCache::unbounded(RendererResourceKind::Glyph),
-        entries: HashMap::new(),
+        entries: FastMap::default(),
+        id_to_hash: FastMap::default(),
+        next_slot_id: 2,
     };
     let key = GlyphResourceKey::new("generation", 20.0, 400, None, 1.2);
+    let hash = key.fast_hash();
     let entry = Arc::new(TextRasterEntry {
         id: 7,
         metrics: TextMetrics::empty(),
         pixels: vec![255, 255, 255, 255],
     });
-    cache.entries.insert(key.clone(), entry);
+    cache.entries.entry(hash).or_default().push((key, 1, entry));
+    cache.id_to_hash.insert(1, hash);
     cache
         .resources
-        .resolve(key, 4)
+        .resolve(1, 4)
         .expect("test raster resource should be retained");
     cache.measurer.font_generation = 1;
 
@@ -515,7 +529,7 @@ fn retained_metrics_stay_bounded_for_ever_changing_text() {
     for index in 0..(MAX_RETAINED_METRICS + 64) {
         cache.retain_metrics(
             TextMeasureKey {
-                content: format!("frame {index}"),
+                content: format!("frame {index}").into(),
                 size_bits: 12.0f32.to_bits(),
                 line_height_bits: 1.2f32.to_bits(),
                 font_weight: 400,
@@ -541,7 +555,7 @@ fn retained_metrics_stay_within_the_byte_budget() {
     for index in 0..6 {
         cache.retain_metrics(
             TextMeasureKey {
-                content: format!("{index}{chunk}"),
+                content: format!("{index}{chunk}").into(),
                 size_bits: 12.0f32.to_bits(),
                 line_height_bits: 1.2f32.to_bits(),
                 font_weight: 400,
@@ -557,7 +571,7 @@ fn retained_metrics_stay_within_the_byte_budget() {
     let entries_before_oversized_key = cache.cached_metrics_len();
     cache.retain_metrics(
         TextMeasureKey {
-            content: "y".repeat(MAX_RETAINED_METRIC_BYTES + 1),
+            content: "y".repeat(MAX_RETAINED_METRIC_BYTES + 1).into(),
             size_bits: 12.0f32.to_bits(),
             line_height_bits: 1.2f32.to_bits(),
             font_weight: 400,

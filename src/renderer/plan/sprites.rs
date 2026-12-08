@@ -100,6 +100,17 @@ impl PathSprites {
     }
 
     pub(super) fn lookup(&mut self, geometry: &PathGeometry) -> SpriteLookup {
+        self.lookup_inner(geometry, false)
+    }
+
+    /// Like [`Self::lookup`], for a path the caller already knows was drawn on
+    /// an earlier frame: promotes it straight to the atlas without waiting for
+    /// a second observation in `seen`.
+    pub(super) fn lookup_returning(&mut self, geometry: &PathGeometry) -> SpriteLookup {
+        self.lookup_inner(geometry, true)
+    }
+
+    fn lookup_inner(&mut self, geometry: &PathGeometry, already_seen: bool) -> SpriteLookup {
         let [x0, y0, x1, y1] = geometry.bounds;
         let origin = [x0.floor(), y0.floor()];
         let (width, height) = (x1.ceil() - origin[0], y1.ceil() - origin[1]);
@@ -134,6 +145,14 @@ impl PathSprites {
                 Some((slot, generation)) => SpriteLookup::Placed(slot, generation, cell, hash),
                 None => SpriteLookup::Rasterize(cell, hash),
             };
+        }
+        if already_seen {
+            self.entries.entry(hash).or_default().push(SpriteEntry {
+                edges: relative.clone(),
+                slot: None,
+                last_seen: frame,
+            });
+            return SpriteLookup::Rasterize(cell, hash);
         }
         match self.seen.insert(hash, frame) {
             // Back from an earlier frame: keep it.

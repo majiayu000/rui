@@ -97,10 +97,13 @@ constant uint PLAIN_QUAD = 16;
 // A plain quad whose edges lie on device pixels. The pixels it covers lie wholly
 // inside it, so they take its color without antialiasing.
 constant uint ALIGNED_QUAD = 32;
+// Coverage atlas texture slot (0..15) packed above the flags in `VertexOut::kind`.
+constant uint PAGE_SLOT_SHIFT = 6;
+constant uint PAGE_SLOT_MASK = 15;
 
 struct SpriteRef {
     uint index;              // kind << 29 | index into that kind's buffer
-    uint clip;
+    uint clip;               // page_slot << 28 | index into clips buffer
 };
 
 struct QuadInstance {
@@ -249,13 +252,15 @@ vertex VertexOut sprite_vertex(
     SpriteRef sprite = refs[instance_id];
     uint kind = sprite.index >> 29;
     uint index = sprite.index & 0x1fffffff;
+    uint page_slot = sprite.clip >> 28;
+    uint clip_index = sprite.clip & 0x0fffffff;
 
     VertexOut out = {};
-    out.kind = kind;
+    out.kind = kind | (page_slot << PAGE_SLOT_SHIFT);
     out.index = index;
-    out.clip = sprite.clip;
+    out.clip = clip_index;
     float2 viewport_size = uniforms.viewport_size;
-    float4 clip = clips[sprite.clip] * (viewport_size / uniforms.drawable_size).xyxy;
+    float4 clip = clips[clip_index] * (viewport_size / uniforms.drawable_size).xyxy;
     if (kind == KIND_QUAD) {
         quad_vertex(out, quads[index], unit_pos, clip, viewport_size);
     } else if (kind == KIND_SHADOW) {
@@ -490,8 +495,8 @@ float path_coverage(VertexOut in, constant float4* edges, constant PathInstance*
 }
 
 fragment float4 sprite_fragment(VertexOut in [[stage_in]],
-                                texture2d<float> atlas [[texture(0)]],
-                                texture2d<float> color_atlas [[texture(1)]],
+                                array<texture2d<float>, 16> atlas [[texture(0)]],
+                                texture2d<float> color_atlas [[texture(16)]],
                                 sampler samp [[sampler(0)]],
                                 constant float4* edges [[buffer(0)]],
                                 constant PathInstance* paths [[buffer(1)]],
@@ -500,12 +505,13 @@ fragment float4 sprite_fragment(VertexOut in [[stage_in]],
                                 constant float4* clips [[buffer(5)]]) {
     float4 color;
     uint kind = in.kind & KIND_MASK;
+    uint page_slot = (in.kind >> PAGE_SLOT_SHIFT) & PAGE_SLOT_MASK;
     if ((in.kind & ALIGNED_QUAD) != 0) {
         color = in.color;
     } else if (kind == KIND_GLYPH) {
         // The most frequent kinds come first: on Apple GPUs a branch costs
         // more the further down the chain it is.
-        color = glyph_fragment(in, atlas, samp);
+        color = glyph_fragment(in, atlas[page_slot], samp);
     } else if ((in.kind & PLAIN_QUAD) != 0) {
         color = plain_quad_fragment(in, quads[in.index].bounds.zw);
     } else if (kind == KIND_QUAD) {
@@ -515,7 +521,7 @@ fragment float4 sprite_fragment(VertexOut in [[stage_in]],
     } else if (kind == KIND_PATH) {
         color = float4(in.color.rgb, in.color.a * path_coverage(in, edges, paths));
     } else if (kind == KIND_PATH_SPRITE) {
-        color = float4(in.color.rgb, in.color.a * atlas.sample(samp, in.uv).r);
+        color = float4(in.color.rgb, in.color.a * atlas[page_slot].sample(samp, in.uv).r);
     } else {
         // A color glyph keeps its own colors, read as linear from the sRGB
         // page, and takes only the text's opacity.

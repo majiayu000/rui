@@ -23,42 +23,173 @@ pub(crate) const KIND_GLYPH: u32 = 2;
 pub(crate) const KIND_PATH: u32 = 3;
 pub(crate) const KIND_PATH_SPRITE: u32 = 4;
 pub(crate) const KIND_COLOR_GLYPH: u32 = 5;
+/// Coverage atlas pages a single sprite draw can bind simultaneously.
+pub(crate) const MAX_COVERAGE_PAGES: usize = 16;
 
-/// The atlas pages a run of sprites samples: a coverage page and a color page,
-/// each bound to its own texture slot, so sprites on one page of each share a
-/// draw.
+/// Packed atlas page sampled by a single [`ItemKind::Sprites`] run (4 bytes).
+/// High bit distinguishes a color page from a coverage page; `u32::MAX` means none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ItemPage(u32);
+
+impl Default for ItemPage {
+    #[inline]
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
+impl ItemPage {
+    pub(crate) const NONE: Self = Self(u32::MAX);
+    const COLOR_BIT: u32 = 0x8000_0000;
+
+    #[inline]
+    pub(crate) fn coverage(page: u32) -> Self {
+        debug_assert!(page < Self::COLOR_BIT);
+        Self(page)
+    }
+
+    #[inline]
+    pub(crate) fn color(page: u32) -> Self {
+        debug_assert!(page < Self::COLOR_BIT);
+        Self(page | Self::COLOR_BIT)
+    }
+
+    #[inline]
+    pub(crate) fn coverage_page(self) -> Option<u32> {
+        (self.0 != u32::MAX && (self.0 & Self::COLOR_BIT) == 0).then_some(self.0)
+    }
+
+    #[inline]
+    pub(crate) fn color_page(self) -> Option<u32> {
+        (self.0 != u32::MAX && (self.0 & Self::COLOR_BIT) != 0)
+            .then_some(self.0 & !Self::COLOR_BIT)
+    }
+
+    #[inline]
+    pub(crate) fn into_pages(self) -> Pages {
+        if self.0 == u32::MAX {
+            Pages::default()
+        } else if (self.0 & Self::COLOR_BIT) != 0 {
+            Pages::color(self.0 & !Self::COLOR_BIT)
+        } else {
+            Pages::coverage(self.0)
+        }
+    }
+}
+
+/// The atlas pages a sprite draw samples: up to [`MAX_COVERAGE_PAGES`]
+/// coverage pages and one color page, each bound to its own texture slot so
+/// sprites across those pages share a draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Pages {
-    pub coverage: Option<u32>,
+    pub coverage: [u32; MAX_COVERAGE_PAGES],
+    coverage_mask: u32,
+    pub coverage_len: u8,
     pub color: Option<u32>,
 }
 
 impl Pages {
+    #[inline]
     pub(crate) fn coverage(page: u32) -> Self {
+        let mut coverage = [0; MAX_COVERAGE_PAGES];
+        coverage[0] = page;
+        let coverage_mask = if page < 32 { 1u32 << page } else { 0 };
         Self {
-            coverage: Some(page),
+            coverage,
+            coverage_mask,
+            coverage_len: 1,
             color: None,
         }
     }
 
+    #[inline]
     pub(crate) fn color(page: u32) -> Self {
         Self {
-            coverage: None,
+            coverage: [0; MAX_COVERAGE_PAGES],
+            coverage_mask: 0,
+            coverage_len: 0,
             color: Some(page),
         }
     }
 
-    /// Whether one draw can sample both: no slot needs two pages.
-    fn fits(self, other: Self) -> bool {
-        let fits = |a: Option<u32>, b: Option<u32>| a.is_none() || b.is_none() || a == b;
-        fits(self.coverage, other.coverage) && fits(self.color, other.color)
+    #[inline]
+    pub(crate) fn first_coverage(&self) -> Option<u32> {
+        (self.coverage_len > 0).then(|| self.coverage[0])
     }
 
-    fn with(self, other: Self) -> Self {
-        Self {
-            coverage: self.coverage.or(other.coverage),
-            color: self.color.or(other.color),
+    #[inline]
+    pub(crate) fn coverage_pages(&self) -> &[u32] {
+        &self.coverage[..self.coverage_len as usize]
+    }
+
+    #[inline]
+    pub(crate) fn slot_of(&self, page: u32) -> Option<u32> {
+        if page < 32 && (self.coverage_mask & (1u32 << page)) == 0 {
+            return None;
         }
+        let len = self.coverage_len as usize;
+        for i in 0..len {
+            if self.coverage[i] == page {
+                return Some(i as u32);
+            }
+        }
+        None
+    }
+
+    /// Whether one draw with at most `max_coverage` coverage texture slots can
+    /// take `item_page`.
+    #[inline]
+    fn fits_page(&self, item_page: ItemPage, max_coverage: u8) -> bool {
+        if item_page.0 == ItemPage::NONE.0 {
+            return true;
+        }
+        if (item_page.0 & ItemPage::COLOR_BIT) != 0 {
+            let page = item_page.0 & !ItemPage::COLOR_BIT;
+            return self.color.is_none() || self.color == Some(page);
+        }
+        let page = item_page.0;
+        if page < 32 {
+            (self.coverage_mask & (1u32 << page)) != 0 || self.coverage_len < max_coverage
+        } else {
+            self.slot_of(page).is_some() || self.coverage_len < max_coverage
+        }
+    }
+
+    /// Adds `item_page` in place (assuming [`Self::fits_page`] is true) and
+    /// returns the coverage texture slot index (`0` for non-coverage items).
+    #[inline]
+    fn add_page(&mut self, item_page: ItemPage) -> u32 {
+        if item_page.0 == ItemPage::NONE.0 {
+            return 0;
+        }
+        if (item_page.0 & ItemPage::COLOR_BIT) != 0 {
+            self.color = Some(item_page.0 & !ItemPage::COLOR_BIT);
+            return 0;
+        }
+        let page = item_page.0;
+        if let Some(slot) = self.slot_of(page) {
+            return slot;
+        }
+        let idx = self.coverage_len as usize;
+        debug_assert!(idx < MAX_COVERAGE_PAGES);
+        self.coverage[idx] = page;
+        self.coverage_len += 1;
+        if page < 32 {
+            self.coverage_mask |= 1u32 << page;
+        }
+        idx as u32
+    }
+
+    #[inline]
+    fn try_add_page(&mut self, item_page: ItemPage, max_coverage: u8) -> bool {
+        if item_page.0 == ItemPage::NONE.0 {
+            return true;
+        }
+        if !self.fits_page(item_page, max_coverage) {
+            return false;
+        }
+        self.add_page(item_page);
+        true
     }
 }
 
@@ -79,7 +210,7 @@ pub(crate) enum ItemKind {
         kind: u32,
         start: u32,
         count: u32,
-        pages: Pages,
+        pages: ItemPage,
         simple: bool,
     },
     /// The renderer's image draw at this index.
@@ -106,11 +237,15 @@ pub(crate) enum Draw {
     Image(u32),
 }
 
-#[derive(Default)]
 pub(crate) struct FramePlan {
     items: Vec<Item>,
+    total_sprites: usize,
+    /// Maximum distinct coverage atlas pages one sprite draw can bind.
+    max_coverage_pages: u8,
     /// Whether scene order needs more than one draw.
     mixed: bool,
+    all_simple: bool,
+    all_complex: bool,
     /// Draw in scene order even when mixed: the plain path the tests compare with.
     #[cfg(test)]
     pub scene_order: bool,
@@ -123,10 +258,39 @@ pub(crate) struct FramePlan {
     pub draws: Vec<Draw>,
 }
 
+impl Default for FramePlan {
+    fn default() -> Self {
+        Self::with_max_coverage_pages(1)
+    }
+}
+
 impl FramePlan {
+    pub(crate) fn with_max_coverage_pages(max_coverage_pages: u8) -> Self {
+        Self {
+            items: Vec::new(),
+            total_sprites: 0,
+            max_coverage_pages: max_coverage_pages.clamp(1, MAX_COVERAGE_PAGES as u8),
+            mixed: false,
+            all_simple: true,
+            all_complex: true,
+            #[cfg(test)]
+            scene_order: false,
+            pages: Pages::default(),
+            order: OverlapOrder::default(),
+            orders: Vec::new(),
+            by_order: Vec::new(),
+            pending: Vec::new(),
+            refs: Vec::new(),
+            draws: Vec::new(),
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.items.clear();
+        self.total_sprites = 0;
         self.mixed = false;
+        self.all_simple = true;
+        self.all_complex = true;
         self.pages = Pages::default();
         self.refs.clear();
         self.draws.clear();
@@ -134,12 +298,30 @@ impl FramePlan {
 
     /// Adds an item that paints only within `rect`, logical pixels clipped to
     /// what can be seen. Without one, `plan` asks for it if it needs it.
+    #[inline]
     pub(crate) fn push(&mut self, kind: ItemKind, clip: u32, rect: Option<Rect>) {
         match kind {
-            ItemKind::Sprites { pages, .. } if self.pages.fits(pages) => {
-                self.pages = self.pages.with(pages);
+            ItemKind::Sprites {
+                pages,
+                count,
+                simple,
+                ..
+            } => {
+                self.total_sprites += count as usize;
+                self.all_simple &= simple;
+                self.all_complex &= !simple;
+                if pages != ItemPage::NONE
+                    && !self.mixed
+                    && !self.pages.try_add_page(pages, self.max_coverage_pages)
+                {
+                    self.mixed = true;
+                }
             }
-            ItemKind::Sprites { .. } | ItemKind::Image(_) => self.mixed = true,
+            ItemKind::Image(_) => {
+                self.mixed = true;
+                self.all_simple = false;
+                self.all_complex = false;
+            }
         }
         self.items.push(Item { kind, clip, rect });
     }
@@ -177,7 +359,40 @@ impl FramePlan {
         let mixed = self.mixed && !self.scene_order;
         #[cfg(not(test))]
         let mixed = self.mixed;
+        self.refs.reserve(self.total_sprites);
         if !mixed {
+            if !self.items.is_empty()
+                && self.pages.coverage_len <= 1
+                && (self.all_simple || self.all_complex)
+            {
+                let start = self.refs.len() as u32;
+                self.draws.push(Draw::Sprites {
+                    pages: self.pages,
+                    start,
+                    count: self.total_sprites as u32,
+                    simple: self.all_simple,
+                });
+                for item in &self.items {
+                    if let ItemKind::Sprites {
+                        kind, start, count, ..
+                    } = item.kind
+                    {
+                        let base = kind << 29;
+                        if count == 1 {
+                            self.refs.push(SpriteRef {
+                                index: base | start,
+                                clip: item.clip,
+                            });
+                        } else {
+                            self.refs.extend((start..start + count).map(|index| SpriteRef {
+                                index: base | index,
+                                clip: item.clip,
+                            }));
+                        }
+                    }
+                }
+                return;
+            }
             for index in 0..self.items.len() {
                 self.append(index);
             }
@@ -218,12 +433,24 @@ impl FramePlan {
             pending.extend_from_slice(
                 &self.by_order[starts[level] as usize..starts[level + 1] as usize],
             );
-            loop {
-                pending.retain(|&index| !self.join(index as usize));
-                let Some(&first) = pending.first() else {
-                    break;
-                };
-                pending.remove(0);
+            let mut head = 0usize;
+            while head < pending.len() {
+                if matches!(self.draws.last(), Some(Draw::Sprites { .. })) {
+                    let mut write = head;
+                    for read in head..pending.len() {
+                        let idx = pending[read];
+                        if !self.join(idx as usize) {
+                            pending[write] = idx;
+                            write += 1;
+                        }
+                    }
+                    pending.truncate(write);
+                    if head >= pending.len() {
+                        break;
+                    }
+                }
+                let first = pending[head];
+                head += 1;
                 self.append(first as usize);
             }
         }
@@ -237,11 +464,13 @@ impl FramePlan {
             return false;
         };
         match self.draws.last() {
-            Some(&Draw::Sprites {
+            Some(Draw::Sprites {
                 pages: open,
                 simple: open_simple,
                 ..
-            }) if open.fits(pages) && takes(open_simple, simple) => {
+            }) if takes(*open_simple, simple)
+                && (pages == ItemPage::NONE || open.fits_page(pages, self.max_coverage_pages)) =>
+            {
                 self.append(index);
                 true
             }
@@ -250,6 +479,7 @@ impl FramePlan {
     }
 
     /// Adds the item to the open draw when it fits, else opens a draw for it.
+    #[inline]
     fn append(&mut self, index: usize) {
         let item = self.items[index];
         match item.kind {
@@ -261,27 +491,49 @@ impl FramePlan {
                 simple,
             } => {
                 let refs = self.refs.len() as u32;
-                self.refs
-                    .extend((start..start + count).map(|index| SpriteRef {
-                        index: kind << 29 | index,
-                        clip: item.clip,
-                    }));
-                match self.draws.last_mut() {
+                let base = kind << 29;
+                let slot = match self.draws.last_mut() {
                     Some(Draw::Sprites {
                         pages: open,
                         count: open_count,
                         simple: open_simple,
                         ..
-                    }) if open.fits(pages) && takes(*open_simple, simple) => {
-                        *open = open.with(pages);
+                    }) if takes(*open_simple, simple)
+                        && (pages == ItemPage::NONE
+                            || open.fits_page(pages, self.max_coverage_pages)) =>
+                    {
                         *open_count += count;
+                        if pages == ItemPage::NONE {
+                            0
+                        } else {
+                            let slot = open.add_page(pages);
+                            if open.coverage_len > 1 {
+                                *open_simple = false;
+                            }
+                            slot
+                        }
                     }
-                    _ => self.draws.push(Draw::Sprites {
-                        pages,
-                        start: refs,
-                        count,
-                        simple,
-                    }),
+                    _ => {
+                        self.draws.push(Draw::Sprites {
+                            pages: pages.into_pages(),
+                            start: refs,
+                            count,
+                            simple,
+                        });
+                        0
+                    }
+                };
+                let clip = (slot << 28) | item.clip;
+                if count == 1 {
+                    self.refs.push(SpriteRef {
+                        index: base | start,
+                        clip,
+                    });
+                } else {
+                    self.refs.extend((start..start + count).map(|index| SpriteRef {
+                        index: base | index,
+                        clip,
+                    }));
                 }
             }
             ItemKind::Image(image) => self.draws.push(Draw::Image(image)),
@@ -309,7 +561,7 @@ mod tests {
                 kind: KIND_QUAD,
                 start: index,
                 count: 1,
-                pages: Pages::default(),
+                pages: ItemPage::NONE,
                 simple: false,
             },
             0,
@@ -323,7 +575,7 @@ mod tests {
                 kind: KIND_GLYPH,
                 start,
                 count,
-                pages: Pages::coverage(page),
+                pages: ItemPage::coverage(page),
                 simple: false,
             },
             0,
@@ -434,7 +686,7 @@ mod tests {
                     kind: KIND_QUAD,
                     start,
                     count: 1,
-                    pages: Pages::default(),
+                    pages: ItemPage::NONE,
                     simple,
                 },
                 0,
@@ -459,6 +711,38 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn multi_page_budget_batches_up_to_sixteen_coverage_pages_in_one_draw() {
+        let mut plan = FramePlan::with_max_coverage_pages(MAX_COVERAGE_PAGES as u8);
+        for page in 0..MAX_COVERAGE_PAGES as u32 {
+            glyphs(
+                &mut plan,
+                page,
+                1,
+                page,
+                rect(page as f32 * 5.0, 0.0, 10.0, 10.0),
+            );
+        }
+        plan.plan(200.0, 200.0, |_, _| None);
+        assert_eq!(plan.draws.len(), 1);
+        let Draw::Sprites {
+            pages,
+            start,
+            count,
+            simple,
+        } = plan.draws[0]
+        else {
+            panic!("expected a single batched sprite draw");
+        };
+        assert_eq!(start, 0);
+        assert_eq!(count, MAX_COVERAGE_PAGES as u32);
+        assert!(!simple);
+        let expected: Vec<u32> = (0..MAX_COVERAGE_PAGES as u32).collect();
+        assert_eq!(pages.coverage_pages(), expected.as_slice());
+        let slots: Vec<u32> = plan.refs.iter().map(|r| r.clip >> 28).collect();
+        assert_eq!(slots, expected);
     }
 
     #[test]

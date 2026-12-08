@@ -161,20 +161,36 @@ impl MetalRenderer {
                         encoder.set_scissor_rect(full);
                         scissor = 0;
                     }
-                    let page_texture = match pages.coverage {
-                        Some(page) => self.glyph_pages.page(page as usize).ok_or_else(|| {
-                            RendererResourceError::missing(RendererResourceKind::Glyph, page)
-                        })?,
-                        None => &self.empty_page,
-                    };
-                    let color_texture = match pages.color {
-                        Some(page) => self.color_pages.page(page as usize).ok_or_else(|| {
-                            RendererResourceError::missing(RendererResourceKind::Glyph, page)
-                        })?,
-                        None => &self.empty_color_page,
-                    };
-                    encoder.set_fragment_texture(0, Some(page_texture));
-                    encoder.set_fragment_texture(1, Some(color_texture));
+                    if simple {
+                        let page_texture = match pages.first_coverage() {
+                            Some(page) => self.glyph_pages.page(page as usize).ok_or_else(|| {
+                                RendererResourceError::missing(RendererResourceKind::Glyph, page)
+                            })?,
+                            None => &self.empty_page,
+                        };
+                        encoder.set_fragment_texture(0, Some(page_texture));
+                    } else {
+                        let coverage = pages.coverage_pages();
+                        let mut textures: [Option<&TextureRef>; MAX_COVERAGE_PAGES + 1] =
+                            [Some(&self.empty_page); MAX_COVERAGE_PAGES + 1];
+                        for (slot, &page) in coverage.iter().enumerate() {
+                            let page_texture =
+                                self.glyph_pages.page(page as usize).ok_or_else(|| {
+                                    RendererResourceError::missing(
+                                        RendererResourceKind::Glyph,
+                                        page,
+                                    )
+                                })?;
+                            textures[slot] = Some(page_texture);
+                        }
+                        textures[MAX_COVERAGE_PAGES] = Some(match pages.color {
+                            Some(page) => self.color_pages.page(page as usize).ok_or_else(|| {
+                                RendererResourceError::missing(RendererResourceKind::Glyph, page)
+                            })?,
+                            None => &self.empty_color_page,
+                        });
+                        encoder.set_fragment_textures(0, &textures);
+                    }
                     encoder.draw_primitives_instanced_base_instance(
                         MTLPrimitiveType::TriangleStrip,
                         0,

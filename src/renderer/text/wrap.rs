@@ -11,6 +11,7 @@ use crate::core::SharedStr;
 use crate::core::geometry::Size;
 use crate::renderer::text_shaping::{ClusterDraft, TextScript};
 use smallvec::SmallVec;
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -198,7 +199,9 @@ impl TextMeasureCache {
         max_width: f32,
         max_lines: Option<usize>,
     ) -> Result<WrappedText, TextError> {
-        self.with_wrapped(request, max_width, max_lines, |wrapped| (**wrapped).clone())
+        self.with_wrapped(request, None, max_width, max_lines, None, |wrapped| {
+            (**wrapped).clone()
+        })
     }
 
     /// [`Self::wrap`] sharing the kept result instead of copying its lines.
@@ -208,7 +211,7 @@ impl TextMeasureCache {
         max_width: f32,
         max_lines: Option<usize>,
     ) -> Result<Arc<WrappedText>, TextError> {
-        self.with_wrapped(request, max_width, max_lines, Arc::clone)
+        self.with_wrapped(request, None, max_width, max_lines, None, Arc::clone)
     }
 
     /// The size [`Self::wrap`] would report, without copying its lines.
@@ -218,24 +221,79 @@ impl TextMeasureCache {
         max_width: f32,
         max_lines: Option<usize>,
     ) -> Result<Size, TextError> {
-        self.with_wrapped(request, max_width, max_lines, |wrapped| wrapped.size)
+        self.with_wrapped(request, None, max_width, max_lines, None, |wrapped| {
+            wrapped.size
+        })
     }
 
-    fn with_wrapped<R>(
+    pub(crate) fn wrap_shared_cached(
         &mut self,
+        content: &SharedStr,
         request: TextRequest<'_>,
         max_width: f32,
         max_lines: Option<usize>,
+        cache: &Cell<Option<(usize, usize, u64)>>,
+    ) -> Result<Arc<WrappedText>, TextError> {
+        self.with_wrapped(
+            request,
+            Some(content),
+            max_width,
+            max_lines,
+            Some(cache),
+            Arc::clone,
+        )
+    }
+
+    pub(crate) fn wrapped_size_cached(
+        &mut self,
+        content: &SharedStr,
+        request: TextRequest<'_>,
+        max_width: f32,
+        max_lines: Option<usize>,
+        cache: &Cell<Option<(usize, usize, u64)>>,
+    ) -> Result<Size, TextError> {
+        self.with_wrapped(
+            request,
+            Some(content),
+            max_width,
+            max_lines,
+            Some(cache),
+            |wrapped| wrapped.size,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn with_wrapped<R>(
+        &mut self,
+        request: TextRequest<'_>,
+        shared_content: Option<&SharedStr>,
+        max_width: f32,
+        max_lines: Option<usize>,
+        cached_hash: Option<&Cell<Option<(usize, usize, u64)>>>,
         read: impl FnOnce(&Arc<WrappedText>) -> R,
     ) -> Result<R, TextError> {
         if request.content.is_empty() || request.font_size <= 0.0 || request.line_height <= 0.0 {
             return Ok(read(&Arc::new(WrappedText::empty())));
         }
-        let primary_index = self.primary_font_index(request.font_family, request.font_weight)?;
+        let (primary_index, hash) = if let Some(slot) = cached_hash
+            && let Some((font_gen, idx, hash)) = slot.get()
+            && self.current_font_generation() == font_gen
+            && self.font_error.is_none()
+            && idx < self.fonts.len()
+        {
+            (idx, hash)
+        } else {
+            let primary_index = self.primary_font_index(request.font_family, request.font_weight)?;
+            let family = self.fonts[primary_index].family.as_str();
+            let mut hasher = request_hasher(&request, family);
+            max_lines.hash(&mut hasher);
+            let hash = hasher.finish();
+            if let Some(slot) = cached_hash {
+                slot.set(Some((self.font_generation, primary_index, hash)));
+            }
+            (primary_index, hash)
+        };
         let family = self.fonts[primary_index].family.as_str();
-        let mut hasher = request_hasher(&request, family);
-        max_lines.hash(&mut hasher);
-        let hash = hasher.finish();
         let matches =
             |key: &TextWrapKey| key.max_lines == max_lines && key.text.matches(&request, family);
 
@@ -251,18 +309,22 @@ impl TextMeasureCache {
         }
 
         self.stats.wrap_misses += 1;
-        let key = TextWrapKey {
-            text: TextMeasureKey::from_request(request, family),
-            max_lines,
+        let (key, mut entry) = match self.wraps.entries.remove_entry(hash, matches) {
+            Some((key, entry)) => (key, entry),
+            None => (
+                TextWrapKey {
+                    text: match shared_content {
+                        Some(shared) => TextMeasureKey::from_shared(shared.clone(), request, family),
+                        None => TextMeasureKey::from_request(request, family),
+                    },
+                    max_lines,
+                },
+                WrapEntry {
+                    paragraphs: request.content.split('\n').map(|_| None).collect(),
+                    results: Vec::new(),
+                },
+            ),
         };
-        let mut entry = self
-            .wraps
-            .entries
-            .remove(hash, |stored| *stored == key)
-            .unwrap_or_else(|| WrapEntry {
-                paragraphs: request.content.split('\n').map(|_| None).collect(),
-                results: Vec::new(),
-            });
         let result = self.wrap_uncached(request, primary_index, max_width, max_lines, &mut entry);
         let value = read(&result.wrapped);
         entry.results.truncate(KEPT_RESULTS - 1);

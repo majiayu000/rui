@@ -142,6 +142,9 @@ impl RendererPrimitiveSupport {
     }
 
     pub fn validate_scene(self, scene: &Scene) -> Result<(), RendererError> {
+        if self.path_reason.is_none() {
+            return Ok(());
+        }
         for primitive in scene.primitives() {
             let kind = primitive.kind();
             if let Some(reason) = self.unsupported_reason(kind) {
@@ -200,10 +203,11 @@ impl Renderer for RecordingRenderer {
             return Err(error);
         }
 
+        let (primitives, batch) = RendererBatchDiagnostics::clone_primitives_and_diagnose(scene);
         self.frames.push(RecordedScene {
             viewport_size,
-            primitives: scene.primitives().to_vec(),
-            batch: RendererBatchDiagnostics::from_scene(scene),
+            primitives,
+            batch,
         });
         Ok(())
     }

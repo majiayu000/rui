@@ -324,13 +324,59 @@ pub enum Overflow {
     Scroll,
 }
 
+static DEFAULT_STYLE: Style = Style {
+    display: Display::Flex,
+    position: Position::Relative,
+    flex_direction: FlexDirection::Row,
+    justify_content: JustifyContent::FlexStart,
+    align_items: AlignItems::Stretch,
+    flex_grow: 0.0,
+    flex_shrink: 0.0,
+    gap: 0.0,
+    width: None,
+    height: None,
+    min_width: None,
+    min_height: None,
+    max_width: None,
+    max_height: None,
+    dimensions: DimensionConstraints {
+        width: None,
+        height: None,
+        min_width: None,
+        min_height: None,
+        max_width: None,
+        max_height: None,
+    },
+    margin: Edges::ZERO,
+    padding: Edges::ZERO,
+    background: Background::NONE,
+    border: BorderStyle::NONE,
+    shadow: None,
+    opacity: 0.0,
+    overflow_x: Overflow::Visible,
+    overflow_y: Overflow::Visible,
+};
+
+static NEW_STYLE: Style = Style {
+    opacity: 1.0,
+    flex_shrink: 1.0,
+    ..DEFAULT_STYLE
+};
+
 impl Style {
+    #[inline]
     pub fn new() -> Self {
-        Self {
-            opacity: 1.0,
-            flex_shrink: 1.0,
-            ..Default::default()
-        }
+        NEW_STYLE.clone()
+    }
+
+    #[inline]
+    pub(crate) fn new_ref() -> &'static Self {
+        &NEW_STYLE
+    }
+
+    #[inline]
+    pub(crate) fn default_ref() -> &'static Self {
+        &DEFAULT_STYLE
     }
 
     pub fn set_width_dimension(&mut self, dimension: impl Into<Dimension>) {

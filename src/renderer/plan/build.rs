@@ -1,6 +1,6 @@
 //! Planning a frame: the scene becomes instance data and a plan of draws.
 
-use super::frame::{ItemKind, Pages};
+use super::frame::{ItemKind, ItemPage};
 use super::order::Rect;
 use super::path_cache::PathPrimitive;
 use super::retained::{damage_scissor, intersect_scissors};
@@ -26,6 +26,7 @@ impl<T> FrameData<T> {
         self.path_edges.truncate(self.arena.edges);
         self.scissors.clear();
         self.clip_edges.clear();
+        self.clip_logical_edges.clear();
         self.clip_bounds.clear();
     }
 
@@ -46,18 +47,25 @@ impl<T> FrameData<T> {
         self.clip_bounds
             .push(simple::clip_bounds(edges, frame, scale_factor));
         self.clip_edges.push(edges);
+        self.clip_logical_edges.push([
+            edges[0] / scale_factor,
+            edges[1] / scale_factor,
+            edges[2] / scale_factor,
+            edges[3] / scale_factor,
+        ]);
         (self.scissors.len() - 1) as u32
     }
 
     // Called for every primitive drawn: left to the inliner, whether it is
     // inlined into `push_quad` changed with unrelated code elsewhere in the crate.
     #[inline]
-    pub(super) fn push_item(&mut self, kind: ItemKind, clip: u32, rect: Rect, scale_factor: f32) {
-        if let Some(rect) = visible_rect(&self.clip_edges, rect, clip, scale_factor) {
+    pub(super) fn push_item(&mut self, kind: ItemKind, clip: u32, rect: Rect, _scale_factor: f32) {
+        if let Some(rect) = visible_rect(&self.clip_logical_edges, rect, clip) {
             self.plan.push(kind, clip, Some(rect));
         }
     }
 
+    #[inline]
     pub(super) fn push_quad(&mut self, mut quad: GpuQuad, clip: u32, scale_factor: f32) {
         let rect = bounds_rect(quad.bounds);
         let start = self.quads.len() as u32;
@@ -65,7 +73,7 @@ impl<T> FrameData<T> {
         let aligned = quad.is_plain() & simple::on_device_pixels(rect, scale_factor);
         quad.gradient_params[2] = f32::from(u8::from(aligned));
         self.quads.push(quad);
-        let Some(visible) = visible_rect(&self.clip_edges, rect, clip, scale_factor) else {
+        let Some(visible) = visible_rect(&self.clip_logical_edges, rect, clip) else {
             return;
         };
         // Most clips cut nothing the scissor does not; in the others a quad
@@ -75,7 +83,7 @@ impl<T> FrameData<T> {
             kind: KIND_QUAD,
             start,
             count: 1,
-            pages: Pages::default(),
+            pages: ItemPage::NONE,
             simple: aligned & inside,
         };
         self.plan.push(kind, clip, Some(visible));
@@ -83,18 +91,18 @@ impl<T> FrameData<T> {
 }
 
 /// `rect` cut to clip `clip`, in logical pixels; `None` when nothing is left.
+#[inline]
 pub(super) fn visible_rect(
-    clip_edges: &[[f32; 4]],
+    clip_logical_edges: &[[f32; 4]],
     rect: Rect,
     clip: u32,
-    scale_factor: f32,
 ) -> Option<Rect> {
-    let edges = clip_edges[clip as usize];
+    let edges = clip_logical_edges[clip as usize];
     let visible = [
-        rect[0].max(edges[0] / scale_factor),
-        rect[1].max(edges[1] / scale_factor),
-        rect[2].min(edges[2] / scale_factor),
-        rect[3].min(edges[3] / scale_factor),
+        rect[0].max(edges[0]),
+        rect[1].max(edges[1]),
+        rect[2].min(edges[2]),
+        rect[3].min(edges[3]),
     ];
     (visible[0] < visible[2] && visible[1] < visible[3]).then_some(visible)
 }
@@ -142,20 +150,22 @@ fn scissor_rect(clip: Option<Bounds>, scale_factor: f32, drawable_size: Size) ->
         };
     }
 
-    let x = (bounds.x() * scale_factor).round().max(0.0) as u64;
-    let y = (bounds.y() * scale_factor).round().max(0.0) as u64;
-    let mut width = (bounds.width() * scale_factor).round().max(0.0) as u64;
-    let mut height = (bounds.height() * scale_factor).round().max(0.0) as u64;
+    let max_w = drawable_size.width.max(0.0);
+    let max_h = drawable_size.height.max(0.0);
 
-    let max_w = drawable_size.width as u64;
-    let max_h = drawable_size.height as u64;
+    let x0 = (bounds.x() * scale_factor).round().clamp(0.0, max_w);
+    let y0 = (bounds.y() * scale_factor).round().clamp(0.0, max_h);
+    let x1 = ((bounds.x() + bounds.width()) * scale_factor)
+        .round()
+        .clamp(0.0, max_w);
+    let y1 = ((bounds.y() + bounds.height()) * scale_factor)
+        .round()
+        .clamp(0.0, max_h);
 
-    if x + width > max_w {
-        width = max_w.saturating_sub(x);
-    }
-    if y + height > max_h {
-        height = max_h.saturating_sub(y);
-    }
+    let x = x0 as u64;
+    let y = y0 as u64;
+    let width = (x1 - x0).max(0.0) as u64;
+    let height = (y1 - y0).max(0.0) as u64;
 
     ScissorRect {
         x,
@@ -175,6 +185,8 @@ pub(super) struct Walk {
     pub clip_stack: Vec<Bounds>,
     /// The frame's clip in effect.
     pub clip: u32,
+    /// Whether `text_cache.sync_fonts_for_frame` has run in this frame.
+    pub text_fonts_synced: bool,
 }
 
 impl<T: Clone> FramePlanner<T> {
@@ -210,6 +222,7 @@ impl<T: Clone> FramePlanner<T> {
             drawable_size,
             clip_stack: Vec::new(),
             clip: 0,
+            text_fonts_synced: false,
         };
         walk.clip = frame.push_clip(
             scissor_rect(None, scale_factor, drawable_size),
@@ -226,7 +239,7 @@ impl<T: Clone> FramePlanner<T> {
         let FrameData {
             plan,
             glyphs,
-            clip_edges,
+            clip_logical_edges,
             ..
         } = frame;
         plan.plan(
@@ -240,7 +253,7 @@ impl<T: Clone> FramePlanner<T> {
                     .iter()
                     .map(|glyph| bounds_rect(glyph.bounds))
                     .reduce(union)?;
-                visible_rect(clip_edges, rect, clip, scale_factor)
+                visible_rect(clip_logical_edges, rect, clip)
             },
         );
         Ok(())
@@ -303,7 +316,7 @@ impl<T: Clone> FramePlanner<T> {
                     kind: KIND_SHADOW,
                     start: frame.shadows.len() as u32,
                     count: 1,
-                    pages: Pages::default(),
+                    pages: ItemPage::NONE,
                     simple: false,
                 };
                 frame.shadows.push(shadow);
@@ -400,6 +413,12 @@ impl<T: Clone> FramePlanner<T> {
                 align,
                 direction,
             } => {
+                if !walk.text_fonts_synced {
+                    self.text_cache.sync_fonts_for_frame().map_err(|err| {
+                        RendererError::render_failed(format!("text rendering failed: {:?}", err))
+                    })?;
+                    walk.text_fonts_synced = true;
+                }
                 self.build_text(
                     frame,
                     bounds,
@@ -499,11 +518,11 @@ impl<T: Clone> FramePlanner<T> {
         upload: &impl TextureUpload<Texture = T>,
     ) -> Result<(), RendererError> {
         if let ImageSource::Texture(id) = source {
-            let texture = self
-                .textures
-                .get(*id)
-                .ok_or_else(|| RendererResourceError::missing(RendererResourceKind::Texture, *id))?
-                .clone();
+            let Some(texture) = self.textures.get(*id).cloned() else {
+                log::warn!("missing external texture {id}; rendering broken-image fallback");
+                self.push_broken_image_fallback(frame, *bounds, corner_radii, opacity, clip, scale_factor);
+                return Ok(());
+            };
             let instance = GpuImage::new(*bounds, corner_radii, [1.0, 1.0, 1.0, 1.0], opacity);
             let rect = bounds_rect(instance.bounds);
             frame.images.push(ImageDraw {
@@ -516,7 +535,15 @@ impl<T: Clone> FramePlanner<T> {
             return Ok(());
         }
 
-        let entry = self.image_cache.resolve(source)?;
+        let entry = match self.image_cache.resolve(source) {
+            Ok(entry) => entry,
+            Err(err) if err.is_pressure() => return Err(err.into()),
+            Err(err) => {
+                log::warn!("failed to resolve image source ({err}); rendering broken-image fallback");
+                self.push_broken_image_fallback(frame, *bounds, corner_radii, opacity, clip, scale_factor);
+                return Ok(());
+            }
+        };
 
         let texture =
             self.textures
@@ -548,9 +575,27 @@ impl<T: Clone> FramePlanner<T> {
         Ok(())
     }
 
+    fn push_broken_image_fallback(
+        &self,
+        frame: &mut FrameData<T>,
+        bounds: Bounds,
+        corner_radii: crate::core::style::Corners,
+        opacity: f32,
+        clip: u32,
+        scale_factor: f32,
+    ) {
+        let alpha = opacity.clamp(0.0, 1.0);
+        let quad = GpuQuad::solid(
+            bounds,
+            crate::core::color::Rgba::new(0.996, 0.886, 0.886, alpha),
+            crate::core::color::Rgba::new(0.725, 0.110, 0.110, alpha),
+            crate::core::geometry::Edges::all(1.0),
+            corner_radii,
+        );
+        frame.push_quad(quad, clip, scale_factor);
+    }
+
     #[allow(clippy::too_many_arguments)]
-    // Inlined into each walk, as before pictures planned their primitives too.
-    #[inline(always)]
     pub(super) fn build_text(
         &mut self,
         frame: &mut FrameData<T>,
@@ -563,90 +608,146 @@ impl<T: Clone> FramePlanner<T> {
     ) -> Result<(), RendererError> {
         let text_error =
             |err| RendererError::render_failed(format!("text rendering failed: {:?}", err));
-        let font_size = request.font_size;
-        let shaped = match self.text_cache.shape(request) {
-            Ok(Some(shaped)) => shaped,
-            Ok(None) => return Ok(()),
-            Err(err) => return Err(text_error(err)),
-        };
-
-        let ink = shaped.metrics.ink_bounds;
-        let mut x = bounds.x();
-        match align {
-            crate::elements::text::TextAlign::Left => {}
-            crate::elements::text::TextAlign::Center => {
-                x += (bounds.width() - ink.width()) * 0.5;
-            }
-            crate::elements::text::TextAlign::Right => {
-                x += bounds.width() - ink.width();
-            }
-        }
-        // Center the primary font's ascent and descent rather than the ink, so
-        // every line of a wrapped paragraph lands on the same baseline.
-        let font_height = shaped.ascent - shaped.descent;
-        let line_top = bounds.y() + (bounds.height() - font_height) * 0.5;
-
-        // Glyph x positions are relative to the ink box; baselines to the line top.
-        let origin_x = x - ink.x();
-        let origin_y = line_top;
-        let device_font_size = font_size * scale_factor;
         let color = color.to_array();
+        let clip_bounds = frame.clip_bounds[clip as usize];
 
-        // Glyphs of one kind on one atlas page form one item; a color glyph, or
-        // a glyph on another page, starts the next, ordered after it where they
-        // overlap.
-        // A run is simple when its glyphs are coverage glyphs inside the clip.
-        let mut run: Option<(bool, u32, u32)> = None;
-        // The flipped extent of the open run's glyphs.
-        let unbounded = [f32::INFINITY; 4];
-        let mut extent = unbounded;
-        let bounds = frame.clip_bounds[clip as usize];
-        let flush = |frame: &mut FrameData<T>, run: Option<(bool, u32, u32)>, extent: Rect| {
-            if let Some((color, page, start)) = run {
-                let (kind, pages) = if color {
-                    (KIND_COLOR_GLYPH, Pages::color(page))
-                } else {
-                    (KIND_GLYPH, Pages::coverage(page))
-                };
-                let kind = ItemKind::Sprites {
-                    kind,
-                    start,
-                    count: frame.glyphs.len() as u32 - start,
-                    pages,
-                    simple: !color && bounds.is_none_or(|bounds| simple::inside(&bounds, extent)),
-                };
-                frame.plan.push(kind, clip, None);
-            }
-        };
+        self.text_cache
+            .with_text_sprites(
+                request,
+                bounds,
+                align,
+                scale_factor,
+                |origin_y, sprites, single_page| {
+                    if sprites.is_empty() {
+                        return;
+                    }
+                    frame.glyphs.reserve(sprites.len());
+                    if let Some((is_color, page)) = single_page {
+                        let start = frame.glyphs.len() as u32;
+                        if let Some(clip_rect) = clip_bounds {
+                            let mut extent = [f32::INFINITY; 4];
+                            for sprite in sprites {
+                                let pen_y = ((origin_y + sprite.baseline_y) * scale_factor).round();
+                                let gpu = GpuGlyph {
+                                    bounds: [
+                                        sprite.x,
+                                        (pen_y + sprite.top as f32) / scale_factor,
+                                        sprite.width,
+                                        sprite.height,
+                                    ],
+                                    uv: sprite.uv,
+                                    color,
+                                };
+                                extent =
+                                    simple::extend(extent, simple::flipped(bounds_rect(gpu.bounds)));
+                                frame.glyphs.push(gpu);
+                            }
+                            let (kind, item_pages) = if is_color {
+                                (KIND_COLOR_GLYPH, ItemPage::color(page as u32))
+                            } else {
+                                (KIND_GLYPH, ItemPage::coverage(page as u32))
+                            };
+                            frame.plan.push(
+                                ItemKind::Sprites {
+                                    kind,
+                                    start,
+                                    count: sprites.len() as u32,
+                                    pages: item_pages,
+                                    simple: !is_color && simple::inside(&clip_rect, extent),
+                                },
+                                clip,
+                                None,
+                            );
+                        } else {
+                            for sprite in sprites {
+                                let pen_y = ((origin_y + sprite.baseline_y) * scale_factor).round();
+                                frame.glyphs.push(GpuGlyph {
+                                    bounds: [
+                                        sprite.x,
+                                        (pen_y + sprite.top as f32) / scale_factor,
+                                        sprite.width,
+                                        sprite.height,
+                                    ],
+                                    uv: sprite.uv,
+                                    color,
+                                });
+                            }
+                            let (kind, item_pages) = if is_color {
+                                (KIND_COLOR_GLYPH, ItemPage::color(page as u32))
+                            } else {
+                                (KIND_GLYPH, ItemPage::coverage(page as u32))
+                            };
+                            frame.plan.push(
+                                ItemKind::Sprites {
+                                    kind,
+                                    start,
+                                    count: sprites.len() as u32,
+                                    pages: item_pages,
+                                    simple: !is_color,
+                                },
+                                clip,
+                                None,
+                            );
+                        }
+                        return;
+                    }
 
-        let sprites = self
-            .text_cache
-            .sprites(&shaped, origin_x, device_font_size, scale_factor)
+                    // Glyphs of one kind on one atlas page form one item; a color glyph, or
+                    // a glyph on another page, starts the next, ordered after it where they
+                    // overlap.
+                    // A run is simple when its glyphs are coverage glyphs inside the clip.
+                    let mut run: Option<(bool, u32, u32)> = None;
+                    let unbounded = [f32::INFINITY; 4];
+                    let mut extent = unbounded;
+                    let flush =
+                        |frame: &mut FrameData<T>, run: Option<(bool, u32, u32)>, extent: Rect| {
+                            if let Some((color, page, start)) = run {
+                                let (kind, pages) = if color {
+                                    (KIND_COLOR_GLYPH, ItemPage::color(page))
+                                } else {
+                                    (KIND_GLYPH, ItemPage::coverage(page))
+                                };
+                                let kind = ItemKind::Sprites {
+                                    kind,
+                                    start,
+                                    count: frame.glyphs.len() as u32 - start,
+                                    pages,
+                                    simple: !color
+                                        && clip_bounds
+                                            .is_none_or(|bounds| simple::inside(&bounds, extent)),
+                                };
+                                frame.plan.push(kind, clip, None);
+                            }
+                        };
+
+                    for sprite in sprites {
+                        let pen_y = ((origin_y + sprite.baseline_y) * scale_factor).round();
+                        let gpu = GpuGlyph {
+                            bounds: [
+                                sprite.x,
+                                (pen_y + sprite.top as f32) / scale_factor,
+                                sprite.width,
+                                sprite.height,
+                            ],
+                            uv: sprite.uv,
+                            color,
+                        };
+                        let key = (sprite.color, sprite.page);
+                        if run.is_none_or(|(color, open, _)| (color, open) != key) {
+                            flush(frame, run, extent);
+                            run = Some((key.0, key.1, frame.glyphs.len() as u32));
+                            extent = unbounded;
+                        }
+                        if clip_bounds.is_some() {
+                            extent =
+                                simple::extend(extent, simple::flipped(bounds_rect(gpu.bounds)));
+                        }
+                        frame.glyphs.push(gpu);
+                    }
+                    flush(frame, run, extent);
+                },
+            )
             .map_err(text_error)?;
-        for sprite in sprites {
-            let pen_y = ((origin_y + sprite.baseline_y) * scale_factor).round();
-            let gpu = GpuGlyph {
-                bounds: [
-                    sprite.x,
-                    (pen_y + sprite.top as f32) / scale_factor,
-                    sprite.width,
-                    sprite.height,
-                ],
-                uv: sprite.uv,
-                color,
-            };
-            let key = (sprite.color, sprite.page);
-            if run.is_none_or(|(color, open, _)| (color, open) != key) {
-                flush(frame, run, extent);
-                run = Some((key.0, key.1, frame.glyphs.len() as u32));
-                extent = unbounded;
-            }
-            if bounds.is_some() {
-                extent = simple::extend(extent, simple::flipped(bounds_rect(gpu.bounds)));
-            }
-            frame.glyphs.push(gpu);
-        }
-        flush(frame, run, extent);
         Ok(())
     }
 }

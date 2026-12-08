@@ -36,12 +36,44 @@ impl RendererBatchDiagnostics {
     }
 
     pub fn for_metal_scene(scene: &Scene) -> Self {
-        let draw_count = scene
-            .primitives()
-            .iter()
-            .filter(|primitive| is_draw_kind(primitive.kind()))
-            .count();
-        Self::from_scene_with_buffer_allocations(scene, draw_count * 2)
+        let mut diag = Self::from_scene_with_buffer_allocations(scene, 0);
+        diag.buffer_allocations = diag.draw_count * 2;
+        diag
+    }
+
+    pub(crate) fn clone_primitives_and_diagnose(
+        scene: &Scene,
+    ) -> (Vec<crate::renderer::primitives::Primitive>, Self) {
+        let src = scene.primitives();
+        let mut primitives = Vec::with_capacity(src.len());
+        let mut draw_count = 0;
+        let mut batch_count = 0;
+        let mut clip_change_count = 0;
+        let mut last_draw_kind = None;
+
+        for primitive in src {
+            let kind = primitive.kind();
+            if matches!(kind, PrimitiveKind::PushClip | PrimitiveKind::PopClip) {
+                clip_change_count += 1;
+                last_draw_kind = None;
+            } else if is_draw_kind(kind) {
+                draw_count += 1;
+                if last_draw_kind != Some(kind) {
+                    batch_count += 1;
+                    last_draw_kind = Some(kind);
+                }
+            }
+            primitives.push(primitive.clone());
+        }
+
+        let batch = Self {
+            primitive_count: src.len(),
+            draw_count,
+            batch_count,
+            clip_change_count,
+            buffer_allocations: 0,
+        };
+        (primitives, batch)
     }
 
     fn from_scene_with_buffer_allocations(scene: &Scene, buffer_allocations: usize) -> Self {

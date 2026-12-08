@@ -6,7 +6,6 @@ use crate::renderer::primitives::{Primitive, Reach};
 use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -14,231 +13,13 @@ mod accessibility_regions;
 mod damage;
 mod overlay;
 pub use overlay::{OVERLAY_Z, Overlay};
+mod hit_index;
+pub use hit_index::{HitRegion, Layer, LayerId, ZIndex};
+use hit_index::{HIT_INDEX_EARLY_QUERIES, HIT_INDEX_MIN_QUERIES, HIT_INDEX_MIN_REGIONS, HitIndex, topmost};
 
 /// Source of [`Scene::frame`] ids, unique across scenes so a range recorded in
 /// one scene is never replayed from another.
 static NEXT_SCENE_FRAME: AtomicU64 = AtomicU64::new(1);
-
-/// Draw order for scene layers and hit regions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct ZIndex(pub i32);
-
-impl ZIndex {
-    pub const ROOT: Self = Self(0);
-
-    pub const fn new(value: i32) -> Self {
-        Self(value)
-    }
-}
-
-impl From<i32> for ZIndex {
-    fn from(value: i32) -> Self {
-        Self(value)
-    }
-}
-
-/// Identifier for a scene layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct LayerId(usize);
-
-impl LayerId {
-    pub const fn index(self) -> usize {
-        self.0
-    }
-}
-
-/// A pointer-hit region registered during painting.
-#[derive(Debug, Clone, PartialEq)]
-pub struct HitRegion {
-    pub id: ElementId,
-    pub bounds: Bounds,
-    pub visible_bounds: Bounds,
-    pub z_index: ZIndex,
-    order: usize,
-}
-
-impl HitRegion {
-    fn contains(&self, point: Point) -> bool {
-        self.visible_bounds.contains(point)
-    }
-}
-
-/// Size of a hit-index cell, in logical pixels. Wider than tall because rows, lines
-/// and buttons are; powers of two keep the division that maps a point to its cell
-/// exact.
-const HIT_CELL_WIDTH: f32 = 256.0;
-const HIT_CELL_HEIGHT: f32 = 64.0;
-
-/// Regions spanning more cells than this are scanned on every query instead.
-const HIT_MAX_CELLS_PER_REGION: i64 = 256;
-
-/// Multiplicative hash for cell coordinates. SipHash made registering a long list
-/// several times slower than painting it.
-#[derive(Debug, Default)]
-struct CellHasher(u64);
-
-impl Hasher for CellHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.write_u32(u32::from(*byte));
-        }
-    }
-
-    fn write_u32(&mut self, value: u32) {
-        self.0 = (self.0.rotate_left(5) ^ u64::from(value)).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    fn write_i32(&mut self, value: i32) {
-        self.write_u32(value as u32);
-    }
-}
-
-/// Queries in one frame after which `hit_test` builds the grid. Building costs
-/// about as much as 30 linear scans (`benches/hit_test.rs`), so building once that
-/// many have run keeps a frame within twice the cost of the better choice, and a
-/// frame with a handful of queries never builds.
-const HIT_INDEX_MIN_QUERIES: usize = 32;
-
-/// Scenes with fewer regions always scan: a grid lookup costs about as much as
-/// scanning a few dozen regions.
-const HIT_INDEX_MIN_REGIONS: usize = 64;
-
-/// `(layer index, slot in layer)` of a hit region.
-type RegionSlot = (usize, usize);
-
-/// Sparse uniform grid over hit regions, built on demand from the layers.
-#[derive(Debug, Default)]
-struct HitIndex {
-    built: bool,
-    /// The regions overlapping each cell.
-    cells: HashMap<(i32, i32), Vec<RegionSlot>, BuildHasherDefault<CellHasher>>,
-    /// Regions too large (or not finite) for the grid.
-    oversized: Vec<RegionSlot>,
-}
-
-impl HitIndex {
-    fn clear(&mut self) {
-        self.built = false;
-        // Keep the last build's cells and their buffers; drop cells it left empty.
-        self.cells.retain(|_, regions| {
-            let used = !regions.is_empty();
-            regions.clear();
-            used
-        });
-        self.oversized.clear();
-    }
-
-    /// The cell holding `(x, y)`, or `None` outside the grid's `i32` range.
-    fn cell_of(x: f32, y: f32) -> Option<(i32, i32)> {
-        let cell = |value: f32, size: f32| {
-            let cell = (value / size).floor();
-            (cell >= i32::MIN as f32 && cell < i32::MAX as f32).then_some(cell as i32)
-        };
-        Some((cell(x, HIT_CELL_WIDTH)?, cell(y, HIT_CELL_HEIGHT)?))
-    }
-
-    fn build(&mut self, layers: &[Layer]) {
-        // Empty the cells in place: their buffers are what makes a rebuild cheap.
-        self.cells.values_mut().for_each(Vec::clear);
-        self.oversized.clear();
-        for (layer_index, layer) in layers.iter().enumerate() {
-            for (slot, region) in layer.hit_regions.iter().enumerate() {
-                self.insert((layer_index, slot), region.visible_bounds);
-            }
-        }
-        self.built = true;
-    }
-
-    fn insert(&mut self, location: RegionSlot, bounds: Bounds) {
-        // Same edges `Bounds::contains` tests against, so every contained point maps
-        // to a cell this region is filed under.
-        let x1 = bounds.origin.x;
-        let y1 = bounds.origin.y;
-        let x2 = x1 + bounds.size.width;
-        let y2 = y1 + bounds.size.height;
-        let (Some((cx1, cy1)), Some((cx2, cy2))) = (Self::cell_of(x1, y1), Self::cell_of(x2, y2))
-        else {
-            self.oversized.push(location);
-            return;
-        };
-        let span = |from: i32, to: i32| (i64::from(to) - i64::from(from) + 1).max(0);
-        if span(cx1, cx2) * span(cy1, cy2) > HIT_MAX_CELLS_PER_REGION {
-            self.oversized.push(location);
-            return;
-        }
-        for cy in cy1..=cy2 {
-            for cx in cx1..=cx2 {
-                self.cells.entry((cx, cy)).or_default().push(location);
-            }
-        }
-    }
-
-    /// Regions that may contain `point`; a superset of the true hits.
-    fn candidates(&self, point: Point) -> impl Iterator<Item = RegionSlot> + '_ {
-        Self::cell_of(point.x, point.y)
-            .and_then(|cell| self.cells.get(&cell))
-            .into_iter()
-            .flatten()
-            .chain(self.oversized.iter())
-            .copied()
-    }
-}
-
-/// The region containing `point` with the highest `(z_index, order)`.
-fn topmost<'a>(regions: impl Iterator<Item = &'a HitRegion>, point: Point) -> Option<ElementId> {
-    regions
-        .filter(|region| region.contains(point))
-        .max_by_key(|region| (region.z_index, region.order))
-        .map(|region| region.id)
-}
-
-/// A render layer groups primitives and hit regions at a z-index.
-#[derive(Debug, Clone)]
-pub struct Layer {
-    id: LayerId,
-    order: usize,
-    z_index: ZIndex,
-    clip_bounds: Option<Bounds>,
-    primitive_indices: Vec<usize>,
-    hit_regions: Vec<HitRegion>,
-}
-
-impl Layer {
-    fn new(id: LayerId, order: usize, z_index: ZIndex, clip_bounds: Option<Bounds>) -> Self {
-        Self {
-            id,
-            order,
-            z_index,
-            clip_bounds,
-            primitive_indices: Vec::new(),
-            hit_regions: Vec::new(),
-        }
-    }
-
-    pub fn id(&self) -> LayerId {
-        self.id
-    }
-
-    pub fn z_index(&self) -> ZIndex {
-        self.z_index
-    }
-
-    pub fn clip_bounds(&self) -> Option<Bounds> {
-        self.clip_bounds
-    }
-
-    pub fn primitive_indices(&self) -> &[usize] {
-        &self.primitive_indices
-    }
-
-    pub fn hit_regions(&self) -> &[HitRegion] {
-        &self.hit_regions
-    }
-}
 
 /// A scene collects all primitives to be rendered in a frame
 pub struct Scene {
@@ -257,6 +38,11 @@ pub struct Scene {
     /// Id of the frame being painted, and of the one in `previous_primitives`.
     frame: u64,
     previous_frame: u64,
+    /// Frame id under which `records` / `previous_records` were stored. Differs
+    /// from `frame` after `replay_whole_frame_in_place`, which advances `frame`
+    /// while leaving elements' `PaintSlot` ids pointing at `records_frame`.
+    records_frame: u64,
+    previous_records_frame: u64,
 
     /// Primitives this frame took from the previous one by [`Scene::replay`].
     replayed: usize,
@@ -277,6 +63,13 @@ pub struct Scene {
 
     /// Render layers for future z-order and event targeting.
     layers: Vec<Layer>,
+
+    /// Root layer hit regions from the previous frame, for in-place/translated replay.
+    previous_root_hits: Vec<HitRegion>,
+
+    /// Focus element passed to paint in this frame and the previous frame.
+    painted_focused: Option<ElementId>,
+    previous_focused: Option<ElementId>,
 
     /// Active render-layer stack.
     active_layers: SmallVec<[LayerId; 8]>,
@@ -300,13 +93,16 @@ pub struct Scene {
 impl Scene {
     pub fn new() -> Self {
         let root_id = LayerId(0);
+        let frame = NEXT_SCENE_FRAME.fetch_add(1, Ordering::Relaxed);
         Self {
             primitives: Vec::new(),
             previous_primitives: Vec::new(),
             records: Vec::new(),
             previous_records: Vec::new(),
-            frame: NEXT_SCENE_FRAME.fetch_add(1, Ordering::Relaxed),
+            frame,
             previous_frame: 0,
+            records_frame: frame,
+            previous_records_frame: 0,
             replayed: 0,
             unchanged: Vec::new(),
             in_place_sources: Vec::new(),
@@ -314,6 +110,9 @@ impl Scene {
             moved: Reach::Nothing,
             layer_stack: SmallVec::new(),
             layers: vec![Layer::new(root_id, 0, ZIndex::ROOT, None)],
+            previous_root_hits: Vec::new(),
+            painted_focused: None,
+            previous_focused: None,
             active_layers: smallvec::smallvec![root_id],
             accessibility_regions: Default::default(),
             next_hit_order: 0,
@@ -332,19 +131,28 @@ impl Scene {
         std::mem::swap(&mut self.records, &mut self.previous_records);
         self.records.clear();
         self.previous_frame = self.frame;
+        self.previous_records_frame = self.records_frame;
         self.frame = NEXT_SCENE_FRAME.fetch_add(1, Ordering::Relaxed);
+        self.records_frame = self.frame;
+        self.previous_focused = self.painted_focused;
+        self.painted_focused = None;
         self.replayed = 0;
         self.unchanged.clear();
         self.in_place_sources.clear();
         self.replayed_from = 0;
         self.moved = Reach::Nothing;
         self.layer_stack.clear();
-        self.layers.clear();
+        self.layers.truncate(1);
+        if let Some(root) = self.layers.first_mut() {
+            std::mem::swap(&mut root.hit_regions, &mut self.previous_root_hits);
+            root.reset_root();
+        } else {
+            self.previous_root_hits.clear();
+            self.layers.push(Layer::new(LayerId(0), 0, ZIndex::ROOT, None));
+        }
         self.active_layers.clear();
         self.accessibility_regions.clear();
-        let root_id = LayerId(0);
-        self.layers.push(Layer::new(root_id, 0, ZIndex::ROOT, None));
-        self.active_layers.push(root_id);
+        self.active_layers.push(LayerId(0));
         self.next_hit_order = 0;
         self.hit_queries.set(0);
         self.hit_index.get_mut().clear();
@@ -372,14 +180,26 @@ impl Scene {
 
     /// Record `index` of this frame, or of the previous one.
     pub(crate) fn paint_record(&self, frame: u64, index: u32) -> Option<PaintRecord> {
-        let records = if frame == self.frame {
+        let records = if frame == self.records_frame {
             &self.records
-        } else if frame == self.previous_frame {
+        } else if frame == self.previous_records_frame {
             &self.previous_records
         } else {
             return None;
         };
         records.get(index as usize).copied()
+    }
+
+    /// Frame id stamped into `PaintSlot`s for records stored in this scene.
+    #[inline]
+    pub(crate) fn records_frame(&self) -> u64 {
+        self.records_frame
+    }
+
+    /// Frame id stamped into `PaintSlot`s for records replayable from the previous frame.
+    #[inline]
+    pub(crate) fn previous_records_frame(&self) -> u64 {
+        self.previous_records_frame
     }
 
     /// Id of the frame being painted. Ranges recorded now can be replayed in
@@ -418,16 +238,53 @@ impl Scene {
         let in_place = !moved && range.start >= self.replayed_from;
         let (range_start, range_end) = (range.start, range.end);
         self.replayed_from = range.end;
-        for index in range {
-            if !in_place {
-                self.moved = union(self.moved, damage_reach(&self.previous_primitives[index]));
+        if self.overlays.target().is_none() {
+            let count = range.len();
+            if in_place
+                && start == 0
+                && range_start == 0
+                && range_end == self.previous_primitives.len()
+                && self.layers.len() == 1
+            {
+                std::mem::swap(&mut self.primitives, &mut self.previous_primitives);
+                self.previous_primitives.clear();
+                if let Some(layer) = self.active_layer_mut() {
+                    layer.primitive_indices.extend(0..count);
+                }
+            } else {
+                self.primitives.reserve(count);
+                if in_place {
+                    for slot in &mut self.previous_primitives[range] {
+                        let primitive = std::mem::replace(slot, Primitive::PopClip);
+                        self.primitives.push(primitive);
+                    }
+                } else {
+                    for slot in &mut self.previous_primitives[range] {
+                        self.moved = union(self.moved, damage_reach(slot));
+                        let mut primitive = std::mem::replace(slot, Primitive::PopClip);
+                        if moved {
+                            primitive.translate(dx, dy);
+                        }
+                        self.primitives.push(primitive);
+                    }
+                }
+                let end = self.primitives.len();
+                if let Some(layer) = self.active_layer_mut() {
+                    layer.primitive_indices.extend(start..end);
+                }
             }
-            let mut primitive =
-                std::mem::replace(&mut self.previous_primitives[index], Primitive::PopClip);
-            if moved {
-                primitive.translate(dx, dy);
+        } else {
+            for index in range {
+                if !in_place {
+                    self.moved = union(self.moved, damage_reach(&self.previous_primitives[index]));
+                }
+                let mut primitive =
+                    std::mem::replace(&mut self.previous_primitives[index], Primitive::PopClip);
+                if moved {
+                    primitive.translate(dx, dy);
+                }
+                self.insert(primitive);
             }
-            self.insert(primitive);
         }
         self.replayed += self.primitives.len() - start;
         let end = self.primitives.len();
@@ -514,6 +371,85 @@ impl Scene {
         self.accessibility_regions.register(id, bounds);
     }
 
+    /// Advance the frame id while keeping the entire painted scene intact as an
+    /// in-place replay of the previous frame (zero damage, zero copies).
+    pub(crate) fn replay_whole_frame_in_place(&mut self) {
+        self.previous_frame = self.frame;
+        self.frame = NEXT_SCENE_FRAME.fetch_add(1, Ordering::Relaxed);
+        self.previous_records_frame = 0;
+        self.previous_focused = self.painted_focused;
+        self.previous_primitives.clear();
+        self.previous_records.clear();
+        self.previous_root_hits.clear();
+        let len = self.primitives.len();
+        self.replayed = len;
+        self.unchanged.clear();
+        if len > 0 {
+            self.unchanged.push(0..len);
+        }
+        self.in_place_sources.clear();
+        self.replayed_from = len;
+        self.moved = Reach::Nothing;
+    }
+
+    pub(crate) fn set_painted_focused(&mut self, focused: Option<ElementId>) {
+        self.painted_focused = focused;
+    }
+
+    pub(crate) fn previous_focused(&self) -> Option<ElementId> {
+        self.previous_focused
+    }
+
+    /// Replay root-layer unclipped hit regions `range` from the previous frame,
+    /// shifted by `(dx, dy)`. Returns the new hit-region range on success.
+    pub(crate) fn replay_root_hit_regions(
+        &mut self,
+        range: Range<usize>,
+        dx: f32,
+        dy: f32,
+    ) -> Option<Range<usize>> {
+        if self.layers.len() != 1
+            || self.active_layers.len() != 1
+            || self.current_clip().is_some()
+            || self.overlays.target().is_some()
+            || range.start > range.end
+            || range.end > self.previous_root_hits.len()
+        {
+            return None;
+        }
+        let layer = self.layers.first_mut()?;
+        if layer.has_custom_z {
+            return None;
+        }
+        let start = layer.hit_regions.len();
+        if range.is_empty() {
+            return Some(start..start);
+        }
+        let moved = dx != 0.0 || dy != 0.0;
+        let count = range.len();
+        layer.hit_regions.reserve(count);
+        for prev in &self.previous_root_hits[range] {
+            if prev.z_index != layer.z_index {
+                layer.has_custom_z = true;
+            }
+            let mut region = prev.clone();
+            if moved {
+                region.bounds.origin.x += dx;
+                region.bounds.origin.y += dy;
+                region.visible_bounds.origin.x += dx;
+                region.visible_bounds.origin.y += dy;
+            }
+            region.order = self.next_hit_order;
+            self.next_hit_order += 1;
+            layer.push_hit_region(region);
+        }
+        let end = layer.hit_regions.len();
+        let hit_index = self.hit_index.get_mut();
+        hit_index.built = false;
+        hit_index.grid_ready = false;
+        Some(start..end)
+    }
+
     /// Bring the previous frame's accessibility regions in `range` into this
     /// frame, moved by `dx, dy`, for a subtree whose paint is replayed.
     pub(crate) fn replay_accessibility_regions(
@@ -572,56 +508,99 @@ impl Scene {
     /// Register a pointer hit region on the active layer.
     ///
     /// Returns false when the region is fully clipped.
+    #[inline]
     pub fn register_hit_region(&mut self, id: ElementId, bounds: Bounds) -> bool {
+        let layer_idx = self.current_render_layer().index();
         let z_index = self
-            .layer(self.current_render_layer())
-            .map(|layer| layer.z_index())
-            .unwrap_or(ZIndex::ROOT);
-        self.register_hit_region_at(id, bounds, z_index)
+            .layers
+            .get(layer_idx)
+            .map_or(ZIndex::ROOT, |layer| layer.z_index);
+        self.register_hit_region_in_layer(layer_idx, id, bounds, z_index)
     }
 
     /// Register a pointer hit region with an explicit z-index override.
     ///
     /// Returns false when the region is fully clipped.
+    #[inline]
     pub fn register_hit_region_at(
         &mut self,
         id: ElementId,
         bounds: Bounds,
         z_index: impl Into<ZIndex>,
     ) -> bool {
-        let z_index = z_index.into();
-        self.register_accessibility_region(id, bounds);
-        let visible_bounds = match self.visible_bounds_for(bounds) {
-            Some(bounds) => bounds,
-            None => return false,
-        };
+        let layer_idx = self.current_render_layer().index();
+        self.register_hit_region_in_layer(layer_idx, id, bounds, z_index.into())
+    }
 
-        let region = HitRegion {
-            id,
-            bounds,
-            visible_bounds,
-            z_index,
-            order: self.next_hit_order,
-        };
-        self.next_hit_order += 1;
-
-        if let Some(layer) = self.active_layer_mut() {
-            layer.hit_regions.push(region);
+    #[inline]
+    fn register_hit_region_in_layer(
+        &mut self,
+        layer_idx: usize,
+        id: ElementId,
+        bounds: Bounds,
+        z_index: ZIndex,
+    ) -> bool {
+        self.accessibility_regions.register(id, bounds);
+        let layer = self.layers.get_mut(layer_idx);
+        let mut visible = bounds;
+        if let Some(render_clip) = layer.as_ref().and_then(|layer| layer.clip_bounds) {
+            let Some(clipped) = visible.intersection(&render_clip) else {
+                return false;
+            };
+            visible = clipped;
         }
-        self.hit_index.get_mut().built = false;
+        if !self.layer_stack.is_empty() {
+            for clip in &self.layer_stack {
+                let Some(clipped) = visible.intersection(clip) else {
+                    return false;
+                };
+                visible = clipped;
+            }
+        }
 
+        let order = self.next_hit_order;
+        self.next_hit_order = order + 1;
+        if let Some(layer) = layer {
+            if z_index != layer.z_index {
+                layer.has_custom_z = true;
+            }
+            layer.push_hit_region(HitRegion {
+                id,
+                bounds,
+                visible_bounds: visible,
+                z_index,
+                order,
+            });
+        }
+        let hit_index = self.hit_index.get_mut();
+        hit_index.built = false;
+        hit_index.grid_ready = false;
         true
     }
 
     /// Hit test a point, returning the topmost registered element.
     ///
-    /// A frame's first queries scan every region. A frame that keeps querying a
-    /// large scene builds a grid index once and then tests only the regions filed
-    /// under the point's cell.
+    /// Single-z scenes query an incremental 2-level bounding-box hierarchy from
+    /// the very first hit test without building a grid. Multi-layer or custom-z
+    /// scenes scan initially and build a flat CSR grid once repeated queries
+    /// justify indexing.
     pub fn hit_test(&self, point: Point) -> Option<ElementId> {
+        if self.next_hit_order == 0 || !point.x.is_finite() && point.x.is_nan() || point.y.is_nan()
+        {
+            return None;
+        }
         let queries = self.hit_queries.get() + 1;
         self.hit_queries.set(queries);
-        if queries < HIT_INDEX_MIN_QUERIES || self.next_hit_order < HIT_INDEX_MIN_REGIONS {
+        let should_index = self.next_hit_order >= HIT_INDEX_MIN_REGIONS
+            && (queries >= HIT_INDEX_MIN_QUERIES
+                || (queries >= HIT_INDEX_EARLY_QUERIES && self.next_hit_order >= 1_024));
+        if self.layers.len() == 1 && !self.layers[0].has_custom_z {
+            if should_index && !self.hit_index.borrow().built {
+                self.hit_index.borrow_mut().built = true;
+            }
+            return self.layers[0].hit_test_single_z(point);
+        }
+        if !should_index {
             let regions = self
                 .layers
                 .iter()
@@ -630,8 +609,26 @@ impl Scene {
         }
 
         let mut index = self.hit_index.borrow_mut();
-        if !index.built {
+        if !index.grid_ready {
             index.build(&self.layers);
+        }
+        if index.single_z {
+            let regions = &self.layers[0].hit_regions;
+            let cell_hit = index
+                .cell_entries(point)
+                .iter()
+                .map(|&(_, slot)| &regions[slot as usize])
+                .find(|region| region.contains(point));
+            let over_hit = index
+                .oversized
+                .iter()
+                .map(|&(_, slot)| &regions[slot as usize])
+                .find(|region| region.contains(point));
+            return match (cell_hit, over_hit) {
+                (Some(a), Some(b)) => Some(if a.order >= b.order { a.id } else { b.id }),
+                (Some(hit), None) | (None, Some(hit)) => Some(hit.id),
+                (None, None) => None,
+            };
         }
         let regions = index
             .candidates(point)
@@ -641,7 +638,13 @@ impl Scene {
 
     /// Push a clipping layer
     pub fn push_layer(&mut self, bounds: Bounds) {
-        self.layer_stack.push(bounds);
+        let effective = match self.layer_stack.last() {
+            Some(parent) => parent
+                .intersection(&bounds)
+                .unwrap_or_else(|| Bounds::from_xywh(0.0, 0.0, 0.0, 0.0)),
+            None => bounds,
+        };
+        self.layer_stack.push(effective);
         self.insert(Primitive::PushClip {
             bounds,
             corner_radii: Default::default(),

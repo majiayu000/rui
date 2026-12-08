@@ -17,153 +17,20 @@ pub use crate::renderer::text_plan::{
 use plans::CachedPlan;
 use rusttype::{Font, GlyphId, Scale, point};
 use rustybuzz::{BufferClusterLevel, Direction as HbDirection, Face, UnicodeBuffer};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
 
+thread_local! {
+    static SHAPE_BUFFER: Cell<Option<UnicodeBuffer>> = const { Cell::new(None) };
+}
+
 mod plans;
 
-/// The bytes of one font file, shared by every face in it.
-#[derive(Debug)]
-pub(crate) enum FontBytes {
-    /// Mapped from disk: only the pages that are read become resident, and they
-    /// are clean file pages, not part of the process footprint.
-    Mapped(crate::renderer::system_fonts::MappedFile),
-    Owned(Vec<u8>),
-    /// Bytes an app registered from its binary.
-    Static(&'static [u8]),
-}
-
-impl FontBytes {
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        match self {
-            Self::Mapped(map) => map.as_slice(),
-            Self::Owned(bytes) => bytes,
-            Self::Static(bytes) => bytes,
-        }
-    }
-}
-
-/// Faces of `family`, best first for `weight`: upright before italic, then the
-/// closest weight, then load order.
-pub(crate) fn faces_for_weight(fonts: &[TextShapingFont], family: &str, weight: u16) -> Vec<usize> {
-    let mut faces: Vec<usize> = (0..fonts.len())
-        .filter(|&index| fonts[index].family.eq_ignore_ascii_case(family))
-        .collect();
-    faces.sort_by_key(|&index| (fonts[index].italic, fonts[index].weight.abs_diff(weight)));
-    faces
-}
-
-#[derive(Clone)]
-pub(crate) struct TextShapingFont {
-    pub family: String,
-    pub index: u32,
-    /// OS/2 weight class: 400 regular, 700 bold.
-    pub(crate) weight: u16,
-    pub(crate) italic: bool,
-    /// Descent to ascent, in ems: what rusttype's font size measures.
-    height_em: f32,
-    // Both borrow from `data`. Declared first so they are dropped first, and private
-    // so no `Font<'static>`, `Face<'static>` or glyph outlives the bytes it reads.
-    font: Font<'static>,
-    /// Parsed once: building a face reads the font's layout tables, far more
-    /// work than shaping a short string with it.
-    face: Face<'static>,
-    /// Recently used plans, keyed by the buffer properties and feature settings.
-    plans: Arc<Mutex<VecDeque<CachedPlan>>>,
-    boxes: Arc<GlyphBoxes>,
-    ascii: AsciiCoverage,
-    /// Owns the bytes `font` and `face` read; never read directly.
-    #[allow(dead_code)]
-    data: Arc<FontBytes>,
-}
-
-impl std::fmt::Debug for TextShapingFont {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("TextShapingFont")
-            .field("family", &self.family)
-            .field("index", &self.index)
-            .finish_non_exhaustive()
-    }
-}
-
-impl TextShapingFont {
-    /// `None` when face `index` of `data` cannot be parsed by both rusttype and
-    /// rustybuzz.
-    pub(crate) fn new(family: impl Into<String>, index: u32, data: Arc<FontBytes>) -> Option<Self> {
-        // SAFETY: the slice points into `data`, whose heap or mapping does not move
-        // while the `Arc` lives. The font and face are stored next to that `Arc`,
-        // dropped before it, and only handed out with their lifetime shortened to
-        // `&self`.
-        let bytes: &'static [u8] = unsafe { std::mem::transmute(data.as_slice()) };
-        let font = Font::try_from_bytes_and_index(bytes, index)?;
-        let face = default_instance_face(bytes, index)?;
-        let unscaled = font.v_metrics_unscaled();
-        let height_em = (unscaled.ascent - unscaled.descent) / f32::from(font.units_per_em());
-        Some(Self {
-            family: family.into(),
-            index,
-            weight: face.weight().to_number(),
-            italic: face.is_italic() || face.is_oblique(),
-            height_em,
-            font,
-            face,
-            plans: Arc::default(),
-            boxes: Arc::default(),
-            ascii: AsciiCoverage::default(),
-            data,
-        })
-    }
-
-    pub(crate) fn font(&self) -> &Font<'_> {
-        &self.font
-    }
-
-    pub(crate) fn height_em(&self) -> f32 {
-        self.height_em
-    }
-
-    /// The pixel box of glyph `id` at `font_size` drawn at `position`, as
-    /// rusttype's `pixel_bounding_box` gives it, without decoding the outline.
-    pub(crate) fn pixel_bounds(
-        &self,
-        id: u16,
-        font_size: f32,
-        position: rusttype::Point<f32>,
-    ) -> Option<rusttype::Rect<i32>> {
-        self.boxes
-            .pixel_bounds(&self.font, &self.face, id, font_size, position)
-    }
-
-    /// The glyph's bitmap from the strike closest above `pixels_per_em`, for
-    /// bitmap color fonts such as Apple Color Emoji (`sbix`).
-    pub(crate) fn raster_image(
-        &self,
-        glyph_id: u16,
-        pixels_per_em: u16,
-    ) -> Option<rustybuzz::ttf_parser::RasterGlyphImage<'_>> {
-        self.face
-            .glyph_raster_image(rustybuzz::ttf_parser::GlyphId(glyph_id), pixels_per_em)
-    }
-
-    fn face(&self) -> &Face<'_> {
-        &self.face
-    }
-
-    pub(crate) fn supports_cluster(&self, cluster: &str) -> bool {
-        let face = self.face();
-        if let &[byte] = cluster.as_bytes()
-            && byte.is_ascii()
-        {
-            return char::from(byte).is_control() || self.ascii.covers(face, byte);
-        }
-        cluster
-            .chars()
-            .all(|ch| ch.is_control() || is_default_ignorable(ch) || face.glyph_index(ch).is_some())
-    }
-}
-
+mod font;
+pub(crate) use font::{FontBytes, TextShapingFont, faces_for_weight};
 #[derive(Debug, Clone)]
 pub(crate) struct ClusterDraft<'a> {
     pub(crate) byte_start: usize,
@@ -470,11 +337,28 @@ pub(crate) fn build_cluster_drafts<'a>(
     if content.is_ascii() {
         // Every ASCII character is a grapheme of its own, but for CR LF, which
         // is control and dropped either way.
-        (0..content.len())
-            .filter_map(|index| draft((index, &content[index..index + 1])))
-            .collect()
+        let mut out = Vec::with_capacity(content.len());
+        for (index, &b) in content.as_bytes().iter().enumerate() {
+            if !b.is_ascii_control() {
+                let cluster_text = &content[index..index + 1];
+                out.push(ClusterDraft {
+                    byte_start: index,
+                    byte_end: index + 1,
+                    text: cluster_text,
+                    script: classify_script(cluster_text),
+                    direction: classify_direction(cluster_text),
+                    bidi_level: 0,
+                    font_index: primary_index,
+                    x_offset: 0.0,
+                    advance_width: 0.0,
+                });
+            }
+        }
+        out
     } else {
-        content.grapheme_indices(true).filter_map(draft).collect()
+        let mut out = Vec::with_capacity(content.len() / 2);
+        out.extend(content.grapheme_indices(true).filter_map(draft));
+        out
     }
 }
 
@@ -602,7 +486,8 @@ fn shape_run_glyphs(
     start_x: f32,
     ink_bounds: &mut InkBounds,
 ) -> Vec<GlyphDraft> {
-    let mut buffer = UnicodeBuffer::new();
+    let mut buffer = SHAPE_BUFFER.with(|slot| slot.take()).unwrap_or_default();
+    buffer.clear();
     buffer.set_cluster_level(BufferClusterLevel::MonotoneGraphemes);
     buffer.set_direction(if rtl {
         HbDirection::RightToLeft
@@ -625,36 +510,77 @@ fn shape_run_glyphs(
     let mut cursor_x = start_x;
     let mut glyphs = Vec::with_capacity(shaped.len());
     let run_end = clusters.last().map(|cluster| cluster.byte_end).unwrap_or(0);
-    let mut shaped_cluster_starts = shaped
-        .glyph_infos()
-        .iter()
-        .map(|info| info.cluster as usize)
-        .collect::<Vec<_>>();
-    shaped_cluster_starts.sort_unstable();
-    shaped_cluster_starts.dedup();
+    let infos = shaped.glyph_infos();
+    let positions = shaped.glyph_positions();
+    let ascending = infos.is_sorted_by_key(|info| info.cluster);
 
-    for (info, position) in shaped.glyph_infos().iter().zip(shaped.glyph_positions()) {
-        let x_offset = cursor_x + position.x_offset as f32 * position_scale;
-        let y_offset = -(position.y_offset as f32 * position_scale);
-        let advance_width = position.x_advance as f32 * position_scale;
-        let glyph_id = info.glyph_id as u16;
-        let position = point(x_offset, baseline + y_offset);
-        if let Some(bounds) = font.pixel_bounds(glyph_id, size, position) {
-            ink_bounds.include(bounds);
+    if ascending {
+        let mut next_idx = 0usize;
+        for (i, (info, position)) in infos.iter().zip(positions).enumerate() {
+            let x_offset = cursor_x + position.x_offset as f32 * position_scale;
+            let y_offset = -(position.y_offset as f32 * position_scale);
+            let advance_width = position.x_advance as f32 * position_scale;
+            let glyph_id = info.glyph_id as u16;
+            let pos = point(x_offset, baseline + y_offset);
+            if let Some(bounds) = font.pixel_bounds(glyph_id, size, pos) {
+                ink_bounds.include(bounds);
+            }
+
+            let byte_start = info.cluster as usize;
+            if next_idx <= i {
+                next_idx = i + 1;
+            }
+            while next_idx < infos.len() && (infos[next_idx].cluster as usize) <= byte_start {
+                next_idx += 1;
+            }
+            let byte_end = infos
+                .get(next_idx)
+                .map_or(run_end, |next| next.cluster as usize);
+            glyphs.push(GlyphDraft {
+                byte_start,
+                byte_end,
+                glyph_id,
+                x_offset,
+                y_offset,
+                advance_width,
+                font_index: clusters[0].font_index,
+            });
+            cursor_x += advance_width;
         }
+    } else {
+        let mut shaped_cluster_starts = infos
+            .iter()
+            .map(|info| info.cluster as usize)
+            .collect::<Vec<_>>();
+        shaped_cluster_starts.sort_unstable();
+        shaped_cluster_starts.dedup();
 
-        let byte_start = info.cluster as usize;
-        glyphs.push(GlyphDraft {
-            byte_start,
-            byte_end: glyph_byte_end_for_offset(&shaped_cluster_starts, run_end, byte_start),
-            glyph_id,
-            x_offset,
-            y_offset,
-            advance_width,
-            font_index: clusters[0].font_index,
-        });
-        cursor_x += advance_width;
+        for (info, position) in infos.iter().zip(positions) {
+            let x_offset = cursor_x + position.x_offset as f32 * position_scale;
+            let y_offset = -(position.y_offset as f32 * position_scale);
+            let advance_width = position.x_advance as f32 * position_scale;
+            let glyph_id = info.glyph_id as u16;
+            let pos = point(x_offset, baseline + y_offset);
+            if let Some(bounds) = font.pixel_bounds(glyph_id, size, pos) {
+                ink_bounds.include(bounds);
+            }
+
+            let byte_start = info.cluster as usize;
+            glyphs.push(GlyphDraft {
+                byte_start,
+                byte_end: glyph_byte_end_for_offset(&shaped_cluster_starts, run_end, byte_start),
+                glyph_id,
+                x_offset,
+                y_offset,
+                advance_width,
+                font_index: clusters[0].font_index,
+            });
+            cursor_x += advance_width;
+        }
     }
+
+    let reused = shaped.clear();
+    SHAPE_BUFFER.with(|slot| slot.set(Some(reused)));
 
     glyphs
 }

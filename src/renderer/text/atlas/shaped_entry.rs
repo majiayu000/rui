@@ -1,20 +1,22 @@
 //! What a kept shaping result was shaped from, and trimming the kept results.
 
 use super::super::hash::FastHasher;
-use super::super::{BaseDirection, FontFeature, TextRequest};
+use super::super::{BaseDirection, FontFeature, TextRequest, str_eq_fast};
+use super::placed::InlinePlacedText;
 use super::{ShapedText, TextGlyphCache};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub(super) struct ShapedEntry {
-    pub(super) content: String,
+    pub(super) content: Box<str>,
     pub(super) font_size: f32,
     pub(super) font_weight: u16,
-    pub(super) font_family: Option<String>,
+    pub(super) font_family: Option<Box<str>>,
     pub(super) line_height: f32,
     pub(super) direction: BaseDirection,
-    pub(super) font_features: Vec<FontFeature>,
+    pub(super) font_features: Box<[FontFeature]>,
     pub(super) text: Option<Arc<ShapedText>>,
+    pub(super) placed: Option<InlinePlacedText>,
     pub(super) last_used: u64,
 }
 
@@ -23,14 +25,15 @@ impl ShapedEntry {
         self.text.as_ref().map_or(0, |text| text.glyphs.len())
     }
 
+    #[inline]
     pub(super) fn matches(&self, request: &TextRequest<'_>) -> bool {
-        self.content == request.content
-            && self.font_size.to_bits() == request.font_size.to_bits()
+        self.font_size.to_bits() == request.font_size.to_bits()
             && self.font_weight == request.font_weight
-            && self.font_family.as_deref() == request.font_family
             && self.line_height.to_bits() == request.line_height.to_bits()
             && self.direction == request.direction
-            && self.font_features == request.font_features
+            && self.font_family.as_deref() == request.font_family
+            && &*self.font_features == request.font_features
+            && str_eq_fast(&self.content, request.content)
     }
 }
 

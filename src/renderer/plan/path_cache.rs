@@ -9,7 +9,7 @@
 //! with the caches keyed by their edges (`PathSprites`, `PathTiles`).
 
 use super::build::bounds_rect;
-use super::frame::{ItemKind, Pages};
+use super::frame::{ItemKind, ItemPage};
 use super::path::{GpuPathTile, HashKeyed, PathGeometry, TileScratch};
 use super::path_arena::PathArena;
 use super::sprites::{SpriteCell, SpriteLookup};
@@ -167,7 +167,8 @@ impl<T: Clone> FramePlanner<T> {
         clip: u32,
         scale_factor: f32,
     ) -> Result<(), RendererError> {
-        let key = PathKey::new(path.vertices, path.offset, path.stroke_width, scale_factor);
+        let (base_offset, int_dev) = split_path_offset(path.offset, scale_factor);
+        let key = PathKey::new(path.vertices, base_offset, path.stroke_width, scale_factor);
         let hash = key.hash();
         let cache = &mut self.path_cache;
         let found = cache
@@ -220,7 +221,7 @@ impl<T: Clone> FramePlanner<T> {
                 let mut geometry = PathGeometry::default();
                 geometry.set(
                     path.vertices,
-                    [path.offset.x, path.offset.y],
+                    [base_offset.x, base_offset.y],
                     path.stroke_width,
                     scale_factor,
                 )?;
@@ -236,7 +237,16 @@ impl<T: Clone> FramePlanner<T> {
                 paths.len() - 1
             }
         };
-        self.draw_kept(frame, hash, index, path.color, visible, clip, scale_factor)
+        self.draw_kept(
+            frame,
+            hash,
+            index,
+            path,
+            int_dev,
+            visible,
+            clip,
+            scale_factor,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -245,18 +255,26 @@ impl<T: Clone> FramePlanner<T> {
         frame: &mut FrameData<T>,
         hash: u64,
         index: usize,
-        color: Rgba,
+        path: PathPrimitive<'_>,
+        int_dev: [f32; 2],
         visible: Option<Bounds>,
         clip: u32,
         scale_factor: f32,
     ) -> Result<(), RendererError> {
+        let color = path.color;
         let cache = &mut self.path_cache;
         let kept = &mut cache.kept.get_mut(&hash).expect("kept path")[index];
         kept.last_used = cache.frame;
         let Some(visible) = visible else {
             return Ok(());
         };
-        let [x0, y0, x1, y1] = kept.geometry.bounds.map(|value| value / scale_factor);
+        let [bx0, by0, bx1, by1] = kept.geometry.bounds;
+        let (x0, y0, x1, y1) = (
+            (bx0 + int_dev[0]) / scale_factor,
+            (by0 + int_dev[1]) / scale_factor,
+            (bx1 + int_dev[0]) / scale_factor,
+            (by1 + int_dev[1]) / scale_factor,
+        );
         if x1 < visible.x()
             || y1 < visible.y()
             || x0 > visible.x() + visible.width()
@@ -264,9 +282,21 @@ impl<T: Clone> FramePlanner<T> {
         {
             return Ok(());
         }
+        let shift_cell = |cell: SpriteCell| SpriteCell {
+            origin: [cell.origin[0] + int_dev[0], cell.origin[1] + int_dev[1]],
+            width: cell.width,
+            height: cell.height,
+        };
         if let KeptSprite::Placed(slot, generation, cell) = kept.sprite {
             if self.text_cache.use_sprite(slot, generation) {
-                return self.push_path_sprite(frame, slot, cell, color, clip, scale_factor);
+                return self.push_path_sprite(
+                    frame,
+                    slot,
+                    shift_cell(cell),
+                    color,
+                    clip,
+                    scale_factor,
+                );
             }
             kept.sprite = KeptSprite::Unknown;
         }
@@ -275,14 +305,37 @@ impl<T: Clone> FramePlanner<T> {
                 kept.sprite = KeptSprite::Never;
             } else {
                 let geometry = std::mem::take(&mut kept.geometry);
-                let placed = self.place_path_sprite(&geometry);
+                let placed = self.place_path_sprite(&geometry, true);
                 let kept = &mut self.path_cache.kept.get_mut(&hash).expect("kept path")[index];
                 kept.geometry = geometry;
                 if let Some((slot, generation, cell)) = placed? {
                     kept.sprite = KeptSprite::Placed(slot, generation, cell);
-                    return self.push_path_sprite(frame, slot, cell, color, clip, scale_factor);
+                    return self.push_path_sprite(
+                        frame,
+                        slot,
+                        shift_cell(cell),
+                        color,
+                        clip,
+                        scale_factor,
+                    );
                 }
             }
+        }
+
+        if int_dev != [0.0, 0.0] {
+            let mut geometry = std::mem::take(&mut frame.path);
+            let built = geometry
+                .set(
+                    path.vertices,
+                    [path.offset.x, path.offset.y],
+                    path.stroke_width,
+                    scale_factor,
+                )
+                .map(|()| {
+                    self.build_path_tiles(frame, &geometry, color, clip, scale_factor);
+                });
+            frame.path = geometry;
+            return built;
         }
 
         let cache = &mut self.path_cache;
@@ -369,7 +422,7 @@ impl<T: Clone> FramePlanner<T> {
             kind: KIND_PATH,
             start,
             count,
-            pages: Pages::default(),
+            pages: ItemPage::NONE,
             simple: false,
         };
         frame.push_item(kind, clip, rect, scale_factor);
@@ -381,10 +434,16 @@ impl<T: Clone> FramePlanner<T> {
     fn place_path_sprite(
         &mut self,
         path: &PathGeometry,
+        already_seen: bool,
     ) -> Result<Option<(AtlasSlot, u64, SpriteCell)>, RendererError> {
         // A font loaded earlier in this frame may have emptied the atlas.
         self.path_sprites.sync_epoch(self.text_cache.epoch());
-        let (cell, key) = match self.path_sprites.lookup(path) {
+        let lookup = if already_seen {
+            self.path_sprites.lookup_returning(path)
+        } else {
+            self.path_sprites.lookup(path)
+        };
+        let (cell, key) = match lookup {
             SpriteLookup::Analytic => return Ok(None),
             SpriteLookup::Placed(slot, generation, cell, key) => {
                 if self.text_cache.use_sprite(slot, generation) {
@@ -446,7 +505,7 @@ impl<T: Clone> FramePlanner<T> {
             kind: KIND_PATH_SPRITE,
             start: frame.glyphs.len() as u32,
             count: 1,
-            pages: Pages::coverage(slot.page as u32),
+            pages: ItemPage::coverage(slot.page as u32),
             simple: false,
         };
         frame.glyphs.push(sprite);
@@ -464,9 +523,21 @@ impl<T: Clone> FramePlanner<T> {
         clip: u32,
         scale_factor: f32,
     ) -> Result<(), RendererError> {
-        if let Some((slot, _, cell)) = self.place_path_sprite(path)? {
+        if let Some((slot, _, cell)) = self.place_path_sprite(path, false)? {
             return self.push_path_sprite(frame, slot, cell, color, clip, scale_factor);
         }
+        self.build_path_tiles(frame, path, color, clip, scale_factor);
+        Ok(())
+    }
+
+    fn build_path_tiles(
+        &mut self,
+        frame: &mut FrameData<T>,
+        path: &PathGeometry,
+        color: Rgba,
+        clip: u32,
+        scale_factor: f32,
+    ) {
         let start = frame.path_tiles.len() as u32;
         let visible = frame.clip_edges[clip as usize];
         if let Some(rect) = self.path_tiles.push(
@@ -481,11 +552,32 @@ impl<T: Clone> FramePlanner<T> {
                 kind: KIND_PATH,
                 start,
                 count: frame.path_tiles.len() as u32 - start,
-                pages: Pages::default(),
+                pages: ItemPage::NONE,
                 simple: false,
             };
             frame.push_item(kind, clip, rect, scale_factor);
         }
-        Ok(())
     }
+}
+
+/// Splits `offset` into a subpixel remainder in `[0, 1/scale_factor)` and an
+/// integer device-pixel translation, so identical path vertices translated by
+/// integer device pixels share one kept geometry and atlas sprite.
+#[inline]
+fn split_path_offset(offset: Point, scale_factor: f32) -> (Point, [f32; 2]) {
+    if offset == Point::ZERO
+        || !offset.x.is_finite()
+        || !offset.y.is_finite()
+        || !scale_factor.is_finite()
+        || scale_factor <= 0.0
+    {
+        return (offset, [0.0, 0.0]);
+    }
+    let dev_x = offset.x * scale_factor;
+    let dev_y = offset.y * scale_factor;
+    let int_x = dev_x.floor();
+    let int_y = dev_y.floor();
+    let frac_x = (dev_x - int_x) / scale_factor;
+    let frac_y = (dev_y - int_y) / scale_factor;
+    (Point::new(frac_x, frac_y), [int_x, int_y])
 }

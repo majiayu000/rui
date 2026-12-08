@@ -1,5 +1,6 @@
 //! Shared text measurement and rasterization.
 
+use crate::core::SharedStr;
 use crate::core::geometry::{Bounds, Size};
 use crate::renderer::resources::{
     GlyphResourceKey, RendererResourceCache, RendererResourceError, RendererResourceKind,
@@ -13,7 +14,8 @@ use crate::renderer::text_shaping::{
     ShapedParts, TextShapingFont, rasterize_with_plan, shape_parts, shape_with_fonts,
 };
 use hash::FastHasher;
-use std::collections::{HashMap, HashSet};
+use smallvec::SmallVec;
+use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -23,6 +25,8 @@ mod features;
 mod glyph;
 pub(crate) mod hash;
 mod lru;
+mod raster_cache;
+pub use raster_cache::TextRasterCache;
 mod rich;
 mod wrap;
 
@@ -138,9 +142,14 @@ pub struct TextRasterEntry {
     pub pixels: Vec<u8>,
 }
 
+#[inline]
+pub(crate) fn str_eq_fast(a: &str, b: &str) -> bool {
+    a.len() == b.len() && (std::ptr::eq(a.as_ptr(), b.as_ptr()) || a == b)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct TextMeasureKey {
-    content: String,
+    content: SharedStr,
     size_bits: u32,
     line_height_bits: u32,
     font_weight: u16,
@@ -151,8 +160,16 @@ struct TextMeasureKey {
 
 impl TextMeasureKey {
     fn from_request(request: TextRequest<'_>, resolved_family: &str) -> Self {
+        Self::from_shared(SharedStr::from(request.content), request, resolved_family)
+    }
+
+    fn from_shared(
+        content: SharedStr,
+        request: TextRequest<'_>,
+        resolved_family: &str,
+    ) -> Self {
         Self {
-            content: request.content.to_string(),
+            content,
             size_bits: request.font_size.to_bits(),
             line_height_bits: request.line_height.to_bits(),
             font_weight: request.font_weight,
@@ -162,19 +179,20 @@ impl TextMeasureKey {
         }
     }
 
+    #[inline]
     fn matches(&self, request: &TextRequest<'_>, resolved_family: &str) -> bool {
-        self.content == request.content
-            && self.size_bits == request.font_size.to_bits()
+        self.size_bits == request.font_size.to_bits()
             && self.line_height_bits == request.line_height.to_bits()
             && self.font_weight == request.font_weight
-            && self.font_family == resolved_family
             && self.direction == request.direction
-            && self.font_features == request.font_features
+            && self.font_features.as_slice() == request.font_features
+            && str_eq_fast(&self.font_family, resolved_family)
+            && str_eq_fast(&self.content, request.content)
     }
 
     fn hasher(&self) -> FastHasher {
         let mut hasher = FastHasher::default();
-        self.content.hash(&mut hasher);
+        self.content.as_str().hash(&mut hasher);
         self.size_bits.hash(&mut hasher);
         self.line_height_bits.hash(&mut hasher);
         self.font_weight.hash(&mut hasher);
@@ -240,6 +258,8 @@ pub struct TextMeasureCache {
     /// Faces chosen for requested families and weights, so a measurement does
     /// not search the font set again. Emptied whenever the font set changes.
     primary_faces: Vec<(Option<String>, u16, usize)>,
+    /// Fast slot for the most common request: `font_family == None, weight == 400`.
+    default_regular_face: Option<usize>,
     /// Requested families with no loaded face, drawn in the default family.
     unknown_families: Vec<String>,
     metrics: lru::FrameLru<TextMeasureKey, TextMetrics>,
@@ -271,6 +291,7 @@ impl TextMeasureCache {
             font_error: None,
             refreshed_missing_families: HashSet::new(),
             primary_faces: Vec::new(),
+            default_regular_face: None,
             unknown_families: Vec::new(),
             metrics: lru::FrameLru::new(
                 RETAINED_METRICS_TARGET,
@@ -424,12 +445,28 @@ impl TextMeasureCache {
         shape_parts(self.fonts.as_slice(), primary_index, request)
     }
 
+    pub(crate) fn current_font_generation(&mut self) -> usize {
+        self.sync_font_snapshot();
+        self.font_generation
+    }
+
     fn primary_font_index(
         &mut self,
         font_family: Option<&str>,
         font_weight: u16,
     ) -> Result<usize, TextError> {
-        self.prepare_fonts(font_family)?;
+        self.sync_font_snapshot();
+        if let Some(error) = self.font_error.as_ref() {
+            return Err(font_io_text_error(error));
+        }
+        if self.fonts.is_empty() {
+            return Err(TextError::MissingFont);
+        }
+        if font_family.is_none() && font_weight == 400
+            && let Some(index) = self.default_regular_face
+        {
+            return Ok(index);
+        }
         if let Some(&(.., index)) = self
             .primary_faces
             .iter()
@@ -437,8 +474,11 @@ impl TextMeasureCache {
         {
             return Ok(index);
         }
+        self.prepare_fonts(font_family)?;
         let index = self.primary_font_index_prepared(font_family, font_weight)?;
-        if self.primary_faces.len() < MAX_REMEMBERED_FACES {
+        if font_family.is_none() && font_weight == 400 {
+            self.default_regular_face = Some(index);
+        } else if self.primary_faces.len() < MAX_REMEMBERED_FACES {
             self.primary_faces
                 .push((font_family.map(str::to_string), font_weight, index));
         }
@@ -526,6 +566,7 @@ impl TextMeasureCache {
         }
         self.fonts = snapshot.resources;
         self.primary_faces.clear();
+        self.default_regular_face = None;
         self.fonts_retryable = snapshot.retryable;
         self.font_generation = snapshot.generation;
         self.font_error = snapshot.error;
@@ -571,130 +612,6 @@ impl Default for TextMeasureCache {
     }
 }
 
-pub struct TextRasterCache {
-    measurer: TextMeasureCache,
-    font_generation: usize,
-    resources: RendererResourceCache<GlyphResourceKey>,
-    entries: HashMap<GlyphResourceKey, Arc<TextRasterEntry>>,
-}
-
-impl TextRasterCache {
-    pub fn new() -> Self {
-        let measurer = TextMeasureCache::new();
-        let font_generation = measurer.font_generation;
-        Self {
-            measurer,
-            font_generation,
-            resources: RendererResourceCache::unbounded(RendererResourceKind::Glyph),
-            entries: HashMap::new(),
-        }
-    }
-
-    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
-        let measurer = TextMeasureCache::new();
-        let font_generation = measurer.font_generation;
-        Self {
-            measurer,
-            font_generation,
-            resources: RendererResourceCache::new(
-                RendererResourceKind::Glyph,
-                max_entries,
-                max_bytes,
-            ),
-            entries: HashMap::new(),
-        }
-    }
-
-    pub fn begin_frame(&mut self) {
-        self.resources.begin_frame();
-    }
-
-    pub fn resource_stats(&self) -> RendererResourceStats {
-        self.resources.stats()
-    }
-
-    pub fn dispose(
-        &mut self,
-        key: &GlyphResourceKey,
-    ) -> Result<crate::renderer::RendererResourceHandle, TextError> {
-        self.entries.remove(key);
-        Ok(self.resources.dispose(key)?)
-    }
-
-    pub fn resolve(
-        &mut self,
-        request: TextRequest<'_>,
-    ) -> Result<Option<Arc<TextRasterEntry>>, TextError> {
-        if request.content.is_empty() || request.font_size <= 0.0 || request.line_height <= 0.0 {
-            return Ok(None);
-        }
-
-        let key = GlyphResourceKey::new(
-            request.content,
-            request.font_size,
-            request.font_weight,
-            request.font_family,
-            request.line_height,
-        )
-        .with_direction(request.direction)
-        .with_font_features(request.font_features);
-        self.measurer.sync_font_snapshot();
-        self.invalidate_for_font_generation_change();
-        if let Some(error) = self.measurer.font_error.as_ref() {
-            return Err(font_io_text_error(error));
-        }
-        if let Some(entry) = self.entries.get(&key).cloned() {
-            let allocation = self.resources.resolve(key.clone(), entry.pixels.len())?;
-            self.drop_evicted(allocation.evicted);
-            return Ok(Some(entry));
-        }
-
-        let prepared = self.measurer.prepare_fonts(request.font_family);
-        self.invalidate_for_font_generation_change();
-        prepared?;
-        let primary_index = self
-            .measurer
-            .primary_font_index_prepared(request.font_family, request.font_weight)?;
-        let plan = self.measurer.shape_with_primary(request, primary_index);
-        let metrics = plan.metrics();
-        if metrics.ink_bounds.is_empty() {
-            return Ok(None);
-        }
-
-        let pixels = rasterize_with_plan(
-            self.measurer.fonts.as_slice(),
-            primary_index,
-            request,
-            metrics,
-            &plan,
-        );
-        let allocation = self.resources.resolve(key.clone(), pixels.len())?;
-        self.drop_evicted(allocation.evicted);
-
-        let entry = Arc::new(TextRasterEntry {
-            id: allocation.handle.id.as_u32(),
-            metrics,
-            pixels,
-        });
-        self.entries.insert(key, entry.clone());
-        Ok(Some(entry))
-    }
-
-    fn drop_evicted(&mut self, evicted: Vec<GlyphResourceKey>) {
-        for key in evicted {
-            self.entries.remove(&key);
-        }
-    }
-
-    fn invalidate_for_font_generation_change(&mut self) {
-        if self.measurer.font_generation != self.font_generation {
-            self.entries.clear();
-            self.resources.clear();
-            self.font_generation = self.measurer.font_generation;
-        }
-    }
-}
-
 /// A requested family and whether it asks for italics: `"Arial Italic"` is
 /// Arial's italic face and a bare `"Italic"` the default family's. A family
 /// without italic faces draws upright.
@@ -726,12 +643,6 @@ fn font_io_text_error(error: &FontLoadError) -> TextError {
             error.path, error.kind, error.message
         ),
     ))
-}
-
-impl Default for TextRasterCache {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[cfg(test)]

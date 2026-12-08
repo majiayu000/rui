@@ -110,14 +110,15 @@ fn strings_drawn_last_frame_survive_shape_eviction() {
     cache.begin_frame();
     for index in 0..=MAX_RETAINED_SHAPES as u64 {
         let entry = ShapedEntry {
-            content: format!("old {index}"),
+            content: format!("old {index}").into_boxed_str(),
             font_size: 14.0,
             font_weight: 400,
             font_family: None,
             line_height: 1.2,
             direction: BaseDirection::Auto,
-            font_features: Vec::new(),
+            font_features: Box::new([]),
             text: None,
+            placed: None,
             last_used: cache.frame,
         };
         cache.shapes.insert(index, entry);

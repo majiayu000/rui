@@ -13,6 +13,7 @@
 
 use crate::renderer::text_shaping::{ClusterDraft, TextScript, TextShapingFont, faces_for_weight};
 use rustybuzz::{Direction, Script, UnicodeBuffer, script};
+use smallvec::SmallVec;
 use std::ops::Range;
 
 /// What a run is shaped as.
@@ -56,7 +57,7 @@ pub(crate) struct ScriptRun {
     pub(crate) script: RunScript,
 }
 
-fn cluster_script(buffer: &mut UnicodeBuffer, cluster: &ClusterDraft) -> RunScript {
+fn cluster_script(buffer: &mut Option<UnicodeBuffer>, cluster: &ClusterDraft) -> RunScript {
     if cluster.script == TextScript::Emoji {
         return RunScript::Emoji;
     }
@@ -73,6 +74,7 @@ fn cluster_script(buffer: &mut UnicodeBuffer, cluster: &ClusterDraft) -> RunScri
             RunScript::Common
         };
     }
+    let buffer = buffer.get_or_insert_default();
     buffer.clear();
     buffer.push_str(cluster.text);
     buffer.guess_segment_properties();
@@ -95,8 +97,40 @@ fn joins(cluster: &ClusterDraft, neighbour: RunScript) -> bool {
 }
 
 /// Split `clusters` into maximal runs of one script.
-pub(crate) fn script_runs(clusters: &[ClusterDraft]) -> Vec<ScriptRun> {
-    let mut buffer = UnicodeBuffer::new();
+pub(crate) fn script_runs(clusters: &[ClusterDraft]) -> SmallVec<[ScriptRun; 2]> {
+    if clusters.is_empty() {
+        return SmallVec::new();
+    }
+    // Fast path: pure single-byte ASCII clusters never allocate a HarfBuzz
+    // buffer or script vector; they collapse into one Latin or Common run.
+    let mut all_ascii = true;
+    let mut has_ascii_alpha = false;
+    for cluster in clusters {
+        if let &[byte] = cluster.text.as_bytes()
+            && byte.is_ascii()
+        {
+            has_ascii_alpha |= byte.is_ascii_alphabetic();
+        } else {
+            all_ascii = false;
+            break;
+        }
+    }
+    if all_ascii {
+        let script = if has_ascii_alpha {
+            RunScript::Script {
+                script: script::LATIN,
+                rtl: false,
+            }
+        } else {
+            RunScript::Common
+        };
+        return smallvec::smallvec![ScriptRun {
+            clusters: 0..clusters.len(),
+            script,
+        }];
+    }
+
+    let mut buffer = None;
     let mut scripts: Vec<RunScript> = clusters
         .iter()
         .map(|cluster| cluster_script(&mut buffer, cluster))
@@ -131,7 +165,7 @@ pub(crate) fn script_runs(clusters: &[ClusterDraft]) -> Vec<ScriptRun> {
         }
     }
 
-    let mut runs: Vec<ScriptRun> = Vec::new();
+    let mut runs: SmallVec<[ScriptRun; 2]> = SmallVec::new();
     for (index, script) in scripts.into_iter().enumerate() {
         match runs.last_mut() {
             Some(run) if run.script == script => run.clusters.end = index + 1,

@@ -13,12 +13,13 @@ use super::wrap::{
 };
 use super::{
     BaseDirection, MAX_RETAINED_METRIC_BYTES, MAX_RETAINED_METRICS, RETAINED_METRIC_BYTES_TARGET,
-    RETAINED_METRICS_TARGET, TextError, TextMeasureCache, TextRequest,
+    RETAINED_METRICS_TARGET, TextError, TextMeasureCache, TextRequest, str_eq_fast,
 };
 use crate::core::geometry::Size;
 use crate::renderer::text_bidi::{line_levels, visual_order};
 use crate::renderer::text_face_size::face_size;
 use rusttype::Scale;
+use std::cell::Cell;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -102,7 +103,7 @@ pub struct RichWrapped {
 
 #[derive(Debug, Clone, PartialEq)]
 struct RichKey {
-    content: String,
+    content: Arc<str>,
     spans: Vec<RichSpan>,
     max_lines: Option<usize>,
 }
@@ -164,7 +165,7 @@ impl TextMeasureCache {
         max_width: f32,
         max_lines: Option<usize>,
     ) -> Result<Arc<RichWrapped>, TextError> {
-        self.with_rich(content, spans, max_width, max_lines, Arc::clone)
+        self.with_rich(content, None, spans, max_width, max_lines, None, Arc::clone)
     }
 
     /// The size [`Self::wrap_rich`] would report.
@@ -175,31 +176,91 @@ impl TextMeasureCache {
         max_width: f32,
         max_lines: Option<usize>,
     ) -> Result<Size, TextError> {
-        self.with_rich(content, spans, max_width, max_lines, |wrapped| wrapped.size)
+        self.with_rich(content, None, spans, max_width, max_lines, None, |wrapped| {
+            wrapped.size
+        })
     }
 
-    fn with_rich<R>(
+    pub(crate) fn wrap_rich_cached(
         &mut self,
-        content: &str,
+        content: &Arc<str>,
         spans: &[RichSpan],
         max_width: f32,
         max_lines: Option<usize>,
+        cache: &Cell<Option<u64>>,
+    ) -> Result<Arc<RichWrapped>, TextError> {
+        self.with_rich(
+            content,
+            Some(content),
+            spans,
+            max_width,
+            max_lines,
+            Some(cache),
+            Arc::clone,
+        )
+    }
+
+    pub(crate) fn wrapped_rich_size_cached(
+        &mut self,
+        content: &Arc<str>,
+        spans: &[RichSpan],
+        max_width: f32,
+        max_lines: Option<usize>,
+        cache: &Cell<Option<u64>>,
+    ) -> Result<Size, TextError> {
+        self.with_rich(
+            content,
+            Some(content),
+            spans,
+            max_width,
+            max_lines,
+            Some(cache),
+            |wrapped| wrapped.size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_rich<R>(
+        &mut self,
+        content: &str,
+        shared_content: Option<&Arc<str>>,
+        spans: &[RichSpan],
+        max_width: f32,
+        max_lines: Option<usize>,
+        cached_hash: Option<&Cell<Option<u64>>>,
         read: impl FnOnce(&Arc<RichWrapped>) -> R,
     ) -> Result<R, TextError> {
-        validate_spans(content, spans)?;
+        let hash = if let Some(slot) = cached_hash
+            && let Some(hash) = slot.get()
+        {
+            // Already validated when the cached hash was computed.
+            hash
+        } else {
+            validate_spans(content, spans)?;
+            if content.is_empty() {
+                return Ok(read(&Arc::new(RichWrapped {
+                    lines: Vec::new(),
+                    size: Size::ZERO,
+                })));
+            }
+            let mut hasher = FastHasher::default();
+            content.hash(&mut hasher);
+            spans.iter().for_each(|span| span.hash(&mut hasher));
+            max_lines.hash(&mut hasher);
+            let hash = hasher.finish();
+            if let Some(slot) = cached_hash {
+                slot.set(Some(hash));
+            }
+            hash
+        };
         if content.is_empty() {
             return Ok(read(&Arc::new(RichWrapped {
                 lines: Vec::new(),
                 size: Size::ZERO,
             })));
         }
-        let mut hasher = FastHasher::default();
-        content.hash(&mut hasher);
-        spans.iter().for_each(|span| span.hash(&mut hasher));
-        max_lines.hash(&mut hasher);
-        let hash = hasher.finish();
         let matches = |key: &RichKey| {
-            key.max_lines == max_lines && key.content == content && key.spans == spans
+            key.max_lines == max_lines && str_eq_fast(&key.content, content) && key.spans == spans
         };
 
         if let Some(entry) = self.rich_wraps.entries.get_mut(hash, matches)
@@ -218,12 +279,22 @@ impl TextMeasureCache {
             .iter()
             .map(|span| self.primary_font_index(span.font_family.as_deref(), span.font_weight))
             .collect::<Result<Vec<_>, _>>()?;
-        let mut entry = match self.rich_wraps.entries.remove(hash, matches) {
-            Some(entry) => entry,
-            None => RichEntry {
-                paragraphs: self.shape_rich(content, spans, &primaries),
-                results: Vec::new(),
-            },
+        let (key, mut entry) = match self.rich_wraps.entries.remove_entry(hash, matches) {
+            Some((key, entry)) => (key, entry),
+            None => (
+                RichKey {
+                    content: match shared_content {
+                        Some(shared) => Arc::clone(shared),
+                        None => Arc::from(content),
+                    },
+                    spans: spans.to_vec(),
+                    max_lines,
+                },
+                RichEntry {
+                    paragraphs: self.shape_rich(content, spans, &primaries),
+                    results: Vec::new(),
+                },
+            ),
         };
         let result = self.wrap_rich_uncached(
             content,
@@ -250,11 +321,6 @@ impl TextMeasureCache {
                 .flat_map(|result| &result.wrapped.lines)
                 .map(|line| size_of::<RichLine>() + line.pieces.len() * size_of::<RichPiece>())
                 .sum::<usize>();
-        let key = RichKey {
-            content: content.to_string(),
-            spans: spans.to_vec(),
-            max_lines,
-        };
         self.rich_wraps.entries.insert(hash, key, entry, bytes);
         Ok(value)
     }
@@ -589,178 +655,7 @@ fn validate_spans(content: &str, spans: &[RichSpan]) -> Result<(), TextError> {
     Ok(())
 }
 
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn style(len: usize, font_size: f32, font_weight: u16) -> RichSpan {
-        RichSpan {
-            len,
-            font_size,
-            font_weight,
-            font_family: None,
-            line_height: 1.4,
-        }
-    }
-
-    /// Each line's text, put back together from its pieces.
-    fn texts(content: &str, wrapped: &RichWrapped) -> Vec<String> {
-        wrapped
-            .lines
-            .iter()
-            .map(|line| {
-                line.pieces
-                    .iter()
-                    .map(|piece| match &piece.text {
-                        RichPieceText::Content(bytes) => &content[bytes.clone()],
-                        RichPieceText::Ellipsis => ELLIPSIS,
-                    })
-                    .collect()
-            })
-            .collect()
-    }
-
-    fn width_of(cache: &mut TextMeasureCache, content: &str, size: f32, weight: u16) -> f32 {
-        cache
-            .measure_single_line(TextRequest::new(content, size, weight, None, 1.4))
-            .expect("measure")
-            .advance_width
-    }
-
-    #[test]
-    fn one_span_wraps_like_plain_text() {
-        let mut cache = TextMeasureCache::new();
-        let content = "The quick brown fox jumps over the lazy dog,\nthen 中文换行 again.";
-        let spans = [style(content.len(), 14.0, 400)];
-        for width in [0.0, 40.0, 90.0, 133.5, 200.0, 400.0, f32::INFINITY] {
-            let rich = cache.wrap_rich(content, &spans, width, None).expect("rich");
-            let plain = cache
-                .wrap(TextRequest::new(content, 14.0, 400, None, 1.4), width, None)
-                .expect("plain");
-            let plain_lines: Vec<String> = plain
-                .lines
-                .iter()
-                .map(|line| line.content.to_string())
-                .collect();
-            assert_eq!(texts(content, &rich), plain_lines, "width {width}");
-            assert_eq!(rich.size.width, plain.size.width, "width {width}");
-            assert!(
-                (rich.size.height - plain.size.height).abs() < 1e-2,
-                "width {width}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_word_split_across_spans_stays_whole() {
-        let mut cache = TextMeasureCache::new();
-        let content = "hello world";
-        let spans = [style(3, 14.0, 700), style(8, 14.0, 400)];
-        let hello = width_of(&mut cache, "hel", 14.0, 700) + width_of(&mut cache, "lo", 14.0, 400);
-        let world = width_of(&mut cache, "world", 14.0, 400);
-        let wrapped = cache
-            .wrap_rich(content, &spans, hello.max(world) + 2.0, None)
-            .expect("rich");
-
-        assert_eq!(texts(content, &wrapped), ["hello", "world"]);
-        let first = &wrapped.lines[0].pieces;
-        assert_eq!(first.len(), 2);
-        assert_eq!((first[0].span, first[1].span), (0, 1));
-        assert_eq!(first[0].x, 0.0);
-        assert!((first[1].x - first[0].width).abs() < 1e-3);
-        assert_eq!(wrapped.lines[1].pieces[0].x, 0.0);
-    }
-
-    #[test]
-    fn mixed_sizes_share_a_baseline_and_the_tallest_sets_the_line() {
-        let mut cache = TextMeasureCache::new();
-        let content = "small BIG small";
-        let spans = [
-            style(6, 14.0, 400),
-            style(3, 28.0, 400),
-            style(6, 14.0, 400),
-        ];
-        let wrapped = cache
-            .wrap_rich(content, &spans, f32::INFINITY, None)
-            .expect("rich");
-        let line = &wrapped.lines[0];
-
-        assert_eq!(line.pieces.len(), 3);
-        assert_eq!(line.height, 28.0 * 1.4);
-        assert_eq!(line.pieces[1].top, 0.0, "the tallest span starts the line");
-        let baselines: Vec<f32> = line
-            .pieces
-            .iter()
-            .map(|piece| piece.top + cache.own_baseline(&spans[piece.span], 0).0)
-            .collect();
-        assert!(
-            baselines
-                .windows(2)
-                .all(|pair| (pair[0] - pair[1]).abs() < 1e-3),
-            "{baselines:?}"
-        );
-        assert_eq!(wrapped.size.height, line.height);
-    }
-
-    #[test]
-    fn max_lines_ends_in_an_ellipsis_that_fits() {
-        let mut cache = TextMeasureCache::new();
-        // Too long for two lines at these widths in any system font: Windows'
-        // fonts fit "one" to "ten" in two lines at one of them.
-        let content = "one two three four five six seven eight nine ten \
-                       eleven twelve thirteen fourteen fifteen sixteen";
-        let spans = [style(8, 14.0, 700), style(content.len() - 8, 14.0, 400)];
-        for width in [60.0, 80.0, 120.5] {
-            let wrapped = cache
-                .wrap_rich(content, &spans, width, Some(2))
-                .expect("rich");
-            assert_eq!(wrapped.lines.len(), 2, "width {width}");
-            let last = wrapped.lines[1].pieces.last().expect("pieces");
-            assert_eq!(last.text, RichPieceText::Ellipsis);
-            assert!(wrapped.lines[1].width <= width.ceil(), "width {width}");
-        }
-    }
-
-    #[test]
-    fn a_kept_result_answers_every_width_in_its_range_without_shaping() {
-        let mut cache = TextMeasureCache::new();
-        let content = "Rich text keeps its wraps across frames like plain text does.";
-        let spans = [style(10, 14.0, 700), style(content.len() - 10, 18.0, 400)];
-        let mut reference = TextMeasureCache::new();
-        cache.wrap_rich(content, &spans, 100.0, None).expect("rich");
-        let shapes = cache.stats().shapes;
-        for step in 0..400 {
-            let width = 100.0 + step as f32 * 0.5;
-            let kept = cache
-                .wrap_rich(content, &spans, width, Some(3))
-                .expect("rich");
-            reference.rich_wraps.clear();
-            let fresh = reference
-                .wrap_rich(content, &spans, width, Some(3))
-                .expect("rich");
-            assert_eq!(kept, fresh, "width {width}");
-        }
-        let after = cache.stats();
-        assert!(after.wrap_hits > after.wrap_misses, "{after:?}");
-        assert!(
-            after.shapes - shapes <= after.wrap_misses * 3,
-            "only ellipsis and piece measurements shape again: {after:?}"
-        );
-    }
-
-    #[test]
-    fn spans_that_do_not_tile_the_content_are_an_error() {
-        let mut cache = TextMeasureCache::new();
-        let short = cache.wrap_rich("abc", &[style(2, 14.0, 400)], 100.0, None);
-        assert!(matches!(short, Err(TextError::InvalidSpans(_))));
-        let split = cache.wrap_rich(
-            "é",
-            &[style(1, 14.0, 400), style(1, 14.0, 400)],
-            100.0,
-            None,
-        );
-        assert!(matches!(split, Err(TextError::InvalidSpans(_))));
-        let empty = cache.wrap_rich("", &[], 100.0, None).expect("empty");
-        assert!(empty.lines.is_empty());
-    }
-}
+#[path = "rich_tests.rs"]
+mod tests;

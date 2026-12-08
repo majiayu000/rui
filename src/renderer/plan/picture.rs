@@ -85,6 +85,7 @@ struct PlannedPicture {
     path_edges: Vec<[f32; 4]>,
     scissors: Vec<ScissorRect>,
     clip_edges: Vec<[f32; 4]>,
+    clip_logical_edges: Vec<[f32; 4]>,
     clip_bounds: Vec<Option<[f32; 4]>>,
     items: Vec<Item>,
     /// The clip in effect after the picture.
@@ -279,6 +280,9 @@ impl<T: Clone> FramePlanner<T> {
             }));
         frame.scissors.extend_from_slice(&planned.scissors);
         frame.clip_edges.extend_from_slice(&planned.clip_edges);
+        frame
+            .clip_logical_edges
+            .extend_from_slice(&planned.clip_logical_edges);
         frame.clip_bounds.extend_from_slice(&planned.clip_bounds);
         let entry_clip = walk.clip;
         let clip = |local: u32| {
@@ -350,10 +354,10 @@ impl<T: Clone> FramePlanner<T> {
             else {
                 return None;
             };
-            if sampled.color.is_some() {
+            if sampled.color_page().is_some() {
                 return None;
             }
-            if let Some(page) = sampled.coverage
+            if let Some(page) = sampled.coverage_page()
                 && !pages.iter().any(|&(kept, _)| kept == page as usize)
             {
                 let generation = self.text_cache.atlas().page_generation(page as usize)?;
@@ -393,6 +397,7 @@ impl<T: Clone> FramePlanner<T> {
             path_edges: frame.path_edges[marks.path_edges..].to_vec(),
             scissors: frame.scissors[marks.clips..].to_vec(),
             clip_edges: frame.clip_edges[marks.clips..].to_vec(),
+            clip_logical_edges: frame.clip_logical_edges[marks.clips..].to_vec(),
             clip_bounds: frame.clip_bounds[marks.clips..].to_vec(),
             items,
             exit_clip: local_clip(exit_clip)?,

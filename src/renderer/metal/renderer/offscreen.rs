@@ -19,20 +19,25 @@ impl MetalRenderer {
         viewport_size: Size,
         scale_factor: f32,
     ) -> Result<Vec<u8>, RendererError> {
-        let width = texture_extent(viewport_size.width * scale_factor, "width")?;
-        let height = texture_extent(viewport_size.height * scale_factor, "height")?;
-        let texture = create_capture_texture(&self.device, width, height);
+        objc2::rc::autoreleasepool(|_| {
+            let width = texture_extent(viewport_size.width * scale_factor, "width")?;
+            let height = texture_extent(viewport_size.height * scale_factor, "height")?;
+            while let Some((_, oldest)) = self.frames_in_flight.pop() {
+                oldest.wait_until_completed();
+            }
+            let texture = self.offscreen_texture(width, height);
 
-        self.render_to_texture(
-            scene,
-            &texture,
-            (width, height),
-            viewport_size,
-            None,
-            true,
-            None,
-        )?;
-        Ok(read_texture_rgba(&texture, width, height))
+            self.render_to_texture(
+                scene,
+                &texture,
+                (width, height),
+                viewport_size,
+                None,
+                true,
+                None,
+            )?;
+            Ok(read_texture_rgba(&texture, width, height))
+        })
     }
 
     /// [`Self::capture_frame_pixels_at_scale`] through `target`, as a window
@@ -45,19 +50,24 @@ impl MetalRenderer {
         viewport_size: Size,
         scale_factor: f32,
     ) -> Result<Vec<u8>, RendererError> {
-        let width = texture_extent(viewport_size.width * scale_factor, "width")?;
-        let height = texture_extent(viewport_size.height * scale_factor, "height")?;
-        let capture = create_capture_texture(&self.device, width, height);
-        self.render_retained_to(
-            scene,
-            target,
-            &capture,
-            (width, height),
-            viewport_size,
-            None,
-            true,
-        )?;
-        Ok(read_texture_rgba(&capture, width, height))
+        objc2::rc::autoreleasepool(|_| {
+            let width = texture_extent(viewport_size.width * scale_factor, "width")?;
+            let height = texture_extent(viewport_size.height * scale_factor, "height")?;
+            while let Some((_, oldest)) = self.frames_in_flight.pop() {
+                oldest.wait_until_completed();
+            }
+            let capture = self.offscreen_texture(width, height);
+            self.render_retained_to(
+                scene,
+                target,
+                &capture,
+                (width, height),
+                viewport_size,
+                None,
+                true,
+            )?;
+            Ok(read_texture_rgba(&capture, width, height))
+        })
     }
 
     /// Render a scene into a kept offscreen texture at `scale_factor` and commit

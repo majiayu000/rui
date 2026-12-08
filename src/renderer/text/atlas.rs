@@ -14,13 +14,15 @@
 
 use super::hash::FastMap;
 use super::{TextError, TextMeasureCache, TextMetrics, TextRequest, font_io_text_error};
+use crate::core::geometry::Bounds;
+use crate::elements::text::TextAlign;
 use crate::renderer::resources::{
     RendererResourceError, RendererResourceKind, RendererResourceStats,
 };
 use crate::renderer::text_face_size::face_size;
 use color::color_bitmap;
 pub use placed::GlyphSprite;
-use placed::PlacedText;
+use placed::{InlinePlacedText, PlacedText};
 use rusttype::{GlyphId, Scale, point};
 use shaped_entry::{ShapedEntry, shape_hash};
 use std::sync::Arc;
@@ -38,246 +40,13 @@ pub const SOFT_ATLAS_PAGES: usize = 8;
 /// frame drew, so a frame never evicts what it is still drawing.
 const MAX_RETAINED_SHAPES: usize = 4_096;
 /// Glyphs of the kept shaped strings, trimmed the same way. Each costs about
-/// 70 bytes with its sprite, so this keeps them near 4.5 MB: long paragraphs
-/// that change every frame would otherwise keep 60 MB under the count alone.
-const MAX_RETAINED_SHAPE_GLYPHS: usize = 65_536;
+/// 70 bytes with its sprite, so 131_072 (~32 glyphs across 4_096 retained
+/// lines) keeps them under ~9 MB while avoiding eviction thrash on 3k-4k lists.
+const MAX_RETAINED_SHAPE_GLYPHS: usize = 131_072;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AtlasRect {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct AtlasSlot {
-    pub page: usize,
-    pub rect: AtlasRect,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Shelf {
-    y: u32,
-    height: u32,
-    next_x: u32,
-}
-
-#[derive(Debug, Clone)]
-struct AtlasPage {
-    width: u32,
-    height: u32,
-    shelves: Vec<Shelf>,
-    next_y: u32,
-    /// The last frame that drew from this page.
-    last_used: u64,
-    /// Times this page was emptied; slots from before are gone.
-    generation: u64,
-}
-
-impl AtlasPage {
-    fn new(width: u32, height: u32) -> Self {
-        Self {
-            width,
-            height,
-            shelves: Vec::new(),
-            next_y: 0,
-            last_used: 0,
-            generation: 0,
-        }
-    }
-
-    /// Shelf packing: the lowest shelf that fits, else a new shelf below the others.
-    fn allocate(&mut self, width: u32, height: u32) -> Option<AtlasRect> {
-        let padded_width = width + ATLAS_PADDING;
-        let padded_height = height + ATLAS_PADDING;
-        if padded_width > self.width || padded_height > self.height {
-            return None;
-        }
-
-        let shelf = self
-            .shelves
-            .iter_mut()
-            .filter(|shelf| {
-                shelf.height >= padded_height && shelf.next_x + padded_width <= self.width
-            })
-            .min_by_key(|shelf| shelf.height);
-        let shelf = match shelf {
-            Some(shelf) => shelf,
-            None => {
-                if self.next_y + padded_height > self.height {
-                    return None;
-                }
-                self.shelves.push(Shelf {
-                    y: self.next_y,
-                    height: padded_height,
-                    next_x: 0,
-                });
-                self.next_y += padded_height;
-                self.shelves.last_mut()?
-            }
-        };
-
-        let rect = AtlasRect {
-            x: shelf.next_x,
-            y: shelf.y,
-            width,
-            height,
-        };
-        shelf.next_x += padded_width;
-        Some(rect)
-    }
-
-    fn byte_size(&self) -> usize {
-        self.width as usize * self.height as usize
-    }
-}
-
-/// Packs rectangles into pages, adding a page whenever the current ones are full.
-#[derive(Debug, Clone)]
-pub struct GlyphAtlas {
-    page_size: u32,
-    max_bytes: usize,
-    /// 1 for coverage pages, 4 for RGBA color pages.
-    bytes_per_pixel: usize,
-    pages: Vec<AtlasPage>,
-    /// Pages emptied since the renderer last took them.
-    cleared: Vec<usize>,
-    pressure_events: usize,
-}
-
-impl GlyphAtlas {
-    /// An atlas of A8 coverage pages.
-    pub fn new(page_size: u32, max_bytes: usize) -> Self {
-        Self::with_bytes_per_pixel(page_size, max_bytes, 1)
-    }
-
-    fn with_bytes_per_pixel(page_size: u32, max_bytes: usize, bytes_per_pixel: usize) -> Self {
-        Self {
-            page_size,
-            max_bytes,
-            bytes_per_pixel,
-            pages: Vec::new(),
-            cleared: Vec::new(),
-            pressure_events: 0,
-        }
-    }
-
-    /// How many times `page` was emptied; a slot placed in an earlier
-    /// generation no longer holds what was put there.
-    pub fn page_generation(&self, page: usize) -> Option<u64> {
-        self.pages.get(page).map(|page| page.generation)
-    }
-
-    pub fn page_count(&self) -> usize {
-        self.pages.len()
-    }
-
-    pub fn page_extent(&self, page: usize) -> Option<(u32, u32)> {
-        self.pages.get(page).map(|page| (page.width, page.height))
-    }
-
-    pub fn byte_size(&self) -> usize {
-        self.pages.iter().map(AtlasPage::byte_size).sum::<usize>() * self.bytes_per_pixel
-    }
-
-    /// Fails with resource pressure when a new page would exceed the byte budget;
-    /// a glyph is never dropped silently.
-    pub fn allocate(
-        &mut self,
-        width: u32,
-        height: u32,
-    ) -> Result<AtlasSlot, RendererResourceError> {
-        Self::check_size(width, height)?;
-        match self.allocate_in_pages(width, height) {
-            Some(slot) => Ok(slot),
-            None => self.add_page(width, height),
-        }
-    }
-
-    fn check_size(width: u32, height: u32) -> Result<(), RendererResourceError> {
-        if width == 0 || height == 0 {
-            return Err(RendererResourceError::invalid(
-                RendererResourceKind::Glyph,
-                "atlas allocations must have a positive size",
-            ));
-        }
-        Ok(())
-    }
-
-    /// Room in a page there already is.
-    fn allocate_in_pages(&mut self, width: u32, height: u32) -> Option<AtlasSlot> {
-        self.pages
-            .iter_mut()
-            .enumerate()
-            .find_map(|(page, atlas_page)| {
-                Some(AtlasSlot {
-                    page,
-                    rect: atlas_page.allocate(width, height)?,
-                })
-            })
-    }
-
-    /// A new page sized for the allocation, within the byte budget.
-    fn add_page(&mut self, width: u32, height: u32) -> Result<AtlasSlot, RendererResourceError> {
-        let page_width = self.page_size.max(width + ATLAS_PADDING);
-        let page_height = self.page_size.max(height + ATLAS_PADDING);
-        let requested_bytes = page_width as usize * page_height as usize * self.bytes_per_pixel;
-        let active_bytes = self.byte_size();
-        if active_bytes
-            .checked_add(requested_bytes)
-            .is_none_or(|bytes| bytes > self.max_bytes)
-        {
-            self.pressure_events += 1;
-            return Err(RendererResourceError::ResourcePressure {
-                kind: RendererResourceKind::Glyph,
-                requested_bytes,
-                max_bytes: self.max_bytes,
-                active_bytes,
-            });
-        }
-
-        let mut atlas_page = AtlasPage::new(page_width, page_height);
-        let rect = atlas_page.allocate(width, height).ok_or_else(|| {
-            RendererResourceError::invalid(
-                RendererResourceKind::Glyph,
-                "a new atlas page could not hold the glyph it was sized for",
-            )
-        })?;
-        self.pages.push(atlas_page);
-        Ok(AtlasSlot {
-            page: self.pages.len() - 1,
-            rect,
-        })
-    }
-
-    fn touch(&mut self, page: usize, frame: u64) {
-        if let Some(page) = self.pages.get_mut(page) {
-            page.last_used = page.last_used.max(frame);
-        }
-    }
-
-    /// The least recently drawn page that no frame after `completed`, nor the
-    /// current `frame`, drew from, emptied for reuse.
-    fn evict(&mut self, completed: u64, frame: u64) -> Option<usize> {
-        let (index, page) = self
-            .pages
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, page)| page.last_used <= completed && page.last_used < frame)
-            .min_by_key(|(_, page)| page.last_used)?;
-        page.shelves.clear();
-        page.next_y = 0;
-        page.generation += 1;
-        self.cleared.push(index);
-        Some(index)
-    }
-
-    fn clear(&mut self) {
-        self.pages.clear();
-        self.cleared.clear();
-    }
-}
+mod pages;
+pub use pages::{AtlasRect, AtlasSlot, GlyphAtlas};
 
 /// One glyph of a shaped string, in logical pixels from the string's ink origin.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -492,6 +261,92 @@ impl TextGlyphCache {
         }
     }
 
+    /// Sync system font snapshot once per frame before calling
+    /// [`Self::with_text_sprites`].
+    pub(crate) fn sync_fonts_for_frame(&mut self) -> Result<(), TextError> {
+        self.measurer.sync_font_snapshot();
+        self.invalidate_for_font_generation_change();
+        if let Some(error) = self.measurer.font_error.as_ref() {
+            return Err(font_io_text_error(error));
+        }
+        Ok(())
+    }
+
+    /// Fused shape + sprite resolution for frame planning: performs a single
+    /// `shapes` lookup, avoids cloning `Arc<ShapedText>`, and reuses sprites
+    /// stored inline in the `ShapedEntry`. Caller must have called
+    /// [`Self::sync_fonts_for_frame`] in this frame.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_text_sprites<R>(
+        &mut self,
+        request: TextRequest<'_>,
+        bounds: &Bounds,
+        align: TextAlign,
+        scale_factor: f32,
+        visit: impl FnOnce(f32, &[GlyphSprite], Option<(bool, usize)>) -> R,
+    ) -> Result<Option<R>, TextError> {
+        if request.content.is_empty() || request.font_size <= 0.0 || request.line_height <= 0.0 {
+            return Ok(None);
+        }
+
+        let hash = shape_hash(&request);
+        let device_font_size = request.font_size * scale_factor;
+
+        if let Some(entry) = self.shapes.get_mut(&hash)
+            && entry.matches(&request)
+        {
+            entry.last_used = self.frame;
+            let Some(shaped) = entry.text.as_ref() else {
+                return Ok(None);
+            };
+            let (origin_x, origin_y) = text_origins(shaped, bounds, align);
+            if let Some(placed) = entry.placed.as_ref()
+                && placed.matches(origin_x, device_font_size, scale_factor, self.glyph_generation)
+            {
+                let frame = self.frame;
+                let atlas = &mut self.atlas;
+                let color_atlas = &mut self.color_atlas;
+                placed.for_each_page(|color, page| {
+                    if color {
+                        color_atlas.touch(page, frame);
+                    } else {
+                        atlas.touch(page, frame);
+                    }
+                });
+                self.glyph_hits += shaped.glyphs.len();
+                return Ok(Some(visit(origin_y, &placed.sprites, placed.single_page())));
+            }
+            let shaped = Arc::clone(shaped);
+            let mut placed = entry
+                .placed
+                .take()
+                .unwrap_or_else(|| InlinePlacedText::with_capacity(shaped.glyphs.len()));
+            self.place_inline_text(&shaped, &mut placed, origin_x, device_font_size, scale_factor)?;
+            let out = visit(origin_y, &placed.sprites, placed.single_page());
+            if let Some(entry) = self.shapes.get_mut(&hash)
+                && entry.matches(&request)
+            {
+                entry.placed = Some(placed);
+            }
+            return Ok(Some(out));
+        }
+
+        let shaped = match self.shape_miss(hash, request)? {
+            Some(shaped) => shaped,
+            None => return Ok(None),
+        };
+        let (origin_x, origin_y) = text_origins(&shaped, bounds, align);
+        let mut placed = InlinePlacedText::with_capacity(shaped.glyphs.len());
+        self.place_inline_text(&shaped, &mut placed, origin_x, device_font_size, scale_factor)?;
+        let out = visit(origin_y, &placed.sprites, placed.single_page());
+        if let Some(entry) = self.shapes.get_mut(&hash)
+            && entry.matches(&request)
+        {
+            entry.placed = Some(placed);
+        }
+        Ok(Some(out))
+    }
+
     /// Shapes `request`, or returns the result kept from an earlier frame. `None`
     /// when the text draws no ink.
     pub fn shape(
@@ -502,11 +357,7 @@ impl TextGlyphCache {
             return Ok(None);
         }
 
-        self.measurer.sync_font_snapshot();
-        self.invalidate_for_font_generation_change();
-        if let Some(error) = self.measurer.font_error.as_ref() {
-            return Err(font_io_text_error(error));
-        }
+        self.sync_fonts_for_frame()?;
 
         let hash = shape_hash(&request);
         if let Some(entry) = self.shapes.get_mut(&hash)
@@ -516,6 +367,14 @@ impl TextGlyphCache {
             return Ok(entry.text.clone());
         }
 
+        self.shape_miss(hash, request)
+    }
+
+    fn shape_miss(
+        &mut self,
+        hash: u64,
+        request: TextRequest<'_>,
+    ) -> Result<Option<Arc<ShapedText>>, TextError> {
         let prepared = self.measurer.prepare_fonts(request.font_family);
         self.invalidate_for_font_generation_change();
         prepared?;
@@ -545,14 +404,15 @@ impl TextGlyphCache {
         let replaced = self.shapes.insert(
             hash,
             ShapedEntry {
-                content: request.content.to_string(),
+                content: Box::from(request.content),
                 font_size: request.font_size,
                 font_weight: request.font_weight,
-                font_family: request.font_family.map(str::to_string),
+                font_family: request.font_family.map(Box::from),
                 line_height: request.line_height,
                 direction: request.direction,
-                font_features: request.font_features.to_vec(),
+                font_features: Box::from(request.font_features),
                 text: text.clone(),
+                placed: None,
                 last_used: self.frame,
             },
         );
@@ -780,6 +640,24 @@ impl Default for TextGlyphCache {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[inline]
+fn text_origins(shaped: &ShapedText, bounds: &Bounds, align: TextAlign) -> (f32, f32) {
+    let ink = shaped.metrics.ink_bounds;
+    let mut x = bounds.x();
+    match align {
+        TextAlign::Left => {}
+        TextAlign::Center => {
+            x += (bounds.width() - ink.width()) * 0.5;
+        }
+        TextAlign::Right => {
+            x += bounds.width() - ink.width();
+        }
+    }
+    let font_height = shaped.ascent - shaped.descent;
+    let line_top = bounds.y() + (bounds.height() - font_height) * 0.5;
+    (x - ink.x(), line_top)
 }
 
 mod color;

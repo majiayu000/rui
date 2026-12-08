@@ -3,29 +3,45 @@
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Range};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
-/// A range of a reference-counted string, or a `String` not shared yet.
+/// Maximum UTF-8 bytes stored inline inside [`SharedStr`] without growing its
+/// 40-byte stack footprint (`Arc<str>` + `Range<usize>` + discriminant).
+const INLINE_CAP: usize = 38;
+
+/// A range of a reference-counted string, a short inline string, or a `String`
+/// not shared yet.
 ///
-/// Once shared, cloning or slicing one never copies the text, so an element can
-/// paint the same text, or pieces of it, every frame without allocating. Text
-/// made from a `String` keeps it until [`Self::share`] is first called, so an
-/// element that is never painted costs no copy.
+/// Once shared (or inline), cloning never copies heap text, so an element can
+/// paint the same text every frame without allocating.
 #[derive(Clone)]
 pub struct SharedStr(Repr);
 
 #[derive(Clone)]
 enum Repr {
     Shared { text: Arc<str>, range: Range<usize> },
+    Inline { len: u8, bytes: [u8; INLINE_CAP] },
     Owned(String),
 }
-
-static EMPTY: LazyLock<Arc<str>> = LazyLock::new(|| Arc::from(""));
 
 impl SharedStr {
     pub fn new(text: Arc<str>) -> Self {
         let range = 0..text.len();
         Self(Repr::Shared { text, range })
+    }
+
+    #[inline]
+    fn try_inline(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        if bytes.len() > INLINE_CAP {
+            return None;
+        }
+        let mut buf = [0u8; INLINE_CAP];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Some(Self(Repr::Inline {
+            len: bytes.len() as u8,
+            bytes: buf,
+        }))
     }
 
     /// `range` of `text`. Panics when it is out of bounds or not on a char
@@ -39,7 +55,8 @@ impl SharedStr {
     }
 
     /// A clone that shares the text, moving it into an `Arc` first if it is
-    /// still an owned `String`. Later clones then copy nothing.
+    /// still an owned `String`. Inline strings copy directly without heap work.
+    #[inline]
     pub fn share(&mut self) -> Self {
         if let Repr::Owned(text) = &mut self.0 {
             *self = Self::new(Arc::from(std::mem::take(text)));
@@ -50,8 +67,13 @@ impl SharedStr {
     /// `range` of this text, relative to its start.
     pub fn sub(&mut self, range: Range<usize>) -> Self {
         let _ = &self.as_str()[range.clone()];
+        if let Repr::Inline { len, bytes } = &self.0 {
+            // SAFETY: `bytes[..len]` came from a valid `&str`.
+            let s = unsafe { std::str::from_utf8_unchecked(&bytes[..*len as usize]) };
+            *self = Self::new(Arc::from(s));
+        }
         let Self(Repr::Shared { text, range: own }) = self.share() else {
-            unreachable!("share leaves the text shared");
+            unreachable!("share leaves non-inline text shared");
         };
         Self(Repr::Shared {
             text,
@@ -63,21 +85,30 @@ impl SharedStr {
     pub(crate) fn shared_range(&self) -> Option<Range<usize>> {
         match &self.0 {
             Repr::Shared { range, .. } => Some(range.clone()),
-            Repr::Owned(_) => None,
+            Repr::Inline { .. } | Repr::Owned(_) => None,
         }
     }
 
+    #[inline]
     pub fn as_str(&self) -> &str {
         match &self.0 {
             Repr::Shared { text, range } => &text[range.clone()],
+            Repr::Inline { len, bytes } => {
+                // SAFETY: `Inline` is only constructed from valid UTF-8 `&str`/`char`.
+                unsafe { std::str::from_utf8_unchecked(&bytes[..*len as usize]) }
+            }
             Repr::Owned(text) => text,
         }
     }
 }
 
 impl Default for SharedStr {
+    #[inline]
     fn default() -> Self {
-        Self::new(Arc::clone(&EMPTY))
+        Self(Repr::Inline {
+            len: 0,
+            bytes: [0u8; INLINE_CAP],
+        })
     }
 }
 
@@ -158,20 +189,25 @@ impl From<String> for SharedStr {
 }
 
 impl From<&String> for SharedStr {
+    #[inline]
     fn from(text: &String) -> Self {
-        Self(Repr::Owned(text.clone()))
+        Self::from(text.as_str())
     }
 }
 
 impl From<&str> for SharedStr {
+    #[inline]
     fn from(text: &str) -> Self {
-        Self(Repr::Owned(text.to_string()))
+        Self::try_inline(text).unwrap_or_else(|| Self(Repr::Owned(text.to_string())))
     }
 }
 
 impl From<char> for SharedStr {
+    #[inline]
     fn from(c: char) -> Self {
-        Self(Repr::Owned(c.to_string()))
+        let mut buf = [0u8; 4];
+        let s = c.encode_utf8(&mut buf);
+        Self::try_inline(s).expect("a single UTF-8 char always fits inline")
     }
 }
 
@@ -179,7 +215,7 @@ impl From<SharedStr> for String {
     fn from(text: SharedStr) -> Self {
         match text.0 {
             Repr::Owned(text) => text,
-            Repr::Shared { .. } => text.as_str().to_string(),
+            Repr::Inline { .. } | Repr::Shared { .. } => text.as_str().to_string(),
         }
     }
 }

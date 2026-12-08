@@ -2,7 +2,7 @@
 //! atlas sprite at its pen position, without shaping.
 
 use super::build::bounds_rect;
-use super::frame::{ItemKind, Pages};
+use super::frame::{ItemKind, ItemPage};
 use super::*;
 use crate::core::color::Rgba;
 use crate::core::geometry::Point;
@@ -46,9 +46,9 @@ impl<T: Clone> FramePlanner<T> {
         };
         let rect = bounds_rect(gpu.bounds);
         let (kind, pages) = if sprite.color {
-            (KIND_COLOR_GLYPH, Pages::color(sprite.page))
+            (KIND_COLOR_GLYPH, ItemPage::color(sprite.page))
         } else {
-            (KIND_GLYPH, Pages::coverage(sprite.page))
+            (KIND_GLYPH, ItemPage::coverage(sprite.page))
         };
         let inside = frame.clip_bounds[clip as usize]
             .is_none_or(|bounds| simple::inside(&bounds, simple::flipped(rect)));

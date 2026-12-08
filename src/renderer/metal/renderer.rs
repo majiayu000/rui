@@ -6,7 +6,9 @@ use super::glyph::GlyphPages;
 use super::retained::{RetainedPipelines, RetainedTarget};
 use super::shader_cache::ShaderLibrary;
 use crate::core::geometry::{Bounds, Size};
-use crate::renderer::plan::{Draw, FrameData, FramePlanner, ScissorRect, clear_linear};
+use crate::renderer::plan::{
+    Draw, FrameData, FramePlanner, MAX_COVERAGE_PAGES, ScissorRect, clear_linear,
+};
 use crate::renderer::{
     Renderer, RendererDeviceDiagnostics, RendererDiagnostics, RendererError,
     RendererPrimitiveSupport, RendererResourceError, RendererResourceKind, RendererResourceLimits,
@@ -309,7 +311,7 @@ impl MetalRenderer {
             offscreen_target: None,
             glyph_pages: GlyphPages::coverage(),
             color_pages: GlyphPages::color(),
-            frame: FrameData::default(),
+            frame: FrameData::with_max_coverage_pages(MAX_COVERAGE_PAGES as u8),
             instances: InstancePool::default(),
             frames_in_flight: Vec::new(),
             frame_stats: MetalFrameStats::default(),

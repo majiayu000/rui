@@ -97,7 +97,16 @@ impl<K, V> FrameLru<K, V> {
         Some(&mut slot.value)
     }
 
+    #[cfg(test)]
     pub(super) fn remove(&mut self, hash: u64, matches: impl Fn(&K) -> bool) -> Option<V> {
+        self.remove_entry(hash, matches).map(|(_, value)| value)
+    }
+
+    pub(super) fn remove_entry(
+        &mut self,
+        hash: u64,
+        matches: impl Fn(&K) -> bool,
+    ) -> Option<(K, V)> {
         if !self
             .entries
             .get(&hash)
@@ -107,7 +116,7 @@ impl<K, V> FrameLru<K, V> {
         }
         let slot = self.entries.remove(&hash)?;
         self.bytes -= slot.bytes;
-        Some(slot.value)
+        Some((slot.key, slot.value))
     }
 
     /// Keep `value`, replacing whatever had the same hash. A value bigger than

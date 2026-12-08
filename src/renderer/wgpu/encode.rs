@@ -171,7 +171,7 @@ impl WgpuRenderer {
         });
         for draw in &frame.plan.draws {
             if let Draw::Sprites { pages, .. } = *draw {
-                self.page_group(pages.coverage, pages.color)?;
+                self.page_group(pages.first_coverage(), pages.color)?;
             }
         }
 
@@ -253,7 +253,7 @@ impl WgpuRenderer {
                         }
                         pass.set_bind_group(
                             1,
-                            &self.page_groups[&(pages.coverage, pages.color)],
+                            &self.page_groups[&(pages.first_coverage(), pages.color)],
                             &[],
                         );
                         pass.draw(0..6, start..start + instances);

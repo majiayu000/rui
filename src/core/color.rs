@@ -2,6 +2,16 @@
 
 use bytemuck::{Pod, Zeroable};
 
+const U8_TO_F32: [f32; 256] = {
+    let mut table = [0.0f32; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = (i as f32) / 255.0;
+        i += 1;
+    }
+    table
+};
+
 /// RGBA color (sRGB encoded, 0.0-1.0 range; the renderer blends in linear light)
 #[derive(Debug, Clone, Copy, PartialEq, Default, Pod, Zeroable)]
 #[repr(C)]
@@ -29,32 +39,34 @@ impl Rgba {
     }
 
     /// Create from hex value (0xRRGGBB or 0xRRGGBBAA)
+    #[inline]
     pub fn from_hex(hex: u32) -> Self {
         if hex > 0xFFFFFF {
             // Has alpha
             Self::new(
-                ((hex >> 24) & 0xFF) as f32 / 255.0,
-                ((hex >> 16) & 0xFF) as f32 / 255.0,
-                ((hex >> 8) & 0xFF) as f32 / 255.0,
-                (hex & 0xFF) as f32 / 255.0,
+                U8_TO_F32[((hex >> 24) & 0xFF) as usize],
+                U8_TO_F32[((hex >> 16) & 0xFF) as usize],
+                U8_TO_F32[((hex >> 8) & 0xFF) as usize],
+                U8_TO_F32[(hex & 0xFF) as usize],
             )
         } else {
             Self::new(
-                ((hex >> 16) & 0xFF) as f32 / 255.0,
-                ((hex >> 8) & 0xFF) as f32 / 255.0,
-                (hex & 0xFF) as f32 / 255.0,
+                U8_TO_F32[((hex >> 16) & 0xFF) as usize],
+                U8_TO_F32[((hex >> 8) & 0xFF) as usize],
+                U8_TO_F32[(hex & 0xFF) as usize],
                 1.0,
             )
         }
     }
 
     /// Create from u8 values (0-255)
+    #[inline]
     pub fn from_u8(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self::new(
-            r as f32 / 255.0,
-            g as f32 / 255.0,
-            b as f32 / 255.0,
-            a as f32 / 255.0,
+            U8_TO_F32[r as usize],
+            U8_TO_F32[g as usize],
+            U8_TO_F32[b as usize],
+            U8_TO_F32[a as usize],
         )
     }
 
