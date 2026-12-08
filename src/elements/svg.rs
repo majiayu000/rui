@@ -291,16 +291,29 @@ impl Element for Svg {
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
         let mut style = style_to_taffy(&self.style);
-        // At the viewBox size unless sized.
-        if let Ok(parsed) = &self.parsed
-            && self.style.width.is_none()
-            && self.style.height.is_none()
-        {
-            let [_, _, width, height] = parsed.document.view_box;
-            style.size = taffy::Size {
-                width: Dimension::Length(width),
-                height: Dimension::Length(height),
-            };
+        // At the viewBox size unless sized; preserve aspect ratio on single-axis sizing.
+        match &self.parsed {
+            Ok(parsed) => {
+                let [_, _, width, height] = parsed.document.view_box;
+                if self.style.width.is_none() && self.style.height.is_none() {
+                    style.size = taffy::Size {
+                        width: Dimension::Length(width),
+                        height: Dimension::Length(height),
+                    };
+                } else if (self.style.width.is_none() ^ self.style.height.is_none())
+                    && width > 0.0
+                    && height > 0.0
+                {
+                    style.aspect_ratio = Some(width / height);
+                }
+            }
+            Err(_) if self.style.width.is_none() && self.style.height.is_none() => {
+                style.size = taffy::Size {
+                    width: Dimension::Length(24.0),
+                    height: Dimension::Length(24.0),
+                };
+            }
+            Err(_) => {}
         }
         cx.new_leaf(style)
             .expect("Failed to create svg layout node")
@@ -329,6 +342,9 @@ impl Element for Svg {
 }
 
 fn paint_error(cx: &mut PaintContext, bounds: Bounds, message: &str) {
+    if bounds.is_empty() {
+        return;
+    }
     cx.paint(Primitive::Quad {
         bounds,
         background: Color::hex(0xfee2e2).to_rgba(),
@@ -336,18 +352,26 @@ fn paint_error(cx: &mut PaintContext, bounds: Bounds, message: &str) {
         border_widths: Edges::all(1.0),
         corner_radii: Default::default(),
     });
+    let compact = bounds.width() < 48.0;
+    let display_text = if compact { "!" } else { message };
+    cx.scene.push_layer(bounds);
     cx.paint(Primitive::Text {
         bounds,
-        content: message.to_string().into(),
+        content: display_text.to_string().into(),
         color: Color::hex(0xb91c1c).to_rgba(),
         font_size: 11.0,
         font_weight: 400,
         font_family: None,
         font_features: Default::default(),
         line_height: 1.2,
-        align: TextAlign::Left,
+        align: if compact {
+            TextAlign::Center
+        } else {
+            TextAlign::Left
+        },
         direction: BaseDirection::Auto,
     });
+    cx.scene.pop_layer();
 }
 
 #[cfg(test)]
