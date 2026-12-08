@@ -7,7 +7,7 @@ use crate::core::geometry::{Bounds, Size};
 use crate::core::presenter::Presenter;
 use crate::elements::Element;
 use crate::elements::element::{
-    LayoutContext, LayoutNodes, PaintContext, reconcile, refresh_views,
+    DirtyViews, LayoutContext, LayoutNodes, PaintContext, reconcile, refresh_views,
 };
 use crate::renderer::RendererDiagnostics;
 use crate::renderer::Scene;
@@ -72,8 +72,20 @@ impl FramePipeline {
         E: Element,
         F: FnMut(&mut AppContext) -> E,
     {
+        let _ = Self::rebuild_if_needed_changed(context, root, build_root);
+    }
+
+    pub(crate) fn rebuild_if_needed_changed<E, F>(
+        context: &mut AppContext,
+        root: &mut E,
+        build_root: &mut F,
+    ) -> bool
+    where
+        E: Element,
+        F: FnMut(&mut AppContext) -> E,
+    {
         if !context.frame.needs_rebuild && context.frame.pending_updates.is_empty() {
-            return;
+            return false;
         }
         context.frame.needs_rebuild = false;
         // What the notified views' listeners change is notified before this
@@ -93,26 +105,30 @@ impl FramePipeline {
                 }
             }
         }
+        let mut changed = false;
         if full {
             let mut next = Self::build_recording_reads(context, build_root);
             // Unchanged parts of the previous tree are kept, with their layout
             // and paint; see `reconcile`.
             if !reconcile(&mut next, root) {
                 *root = next;
+                changed = true;
             }
             // The root's listeners ran in that build; the views that read what
             // they changed render below. The root may have read it first, so
             // its own reads stay pending for the next frame.
             let root_reads = &context.frame.root_reads;
-            let changed: Vec<EntityId> = context.frame.pending_updates.iter().copied().collect();
-            for entity in changed {
+            let changed_entities: Vec<EntityId> =
+                context.frame.pending_updates.iter().copied().collect();
+            for entity in changed_entities {
                 dirty.extend(context.views_reading(entity));
                 if !root_reads.contains(&entity) {
                     context.frame.pending_updates.remove(&entity);
                 }
             }
         }
-        Self::render_views(root, context, &dirty);
+        changed |= Self::render_views(root, context, &dirty);
+        changed
     }
 
     /// Build a window's first tree and render the views it places, as a full
@@ -147,12 +163,18 @@ impl FramePipeline {
 
     /// Render the views new to `root` and the ones in `dirty`, then release
     /// the views no tree places any more.
-    fn render_views<E: Element>(root: &mut E, context: &mut AppContext, dirty: &HashSet<EntityId>) {
-        refresh_views(root, context, dirty);
+    fn render_views<E: Element>(
+        root: &mut E,
+        context: &mut AppContext,
+        dirty: &HashSet<EntityId>,
+    ) -> bool {
+        let dirty_views = DirtyViews::from_set(dirty);
+        let changed = refresh_views(root, context, &dirty_views);
         context.release_unplaced_views();
         // Notifications this frame handled no longer ask for another.
         let frame = &mut context.frame;
         frame.needs_rebuild = frame.explicit_rebuild || !frame.pending_updates.is_empty();
+        changed
     }
 
     pub fn paint_root<E>(
@@ -192,6 +214,7 @@ impl FramePipeline {
         E: Element,
     {
         scene.clear();
+        scene.set_painted_focused(focused);
         let mut paint_cx =
             PaintContext::for_root(scene, bounds, taffy, viewport).with_focus(focused);
         root.paint(&mut paint_cx);
@@ -201,11 +224,15 @@ impl FramePipeline {
         }
     }
 
+    pub(crate) fn verify_replay_enabled() -> bool {
+        verify_replay()
+    }
+
     /// Paint `root` again without replaying anything and panic, naming the first
     /// difference, unless it matches `scene`. Run by [`Self::paint_root`] when
     /// `RUI_VERIFY_REPLAY=1`. With a `viewport`, only primitives that can be
     /// seen in it are compared, since unseen subtrees may not have been painted.
-    fn verify_replayed_scene<E>(
+    pub(crate) fn verify_replayed_scene<E>(
         root: &mut E,
         taffy: &TaffyTree<ElementId>,
         scene: &Scene,
@@ -223,11 +250,42 @@ impl FramePipeline {
         );
         repainted.finish();
         let seen = |primitives: &[crate::renderer::Primitive]| {
-            primitives
-                .iter()
-                .filter(|primitive| viewport.is_none_or(|viewport| primitive.may_touch(&viewport)))
-                .cloned()
-                .collect::<Vec<_>>()
+            let mut clips: Vec<Bounds> = Vec::new();
+            let mut out = Vec::with_capacity(primitives.len());
+            for primitive in primitives {
+                match primitive {
+                    crate::renderer::Primitive::PushClip { bounds, .. } => {
+                        let next = match clips.last() {
+                            Some(active) => active
+                                .intersection(bounds)
+                                .unwrap_or_else(|| Bounds::from_xywh(0.0, 0.0, 0.0, 0.0)),
+                            None => *bounds,
+                        };
+                        clips.push(next);
+                        out.push(primitive.clone());
+                    }
+                    crate::renderer::Primitive::PopClip => {
+                        clips.pop();
+                        out.push(primitive.clone());
+                    }
+                    _ => {
+                        let visible = match (viewport, clips.last()) {
+                            (Some(vp), Some(clip)) => vp.intersection(clip),
+                            (Some(vp), None) => Some(vp),
+                            (None, Some(clip)) => Some(*clip),
+                            (None, None) => None,
+                        };
+                        let keep = match visible {
+                            Some(visible) => !visible.is_empty() && primitive.may_touch(&visible),
+                            None => viewport.is_none() && clips.is_empty(),
+                        };
+                        if keep {
+                            out.push(primitive.clone());
+                        }
+                    }
+                }
+            }
+            out
         };
         let (replayed, repainted) = (seen(scene.primitives()), seen(repainted.primitives()));
         let differs = |index: usize| {
@@ -510,252 +568,6 @@ impl FramePipeline {
     }
 }
 
+
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::Presenter;
-    use crate::elements::div;
-    use crate::elements::text::text;
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    fn run_recording_frame(
-        idle_policy: IdlePolicy,
-        prepare: impl FnOnce(&mut AppContext),
-        presentation: FramePresentation,
-    ) -> (Option<FrameOutcome>, Vec<&'static str>, AppContext, bool) {
-        let viewport_size = Size::new(120.0, 80.0);
-        let mut context = AppContext::new();
-        context.set_viewport_size(viewport_size);
-        prepare(&mut context);
-
-        let mut build_root = |_: &mut AppContext| {
-            div()
-                .w(120.0)
-                .h(80.0)
-                .bg(crate::core::Color::rgb(0.1, 0.2, 0.3))
-        };
-        let root = build_root(&mut context);
-        let mut presenter = Presenter::with_root(viewport_size, root);
-        let log = Rc::new(RefCell::new(Vec::new()));
-
-        let dispatch_log = Rc::clone(&log);
-        let present_log = Rc::clone(&log);
-        let outcome = match FramePipeline::run_frame(
-            &mut context,
-            &mut presenter,
-            &mut build_root,
-            viewport_size,
-            idle_policy,
-            move |presenter, _| {
-                // Layout ran already, so dispatch sees this frame's bounds.
-                assert_eq!(presenter.root_bounds().width(), 120.0);
-                dispatch_log.borrow_mut().push("dispatch");
-                Ok(())
-            },
-            move |presenter, _| {
-                // Paint ran already, so present sees a populated scene.
-                assert!(!presenter.scene().primitives().is_empty());
-                present_log.borrow_mut().push("present");
-                Ok(presentation)
-            },
-        ) {
-            Ok(outcome) => outcome,
-            Err(err) => panic!("frame failed: {err}"),
-        };
-
-        let stages = log.borrow().clone();
-        let recorded = presenter.last_frame().is_some();
-        (outcome, stages, context, recorded)
-    }
-
-    #[test]
-    fn frame_stage_order_places_dispatch_between_layout_and_paint() {
-        let order = FrameStage::ORDER;
-        let index = |stage: FrameStage| match order.iter().position(|candidate| *candidate == stage)
-        {
-            Some(index) => index,
-            None => panic!("{stage:?} is missing from the canonical frame order"),
-        };
-
-        assert!(index(FrameStage::Prepare) < index(FrameStage::Rebuild));
-        assert!(index(FrameStage::Rebuild) < index(FrameStage::Layout));
-        assert!(index(FrameStage::Layout) < index(FrameStage::DispatchEvents));
-        assert!(index(FrameStage::DispatchEvents) < index(FrameStage::Paint));
-        assert!(index(FrameStage::Paint) < index(FrameStage::Present));
-        assert!(index(FrameStage::Present) < index(FrameStage::Finish));
-    }
-
-    #[test]
-    fn run_frame_executes_the_runner_supplied_stages_in_order() {
-        let (outcome, stages, _, _) = run_recording_frame(
-            IdlePolicy::AlwaysDraw,
-            |_| {},
-            FramePresentation::Presented(None),
-        );
-
-        assert!(outcome.is_some(), "AlwaysDraw must produce a frame");
-        assert_eq!(stages, ["dispatch", "present"]);
-    }
-
-    #[test]
-    fn always_draw_runs_a_frame_even_when_nothing_is_dirty() {
-        let (outcome, stages, context, _) = run_recording_frame(
-            IdlePolicy::AlwaysDraw,
-            |context| {
-                context.frame.dirty = false;
-                context.frame.needs_rebuild = false;
-            },
-            FramePresentation::Presented(None),
-        );
-
-        assert!(outcome.is_some());
-        assert_eq!(stages, ["dispatch", "present"]);
-        assert!(!context.has_frame_work());
-    }
-
-    #[test]
-    fn skip_when_idle_stops_after_prepare_without_dispatching_or_presenting() {
-        let (outcome, stages, _, _) = run_recording_frame(
-            IdlePolicy::SkipWhenIdle,
-            |context| {
-                context.frame.dirty = false;
-                context.frame.needs_rebuild = false;
-            },
-            FramePresentation::Presented(None),
-        );
-
-        assert!(outcome.is_none(), "an idle frame must be skipped");
-        assert!(
-            stages.is_empty(),
-            "a skipped frame must not dispatch or present"
-        );
-    }
-
-    #[test]
-    fn skip_when_idle_still_runs_a_frame_that_has_work() {
-        let (outcome, stages, _, _) = run_recording_frame(
-            IdlePolicy::SkipWhenIdle,
-            |context| context.request_redraw(),
-            FramePresentation::Presented(None),
-        );
-
-        assert!(outcome.is_some());
-        assert_eq!(stages, ["dispatch", "present"]);
-    }
-
-    #[test]
-    fn a_completed_frame_clears_the_redraw_request() {
-        let (_, _, context, _) = run_recording_frame(
-            IdlePolicy::AlwaysDraw,
-            |context| context.request_redraw(),
-            FramePresentation::Presented(None),
-        );
-
-        assert!(
-            !context.has_frame_work(),
-            "the Finish stage should close out the redraw request"
-        );
-    }
-
-    #[test]
-    fn deferred_presentation_does_not_record_a_presented_frame() {
-        let (outcome, _, _, recorded) =
-            run_recording_frame(IdlePolicy::AlwaysDraw, |_| {}, FramePresentation::Deferred);
-
-        match outcome {
-            Some(outcome) => assert!(!outcome.presented),
-            None => panic!("AlwaysDraw must produce a frame outcome"),
-        }
-        assert!(!recorded);
-    }
-
-    #[test]
-    fn text_metrics_survive_across_frames() {
-        let viewport_size = Size::new(320.0, 240.0);
-        let mut taffy = TaffyTree::<ElementId>::new();
-        let mut text_measurer = TextMeasureCache::new();
-        if !text_measurer.has_fonts() {
-            let mut root = div().child(text("fontless layout must fail explicitly"));
-            assert!(
-                FramePipeline::layout_root_with_text_measurer(
-                    &mut root,
-                    &mut taffy,
-                    &mut text_measurer,
-                    viewport_size,
-                )
-                .is_err(),
-                "a fontless environment must not report a successful text layout"
-            );
-            return;
-        }
-        let mut root = div().child(text("metrics survive the frame boundary"));
-
-        match FramePipeline::layout_root_with_text_measurer(
-            &mut root,
-            &mut taffy,
-            &mut text_measurer,
-            viewport_size,
-        ) {
-            Ok(_) => {}
-            Err(err) => panic!("first frame layout failed: {err}"),
-        }
-        let after_first_frame = text_measurer.cached_metrics_len();
-        assert!(
-            after_first_frame > 0,
-            "the first frame should populate the metrics cache"
-        );
-
-        let hits_before_second_frame = text_measurer.metric_hits();
-        match FramePipeline::layout_root_with_text_measurer(
-            &mut root,
-            &mut taffy,
-            &mut text_measurer,
-            viewport_size,
-        ) {
-            Ok(_) => {}
-            Err(err) => panic!("second frame layout failed: {err}"),
-        }
-        assert_eq!(
-            text_measurer.cached_metrics_len(),
-            after_first_frame,
-            "the second frame should hit the entries written by the first"
-        );
-        assert!(
-            text_measurer.metric_hits() > hits_before_second_frame,
-            "the second frame must hit metrics written by the first"
-        );
-    }
-
-    #[test]
-    fn a_fresh_measurer_starts_without_cached_metrics() {
-        let text_measurer = TextMeasureCache::new();
-        assert_eq!(text_measurer.cached_metrics_len(), 0);
-    }
-
-    #[test]
-    fn pre_cache_pipeline_and_presenter_signatures_remain_source_compatible() {
-        let viewport_size = Size::new(64.0, 32.0);
-        let mut root = div();
-        let mut taffy = TaffyTree::<ElementId>::new();
-        assert!(FramePipeline::layout_root(&mut root, &mut taffy, viewport_size).is_ok());
-
-        let mut context = AppContext::new();
-        let mut scene = Scene::new();
-        let mut build_root = |_context: &mut AppContext| div();
-        assert!(
-            FramePipeline::build_frame(
-                &mut context,
-                &mut root,
-                &mut build_root,
-                &mut taffy,
-                &mut scene,
-                viewport_size,
-            )
-            .is_ok()
-        );
-
-        let mut presenter = Presenter::new(viewport_size);
-        let (_taffy, _scene) = presenter.frame_surfaces_mut();
-    }
-}
+mod tests;

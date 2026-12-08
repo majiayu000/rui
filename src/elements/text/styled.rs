@@ -5,13 +5,13 @@ use crate::core::accessibility::{
     AccessibilityContext, AccessibilityError, AccessibilityNode, AccessibilityRole,
 };
 use crate::core::color::Color;
-use crate::core::event::Cursor;
+use crate::core::event::{Cursor, MouseButton};
 use crate::core::geometry::{Bounds, Edges, Point};
 use crate::core::style::{Corners, Style};
 use crate::core::{ElementId, SharedStr};
 use crate::elements::element::{
     Capabilities, Element, EventContext, LayoutContext, PaintContext, PointerEvent, StableId,
-    PointerEventKind, RichLines, RichWrapRequest, style_to_taffy,
+    PointerEventKind, RichLines, RichWrapRequest,
 };
 use crate::elements::selection::{LeafFont, LeafLayout, SelectableLeaf};
 use crate::elements::{SelectionScope, selection_scope};
@@ -185,18 +185,18 @@ pub struct StyledText {
     /// The id of its accessibility node, read as static text; `None` once
     /// [`StyledText::accessibility_hidden`] leaves it out.
     accessible: Option<StableId>,
-    style: Style,
     /// Every span as bytes of `content`, in order, covering it.
     spans: Vec<TextSpan>,
     content: Arc<str>,
     align: TextAlign,
     max_lines: Option<usize>,
     on_link: Option<LinkHandler>,
+    pressed_link: Option<Arc<str>>,
     /// The style the spans refine, set in layout.
     inherited: TextStyle,
     /// Each span's font family, resolved in layout.
     families: Vec<Option<Arc<str>>>,
-    lines: RichLines,
+    lines: Option<RichLines>,
     layout_node: Option<NodeId>,
 }
 
@@ -272,15 +272,15 @@ impl StyledText {
         Self {
             id: None,
             accessible: Some(StableId::new()),
-            style: Style::new(),
             spans,
             content,
             align: TextAlign::Left,
             max_lines: None,
             on_link: None,
+            pressed_link: None,
             inherited: TextStyle::default(),
             families: Vec::new(),
-            lines: RichLines::default(),
+            lines: None,
             layout_node: None,
         }
     }
@@ -370,7 +370,7 @@ impl StyledText {
         bounds: Bounds,
         clip: Option<Bounds>,
     ) -> Option<SelectableLeaf> {
-        let lines = self.lines.borrow().clone()?;
+        let lines = self.lines.as_ref()?.borrow().clone()?;
         if self.content.is_empty() {
             return None;
         }
@@ -417,7 +417,7 @@ impl StyledText {
     /// The link under `point`, in window coordinates, in a paragraph laid out
     /// at `bounds`.
     fn link_at(&self, bounds: Bounds, point: Point) -> Option<Arc<str>> {
-        let lines = self.lines.borrow();
+        let lines = self.lines.as_ref()?.borrow();
         let wrapped = lines.as_ref()?;
         let mut hit = None;
         self.for_each_piece(wrapped, bounds, |piece, x, y| {
@@ -478,14 +478,25 @@ impl Element for StyledText {
     }
 
     fn style(&self) -> &Style {
-        &self.style
+        Style::new_ref()
     }
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            pure: true,
+            pure: self.on_link.is_none(),
             pointer_inert: self.on_link.is_none(),
         }
+    }
+
+    fn needs_pointer_cleanup(&self) -> bool {
+        self.pressed_link.is_some()
+    }
+
+    fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
+        if matches!(event, crate::core::event::Event::Blur(_)) {
+            self.pressed_link = None;
+        }
+        false
     }
 
     /// Kept when every span sets the same text and style properties. What
@@ -499,9 +510,8 @@ impl Element for StyledText {
         self.on_link.is_none()
             && previous.on_link.is_none()
             && self.id == previous.id
+            && (Arc::ptr_eq(&self.content, &previous.content) || self.content == previous.content)
             && self.spans == previous.spans
-            && self.content == previous.content
-            && self.style == previous.style
             && self.align == previous.align
             && self.max_lines == previous.max_lines
             && self.accessible.is_some() == previous.accessible.is_some()
@@ -527,10 +537,9 @@ impl Element for StyledText {
                 }
             })
             .collect();
-        let request = RichWrapRequest {
-            content: Arc::clone(&self.content),
-            spans: self
-                .spans
+        let request = RichWrapRequest::new(
+            Arc::clone(&self.content),
+            self.spans
                 .iter()
                 .zip(&self.families)
                 .map(|(span, family)| {
@@ -547,10 +556,10 @@ impl Element for StyledText {
                     }
                 })
                 .collect(),
-            max_lines: self.max_lines,
-        };
-        let node =
-            match cx.new_rich_text_leaf(style_to_taffy(&self.style), request, self.lines.clone()) {
+            self.max_lines,
+        );
+        let lines = self.lines.get_or_insert_with(RichLines::default);
+        let node = match cx.new_rich_text_leaf_style(Style::new_ref(), request, lines.clone()) {
                 Ok(node) => node,
                 Err(err) => panic!("failed to create styled text layout node: {:?}", err),
             };
@@ -585,7 +594,10 @@ impl Element for StyledText {
             return;
         }
         let bounds = cx.bounds();
-        let lines = self.lines.borrow();
+        let Some(lines) = self.lines.as_ref() else {
+            panic!("styled text painted without LayoutContext::compute_layout measuring it");
+        };
+        let lines = lines.borrow();
         let Some(wrapped) = lines.as_ref() else {
             panic!("styled text painted without LayoutContext::compute_layout measuring it");
         };
@@ -671,21 +683,42 @@ impl Element for StyledText {
         let Some(handler) = self.on_link.clone() else {
             return false;
         };
-        if !cx.contains_pointer(event.position) {
-            return false;
-        }
-        let Some(link) = self.link_at(cx.bounds(), event.position) else {
-            return false;
-        };
+        let inside = cx.contains_pointer(event.position);
+        let link = inside
+            .then(|| self.link_at(cx.bounds(), event.position))
+            .flatten();
         match event.kind {
             PointerEventKind::Move => {
-                cx.set_cursor(Cursor::Pointer);
+                if link.is_some() {
+                    cx.set_cursor(Cursor::Pointer);
+                }
                 false
             }
-            PointerEventKind::Down => true,
+            PointerEventKind::Down => {
+                if !matches!(event.button, None | Some(MouseButton::Left)) {
+                    return false;
+                }
+                if let Some(link) = link {
+                    self.pressed_link = Some(link);
+                    true
+                } else {
+                    self.pressed_link = None;
+                    false
+                }
+            }
             PointerEventKind::Up => {
-                handler(&link);
-                true
+                if !matches!(event.button, None | Some(MouseButton::Left)) {
+                    return false;
+                }
+                let pressed = self.pressed_link.take();
+                if let Some(pressed) = pressed {
+                    if !cx.is_dragging() && link.as_deref() == Some(pressed.as_ref()) {
+                        handler(&pressed);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
         }
     }

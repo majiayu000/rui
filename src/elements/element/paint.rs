@@ -10,13 +10,13 @@ pub struct PaintContext<'a> {
     pub(crate) bounds: Bounds,
     pub(crate) taffy: &'a TaffyTree<ElementId>,
     /// Replay unchanged subtrees from the previous frame and record this one.
-    pub(super) memo: bool,
+    pub(crate) memo: bool,
     /// This pass needs hit regions and overlay order. Pure drawing may be skipped.
     pub(crate) hit_collection: bool,
     /// Unrounded layout of the element being painted, with its origin summed
     /// from the root as taffy sums it when rounding. `None` when the bounds did
     /// not come from [`Self::child_bounds`].
-    pub(super) unrounded: Option<Unrounded>,
+    pub(crate) unrounded: Option<Unrounded>,
     /// The last [`Self::child_bounds`] result and its unrounded layout, which
     /// [`Self::with_bounds`] passes on when it is given those bounds.
     last_child: Cell<Option<(Bounds, Unrounded)>>,
@@ -27,7 +27,7 @@ pub struct PaintContext<'a> {
     window: Bounds,
     focused: Option<ElementId>,
     /// Collects every element painted, for the inspector. Only without replay.
-    pub(super) inspection: Option<&'a Inspection>,
+    pub(crate) inspection: Option<&'a Inspection>,
 }
 
 /// A node's layout before taffy rounds it.
@@ -35,10 +35,10 @@ pub struct PaintContext<'a> {
 /// Taffy rounds each size against the node's unrounded position from the root,
 /// so a subtree's rounded layout stays the same only when that position moves
 /// by whole pixels and the unrounded layout inside does not change.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) struct Unrounded {
-    pub(super) origin: Point,
-    pub(super) size: Size,
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(crate) struct Unrounded {
+    pub(crate) origin: Point,
+    pub(crate) size: Size,
 }
 
 impl<'a> PaintContext<'a> {
@@ -121,6 +121,11 @@ impl<'a> PaintContext<'a> {
         self.focused == Some(id)
     }
 
+    #[inline]
+    pub(crate) fn focused(&self) -> Option<ElementId> {
+        self.focused
+    }
+
     /// [`Self::without_replay`], telling `inspection` of every element painted.
     pub(crate) fn inspecting(
         scene: &'a mut Scene,
@@ -170,6 +175,37 @@ impl<'a> PaintContext<'a> {
         self.scene.register_accessibility_region(id, bounds);
     }
 
+    /// Paint `child` laid out at `node` in place without copying `PaintContext`
+    /// or bouncing through `last_child`.
+    #[inline]
+    pub(crate) fn paint_child(&mut self, node: NodeId, child: &mut AnyElement) {
+        let parent_bounds = self.bounds;
+        let parent_unrounded = self.unrounded;
+        if let Ok(layout) = self.taffy.layout(node) {
+            self.bounds = Bounds::from_xywh(
+                parent_bounds.x() + layout.location.x,
+                parent_bounds.y() + layout.location.y,
+                layout.size.width,
+                layout.size.height,
+            );
+            self.unrounded = parent_unrounded.map(|parent| {
+                let unrounded = self.taffy.unrounded_layout(node);
+                Unrounded {
+                    origin: Point::new(
+                        parent.origin.x + unrounded.location.x,
+                        parent.origin.y + unrounded.location.y,
+                    ),
+                    size: Size::new(unrounded.size.width, unrounded.size.height),
+                }
+            });
+        } else {
+            self.unrounded = None;
+        }
+        child.paint(self);
+        self.bounds = parent_bounds;
+        self.unrounded = parent_unrounded;
+    }
+
     /// Create a child paint context with new bounds
     pub fn with_bounds(&mut self, bounds: Bounds) -> PaintContext<'_> {
         let unrounded = match self.last_child.take() {
@@ -195,6 +231,16 @@ impl<'a> PaintContext<'a> {
     /// The window the tree is painted in.
     pub fn window(&self) -> Bounds {
         self.window
+    }
+
+    /// Current visible window area (viewport intersected with active clip), if any.
+    #[inline]
+    pub(crate) fn visible_window(&self) -> Option<Bounds> {
+        let viewport = self.viewport?;
+        match self.scene.current_clip() {
+            Some(clip) => clip.intersection(&viewport),
+            None => Some(viewport),
+        }
     }
 
     /// Paint `overlay` at `bounds` with `paint`: over the rest of the frame,

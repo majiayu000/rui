@@ -10,11 +10,11 @@ use crate::core::style::Style;
 use crate::core::text_editing::{TextInputCommand, TextInputEvent, TextInputSnapshot};
 use crate::core::view::{View, ViewPlacement};
 use crate::elements::element::{
-    AnyElement, Capabilities, Element, EventContext, LayoutContext, PaintContext, PointerEvent,
+    AnyElement, Capabilities, DirtyViews, Element, EventContext, LayoutContext, PaintContext,
+    PointerEvent,
 };
 use crate::renderer::text::TextMeasureCache;
 use std::any::Any;
-use std::collections::HashSet;
 use std::rc::Rc;
 use taffy::prelude::{NodeId, TaffyTree};
 
@@ -31,7 +31,6 @@ use taffy::prelude::{NodeId, TaffyTree};
 /// renders none of them. Once no window's tree places a view, it is released.
 pub struct ViewElement {
     view: EntityId,
-    style: Style,
     /// What the view last rendered; `None` until it renders here.
     content: Option<AnyElement>,
     /// Keeps the view alive while this element shows it.
@@ -42,7 +41,6 @@ pub struct ViewElement {
 pub fn view<V: View>(entity: Entity<V>) -> ViewElement {
     ViewElement {
         view: entity.id(),
-        style: Style::default(),
         content: None,
         placement: None,
     }
@@ -53,6 +51,14 @@ pub(crate) fn view_of(element: &dyn Element) -> Option<EntityId> {
     (element as &dyn Any)
         .downcast_ref::<ViewElement>()
         .map(|element| element.view)
+}
+
+/// The view `element` shows when it is a rendered [`ViewElement`] with no
+/// nested descendant views inside its content.
+pub(crate) fn single_rendered_view_of(element: &dyn Element) -> Option<EntityId> {
+    let view_elem = (element as &dyn Any).downcast_ref::<ViewElement>()?;
+    let content = view_elem.content.as_ref()?;
+    (!content.contains_views_flag()).then_some(view_elem.view)
 }
 
 impl ViewElement {
@@ -69,9 +75,9 @@ impl ViewElement {
 
     /// Render the view if it is in `dirty` or has not rendered here yet, then
     /// the views inside it. See [`crate::elements::element::refresh_views`].
-    pub(crate) fn refresh(&mut self, app: &mut AppContext, dirty: &HashSet<EntityId>) -> bool {
+    pub(crate) fn refresh(&mut self, app: &mut AppContext, dirty: &DirtyViews<'_>) -> bool {
         let mut changed = false;
-        if self.content.is_none() || dirty.contains(&self.view) {
+        if self.content.is_none() || dirty.contains(self.view) {
             if self.placement.is_none() {
                 self.placement = Some(app.place_view(self.view));
             }
@@ -88,13 +94,18 @@ impl ViewElement {
         }
         changed
     }
+    #[inline]
+    pub(crate) fn same_props_view(&self, previous: &Self) -> bool {
+        previous.view == self.view && previous.content.is_some()
+    }
 }
 
 impl Element for ViewElement {
     fn style(&self) -> &Style {
-        self.content
-            .as_ref()
-            .map_or(&self.style, |content| content.style())
+        match &self.content {
+            Some(content) => content.style(),
+            None => Style::default_ref(),
+        }
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -107,7 +118,7 @@ impl Element for ViewElement {
         // when it changed.
         (previous as &dyn Any)
             .downcast_ref::<ViewElement>()
-            .is_some_and(|previous| previous.view == self.view && previous.content.is_some())
+            .is_some_and(|previous| self.same_props_view(previous))
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
@@ -179,5 +190,11 @@ impl Element for ViewElement {
 
     fn children_mut(&mut self) -> &mut [AnyElement] {
         self.content.as_mut_slice()
+    }
+
+    fn needs_pointer_cleanup(&self) -> bool {
+        self.content
+            .as_ref()
+            .is_some_and(|content| content.needs_pointer_cleanup())
     }
 }

@@ -34,6 +34,63 @@ impl EventResult {
     }
 }
 
+struct EventSharedState {
+    cursor: Cell<Option<Cursor>>,
+    redraw_requested: Cell<bool>,
+    accessibility_announcements: RefCell<Vec<AccessibilityAnnouncement>>,
+    clipboard: Option<SharedClipboard>,
+    drag: Option<SharedDrag>,
+    overlays: Option<Rc<[Overlay]>>,
+}
+
+impl EventSharedState {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            cursor: Cell::new(None),
+            redraw_requested: Cell::new(false),
+            accessibility_announcements: RefCell::new(Vec::new()),
+            clipboard: None,
+            drag: None,
+            overlays: None,
+        }
+    }
+}
+
+enum EventShared<'a> {
+    Owned(EventSharedState),
+    Borrowed(&'a EventSharedState),
+}
+
+impl EventShared<'_> {
+    #[inline]
+    fn state(&self) -> &EventSharedState {
+        match self {
+            Self::Owned(state) => state,
+            Self::Borrowed(state) => state,
+        }
+    }
+
+    fn state_mut(&mut self) -> &mut EventSharedState {
+        if let Self::Borrowed(borrowed) = *self {
+            *self = Self::Owned(EventSharedState {
+                cursor: Cell::new(borrowed.cursor.get()),
+                redraw_requested: Cell::new(borrowed.redraw_requested.get()),
+                accessibility_announcements: RefCell::new(
+                    borrowed.accessibility_announcements.borrow().clone(),
+                ),
+                clipboard: borrowed.clipboard.clone(),
+                drag: borrowed.drag.clone(),
+                overlays: borrowed.overlays.clone(),
+            });
+        }
+        match self {
+            Self::Owned(state) => state,
+            Self::Borrowed(_) => unreachable!(),
+        }
+    }
+}
+
 pub struct EventContext<'a> {
     pub(crate) bounds: Bounds,
     /// Optional absolute-space clip for pointer hit-testing.
@@ -67,17 +124,9 @@ pub struct EventContext<'a> {
     pub(crate) focused: &'a mut Option<ElementId>,
     hit_target: Option<ElementId>,
     previous_hit_target: Option<ElementId>,
-    cursor: Rc<Cell<Option<Cursor>>>,
-    redraw_requested: Rc<Cell<bool>>,
-    accessibility_announcements: Rc<RefCell<Vec<AccessibilityAnnouncement>>>,
-    /// The app clipboard, attached while key actions run.
-    clipboard: Option<SharedClipboard>,
-    /// The window's drag, shared with its presenter.
-    drag: Option<SharedDrag>,
+    shared: EventShared<'a>,
     /// The window, which overlays are placed against.
     window: Bounds,
-    /// Overlays of the frame the event lands on, topmost last.
-    overlays: Option<Rc<[Overlay]>>,
     /// The press goes only to owners of light-dismiss overlays it is outside.
     dismiss_pass: bool,
     /// Modifier keys held with the pointer event being dispatched.
@@ -100,13 +149,8 @@ impl<'a> EventContext<'a> {
             focused,
             hit_target: None,
             previous_hit_target: None,
-            cursor: Rc::new(Cell::new(None)),
-            redraw_requested: Rc::new(Cell::new(false)),
-            accessibility_announcements: Rc::new(RefCell::new(Vec::new())),
-            clipboard: None,
-            drag: None,
+            shared: EventShared::Owned(EventSharedState::new()),
             window: bounds,
-            overlays: None,
             dismiss_pass: false,
             modifiers: Modifiers::none(),
         }
@@ -235,48 +279,56 @@ impl<'a> EventContext<'a> {
     }
 
     pub fn request_redraw(&self) {
-        self.redraw_requested.set(true);
+        self.shared.state().redraw_requested.set(true);
     }
 
     pub fn redraw_requested(&self) -> bool {
-        self.redraw_requested.get()
+        self.shared.state().redraw_requested.get()
     }
 
     pub fn set_cursor(&self, cursor: Cursor) {
-        self.cursor.set(Some(cursor));
+        self.shared.state().cursor.set(Some(cursor));
     }
 
     pub fn cursor(&self) -> Option<Cursor> {
-        self.cursor.get()
+        self.shared.state().cursor.get()
     }
 
     pub(crate) fn set_clipboard(&mut self, clipboard: SharedClipboard) {
-        self.clipboard = Some(clipboard);
+        self.shared.state_mut().clipboard = Some(clipboard);
     }
 
     /// The app clipboard, present while a key action is dispatched.
     pub fn clipboard(&self) -> Option<RefMut<'_, dyn Clipboard + 'static>> {
-        self.clipboard.as_deref().map(RefCell::borrow_mut)
+        self.shared
+            .state()
+            .clipboard
+            .as_deref()
+            .map(RefCell::borrow_mut)
     }
 
     pub(crate) fn set_drag(&mut self, drag: SharedDrag) {
-        self.drag = Some(drag);
+        self.shared.state_mut().drag = Some(drag);
     }
 
     /// The window's drag state, present when a presenter dispatches the event.
     pub(crate) fn drag(&self) -> Option<&SharedDrag> {
-        self.drag.as_ref()
+        self.shared.state().drag.as_ref()
     }
 
     /// Whether a drag is past its threshold.
     pub(crate) fn is_dragging(&self) -> bool {
-        self.drag
+        self.shared
+            .state()
+            .drag
             .as_ref()
             .is_some_and(|drag| drag.borrow().as_ref().is_some_and(ActiveDrag::is_dragging))
     }
 
     pub fn announce_accessibility(&self, announcement: AccessibilityAnnouncement) {
-        self.accessibility_announcements
+        self.shared
+            .state()
+            .accessibility_announcements
             .borrow_mut()
             .push(announcement);
     }
@@ -290,11 +342,21 @@ impl<'a> EventContext<'a> {
     }
 
     pub fn accessibility_announcements(&self) -> Vec<AccessibilityAnnouncement> {
-        self.accessibility_announcements.borrow().clone()
+        self.shared
+            .state()
+            .accessibility_announcements
+            .borrow()
+            .clone()
     }
 
     pub fn take_accessibility_announcements(&self) -> Vec<AccessibilityAnnouncement> {
-        std::mem::take(&mut *self.accessibility_announcements.borrow_mut())
+        std::mem::take(
+            &mut *self
+                .shared
+                .state()
+                .accessibility_announcements
+                .borrow_mut(),
+        )
     }
 
     pub fn child_bounds(&self, node: NodeId) -> Option<Bounds> {
@@ -307,18 +369,17 @@ impl<'a> EventContext<'a> {
         ))
     }
 
+    #[inline]
     pub fn with_bounds(&mut self, bounds: Bounds) -> EventContext<'_> {
+        let hit_suppressed = if self.hit_clip.is_some() {
+            Self::clip_hit_suppressed_for(bounds, self.hit_clip, self.hit_test_point)
+        } else {
+            false
+        };
         EventContext {
             bounds,
             hit_clip: self.hit_clip,
-            // Recompute clip-derived suppression for the child's bounds so
-            // concrete TabsRoot/ScrollView-style with_bounds paths suppress
-            // legacy bounds().contains without needing AnyElement.
-            hit_suppressed: Self::clip_hit_suppressed_for(
-                bounds,
-                self.hit_clip,
-                self.hit_test_point,
-            ),
+            hit_suppressed,
             // Forced blur suppression must survive concrete with_bounds paths
             // (TabsRoot → TabList) that never re-enter AnyElement.
             force_hit_suppressed: self.force_hit_suppressed,
@@ -327,13 +388,8 @@ impl<'a> EventContext<'a> {
             focused: self.focused,
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
-            cursor: Rc::clone(&self.cursor),
-            redraw_requested: Rc::clone(&self.redraw_requested),
-            accessibility_announcements: Rc::clone(&self.accessibility_announcements),
-            clipboard: self.clipboard.clone(),
-            drag: self.drag.clone(),
+            shared: EventShared::Borrowed(self.shared.state()),
             window: self.window,
-            overlays: self.overlays.clone(),
             dismiss_pass: self.dismiss_pass,
             modifiers: self.modifiers,
         }
@@ -363,13 +419,8 @@ impl<'a> EventContext<'a> {
             focused: self.focused,
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
-            cursor: Rc::clone(&self.cursor),
-            redraw_requested: Rc::clone(&self.redraw_requested),
-            accessibility_announcements: Rc::clone(&self.accessibility_announcements),
-            clipboard: self.clipboard.clone(),
-            drag: self.drag.clone(),
+            shared: EventShared::Borrowed(self.shared.state()),
             window: self.window,
-            overlays: self.overlays.clone(),
             dismiss_pass: self.dismiss_pass,
             modifiers: self.modifiers,
         }
@@ -413,12 +464,12 @@ impl<'a> EventContext<'a> {
     }
 
     pub(crate) fn set_overlays(&mut self, overlays: Option<Rc<[Overlay]>>) {
-        self.overlays = overlays;
+        self.shared.state_mut().overlays = overlays;
     }
 
     /// Overlays of the frame the event lands on, topmost last.
     pub fn overlays(&self) -> &[Overlay] {
-        self.overlays.as_deref().unwrap_or(&[])
+        self.shared.state().overlays.as_deref().unwrap_or(&[])
     }
 
     /// Whether Escape closes the overlay `owner` opened now: it is the topmost
@@ -458,6 +509,7 @@ impl<'a> EventContext<'a> {
         self.pointer_dispatch_context(true, true, self.hit_test_point)
     }
 
+    #[inline]
     fn pointer_dispatch_context(
         &mut self,
         hit_suppressed: bool,
@@ -474,13 +526,8 @@ impl<'a> EventContext<'a> {
             focused: self.focused,
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
-            cursor: Rc::clone(&self.cursor),
-            redraw_requested: Rc::clone(&self.redraw_requested),
-            accessibility_announcements: Rc::clone(&self.accessibility_announcements),
-            clipboard: self.clipboard.clone(),
-            drag: self.drag.clone(),
+            shared: EventShared::Borrowed(self.shared.state()),
             window: self.window,
-            overlays: self.overlays.clone(),
             dismiss_pass: self.dismiss_pass,
             modifiers: self.modifiers,
         }

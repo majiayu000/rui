@@ -152,6 +152,7 @@ fn snap(bounds: Bounds, window: Bounds) -> Bounds {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OverlaySlot {
     node: Option<NodeId>,
+    last_computed: Option<(u64, NodeId, taffy::Size<AvailableSpace>)>,
 }
 
 impl OverlaySlot {
@@ -173,15 +174,25 @@ impl OverlaySlot {
             width: AvailableSpace::Definite(window.width),
             height: AvailableSpace::Definite(window.height),
         };
+        let epoch = cx.retained_epoch();
+        if epoch != 0
+            && self.last_computed == Some((epoch, node, space))
+            && !cx.taffy.dirty(node).unwrap_or(true)
+        {
+            self.node = Some(node);
+            return;
+        }
         if let Err(err) = cx.compute_subtree(node, space) {
             panic!("failed to lay out overlay content: {err}");
         }
+        self.last_computed = (epoch != 0).then_some((epoch, node, space));
         self.node = Some(node);
     }
 
     /// Forget the content, as when the overlay closes.
     pub fn clear(&mut self) {
         self.node = None;
+        self.last_computed = None;
     }
 
     /// The size the content was laid out at.

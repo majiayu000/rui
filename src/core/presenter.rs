@@ -58,6 +58,7 @@ pub struct Presenter<E = ()> {
     taffy: TaffyTree<ElementId>,
     layout_nodes: LayoutNodes,
     scene: Scene,
+    hit_scene: Scene,
     /// Painting owns hit regions; layout/event changes invalidate that derived scene.
     scene_dirty: bool,
     text_measurer: TextMeasureCache,
@@ -67,8 +68,9 @@ pub struct Presenter<E = ()> {
     focus_before_blur: Option<ElementId>,
     accessibility_announcements_enabled: bool,
     pending_accessibility_announcements: Vec<AccessibilityAnnouncement>,
-    /// Live regions in the last tree published, so only new ones are announced.
-    live_regions: Vec<ElementId>,
+    /// Live regions in the last tree published with their last announced message,
+    /// so new regions and updated status messages are announced once per change.
+    live_regions: HashMap<ElementId, String>,
     last_pointer_hit_target: Option<ElementId>,
     pointer_capture_target: Option<ElementId>,
     /// The cursor the elements under the pointer asked for at its last move.
@@ -95,6 +97,7 @@ impl<E> Presenter<E> {
             taffy: TaffyTree::new(),
             layout_nodes: LayoutNodes::new(),
             scene: Scene::new(),
+            hit_scene: Scene::new(),
             scene_dirty: true,
             text_measurer: TextMeasureCache::new(),
             root_bounds,
@@ -102,7 +105,7 @@ impl<E> Presenter<E> {
             focus_before_blur: None,
             accessibility_announcements_enabled: false,
             pending_accessibility_announcements: Vec::new(),
-            live_regions: Vec::new(),
+            live_regions: HashMap::new(),
             last_pointer_hit_target: None,
             pointer_capture_target: None,
             cursor: Cursor::Default,
@@ -270,9 +273,12 @@ impl<E> Presenter<E> {
         if !context.devtools.any() {
             // The last overlay stays in the scene, so the next frame's damage
             // covers it and it is painted over.
-            self.devtools = None;
+            if self.devtools.take().is_some() {
+                self.scene_dirty = true;
+            }
             return;
         }
+        self.scene_dirty = true;
         self.devtools
             .get_or_insert_default()
             .begin_frame(context.devtools, context.frame_interval());
@@ -392,12 +398,15 @@ where
     where
         F: FnMut(&mut AppContext) -> E,
     {
-        FramePipeline::rebuild_if_needed(context, &mut self.root, build_root);
+        if FramePipeline::rebuild_if_needed_changed(context, &mut self.root, build_root) {
+            self.scene_dirty = true;
+        }
     }
 
     /// Lays the presented tree out and stores the resulting root bounds.
     pub fn layout(&mut self, viewport_size: Size) -> Result<Bounds, FramePipelineError> {
-        let root_bounds = FramePipeline::layout_root_retained_with_focus(
+        let focused_before = self.focused_element;
+        let (root_bounds, layout_clean) = FramePipeline::layout_root_retained_with_focus_status(
             &mut self.root,
             &mut self.taffy,
             &mut self.layout_nodes,
@@ -411,7 +420,26 @@ where
         {
             self.focused_element = None;
         }
-        self.scene_dirty = true;
+        if self
+            .pointer_capture_target
+            .is_some_and(|id| !self.root.contains_id(id))
+        {
+            self.pointer_capture_target = None;
+        }
+        if self
+            .last_pointer_hit_target
+            .is_some_and(|id| !self.root.contains_id(id))
+        {
+            self.last_pointer_hit_target = None;
+        }
+        let scene_still_valid = !self.scene_dirty
+            && layout_clean
+            && self.root.hit_layout_pure_subtree()
+            && viewport_size == self.laid_out_viewport
+            && root_bounds == self.root_bounds
+            && self.focused_element == focused_before
+            && self.drag.borrow().is_none();
+        self.scene_dirty = !scene_still_valid;
         self.root_bounds = root_bounds;
         self.laid_out_viewport = viewport_size;
         Ok(root_bounds)
@@ -419,6 +447,34 @@ where
 
     /// Paints the presented tree into the scene using the stored root bounds.
     pub fn paint(&mut self) {
+        if !self.scene_dirty
+            && self.drag.borrow().is_none()
+            && self.devtools.is_none()
+            && self.root.state_paint_pure_subtree()
+        {
+            self.scene.replay_whole_frame_in_place();
+            if FramePipeline::verify_replay_enabled() {
+                FramePipeline::verify_replayed_scene(
+                    &mut self.root,
+                    &self.taffy,
+                    &self.scene,
+                    self.root_bounds,
+                    Some(Bounds::from_xywh(
+                        0.0,
+                        0.0,
+                        self.laid_out_viewport.width,
+                        self.laid_out_viewport.height,
+                    )),
+                    self.focused_element,
+                );
+            }
+            self.prepared_frame = PresenterFrame {
+                viewport_size: self.laid_out_viewport,
+                root_bounds: self.root_bounds,
+                primitive_count: self.scene.len(),
+            };
+            return;
+        }
         self.root.refresh_text_geometry(&mut self.text_measurer);
         FramePipeline::paint(
             &mut self.root,
@@ -476,13 +532,14 @@ where
         let value = dispatch(&mut self.root, &mut event_cx);
         // Editors keep their own focused flag (caret, focus ring) and see only
         // the events routed to them: tell every element when focus moved.
-        if event_cx.focused_id() != focused_before {
+        let focus_changed = event_cx.focused_id() != focused_before;
+        if focus_changed {
             crate::core::action::sync_focus(&mut self.root, &mut event_cx);
         }
         let redraw_requested = event_cx.redraw_requested();
         let announcements = event_cx.take_accessibility_announcements();
         drop(event_cx);
-        self.scene_dirty |= redraw_requested;
+        self.scene_dirty |= redraw_requested || focus_changed;
         if self.accessibility_announcements_enabled {
             self.pending_accessibility_announcements
                 .extend(announcements);
@@ -513,27 +570,40 @@ where
         // still follows dispatch so hover/pressed feedback appears this frame.
         let mut overlays = None;
         let hit_target = if self.scene_dirty {
-            // Keep the render scene and its retained state for the actual paint.
-            let mut hits = Scene::new();
+            // Keep the render scene and its retained state for the actual paint,
+            // reusing `self.hit_scene` storage so hit collection allocates nothing.
             let window = self.window_bounds();
+            self.hit_scene.clear();
             self.root.paint(
                 &mut PaintContext::for_hit_collection(
-                    &mut hits,
+                    &mut self.hit_scene,
                     self.root_bounds,
                     &self.taffy,
                     window,
                 )
                 .with_focus(self.focused_element),
             );
-            hits.finish();
-            overlays = Some(hits.overlay_stack());
-            hits.hit_test(event.position)
+            self.hit_scene.finish();
+            overlays = Some(self.hit_scene.overlay_stack());
+            self.hit_scene.hit_test(event.position)
         } else {
             self.hit_test(event.position)
         };
-        let dispatch_target = self.pointer_dispatch_target(hit_target);
-        let previous_target = self.previous_pointer_target(event.kind);
         let preview_moved = self.drag_follow_pointer(event);
+        let dragging_now = self.is_dragging();
+        if dragging_now {
+            self.pointer_capture_target = None;
+        }
+        let dispatch_target = if dragging_now {
+            None
+        } else {
+            self.pointer_dispatch_target(hit_target)
+        };
+        let previous_target = if dragging_now {
+            None
+        } else {
+            self.previous_pointer_target(event.kind)
+        };
         let overlays = overlays.unwrap_or_else(|| self.scene.overlay_stack());
         let dismissed = self.dismiss_light_overlays(event, &overlays, dispatch_target);
 
@@ -545,10 +615,15 @@ where
             let stopped = root.dispatch_pointer_event(event_cx, event).is_stopped();
             (stopped, event_cx.cursor())
         });
-        if matches!(event.kind, PointerEventKind::Move) {
-            self.cursor = cursor.unwrap_or_default();
-        }
         let preview_ended = self.drag_end_on_release(event);
+        if self.is_dragging() {
+            self.cursor = Cursor::Grabbing;
+        } else if matches!(event.kind, PointerEventKind::Move) {
+            self.cursor = cursor.unwrap_or_default();
+        } else if let Some(next_cursor) = cursor {
+            self.cursor = next_cursor;
+        }
+        self.scene_dirty |= preview_moved || preview_ended || dismissed;
 
         self.update_pointer_tracking(event.kind, stopped, dispatch_target, hit_target);
 
@@ -559,6 +634,7 @@ where
     }
 
     pub fn handle_window_event(&mut self, event: &Event) -> bool {
+        self.scene_dirty = true;
         self.root.handle_window_event(event)
     }
 }

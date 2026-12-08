@@ -11,7 +11,7 @@ use crate::core::text_editing::{TextInputCommand, TextInputEvent};
 use crate::elements::ScrollbarVisibility;
 use crate::elements::element::{
     AnyElement, Element, EventContext, LayoutContext, PaintContext, PointerEvent, PointerEventKind,
-    StableId, dispatch_action_to_children, style_to_taffy,
+    StableId, dispatch_action_to_children,
 };
 use crate::renderer::Primitive;
 use crate::renderer::text::TextMeasureCache;
@@ -108,6 +108,10 @@ pub struct VirtualList {
     first_row: usize,
     rows: Vec<AnyElement>,
     row_nodes: Vec<NodeId>,
+    /// Rows transferred from the previous frame during reconciliation so rebuilt
+    /// `VirtualList` instances reconcile unchanged rows and keep layout/paint.
+    prev_first_row: usize,
+    prev_rows: Vec<AnyElement>,
 }
 
 /// A [`VirtualList`] of `count` rows, each `row_height` tall, built by `row(index)`.
@@ -135,10 +139,21 @@ pub fn virtual_list<E: Into<AnyElement>>(
         first_row: 0,
         rows: Vec::new(),
         row_nodes: Vec::new(),
+        prev_first_row: 0,
+        prev_rows: Vec::new(),
     }
 }
 
 impl VirtualList {
+    pub(crate) fn take_previous_rows_from(&mut self, previous: &mut Self) {
+        let same_list = Rc::ptr_eq(&self.handle.0, &previous.handle.0)
+            && (!(self.id.is_explicit() || previous.id.is_explicit())
+                || self.id.get() == previous.id.get());
+        if same_list && !previous.rows.is_empty() {
+            self.prev_first_row = previous.first_row;
+            self.prev_rows = std::mem::take(&mut previous.rows);
+        }
+    }
     pub fn id(mut self, id: ElementId) -> Self {
         self.id = StableId::explicit(id);
         self
@@ -243,8 +258,12 @@ impl VirtualList {
     /// Drag the thumb, or move a page toward a press on the track. Returns
     /// whether the scrollbar took the event.
     fn handle_scrollbar_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
+        let primary = matches!(
+            event.button,
+            None | Some(crate::core::event::MouseButton::Left)
+        );
         let drag = self.handle.0.borrow().drag;
-        if drag.is_some() && matches!(event.kind, PointerEventKind::Up) {
+        if drag.is_some() && matches!(event.kind, PointerEventKind::Up) && primary {
             self.handle.0.borrow_mut().drag = None;
             cx.request_redraw();
             return true;
@@ -253,14 +272,26 @@ impl VirtualList {
             return false;
         };
         let y = event.position.y;
+        if drag.is_none()
+            && matches!(event.kind, PointerEventKind::Move)
+            && cx.contains_pointer(event.position)
+            && scrollbar.track.contains(event.position)
+        {
+            cx.set_cursor(crate::core::event::Cursor::Pointer);
+            return false;
+        }
         let offset = match (drag, event.kind) {
-            (Some(grab), PointerEventKind::Move) => scrollbar.offset_for(y - grab),
-            (None, PointerEventKind::Down) if cx.contains_pointer(event.position) => {
+            (Some(grab), PointerEventKind::Move) if primary => {
+                cx.set_cursor(crate::core::event::Cursor::Grabbing);
+                scrollbar.offset_for(y - grab)
+            }
+            (None, PointerEventKind::Down) if primary && cx.contains_pointer(event.position) => {
                 if !scrollbar.track.contains(event.position) {
                     return false;
                 }
                 if scrollbar.thumb.contains(event.position) {
                     self.handle.0.borrow_mut().drag = Some(y - scrollbar.thumb.y());
+                    cx.set_cursor(crate::core::event::Cursor::Grabbing);
                     cx.request_redraw();
                     return true;
                 }
@@ -331,31 +362,52 @@ impl Element for VirtualList {
         };
 
         let range = self.rows_in_view(offset, viewport_height);
-        // Rows still in view keep their instance, and with it element state such as
-        // a pressed button; only rows entering the view are built.
-        let previous = self.first_row..self.first_row + self.rows.len();
-        let mut kept: Vec<Option<AnyElement>> = std::mem::take(&mut self.rows)
-            .into_iter()
-            .map(Some)
-            .collect();
-        self.rows = range
-            .clone()
-            .map(|index| {
-                if previous.contains(&index)
-                    && let Some(row) = kept[index - previous.start].take()
-                {
-                    return row;
-                }
-                (self.row)(index)
-            })
-            .collect();
+        if !self.prev_rows.is_empty() {
+            let prev_first = self.prev_first_row;
+            let prev_range = prev_first..prev_first + self.prev_rows.len();
+            let mut prev_rows: Vec<Option<AnyElement>> = std::mem::take(&mut self.prev_rows)
+                .into_iter()
+                .map(Some)
+                .collect();
+            self.rows = range
+                .clone()
+                .map(|index| {
+                    let mut row = (self.row)(index);
+                    if prev_range.contains(&index)
+                        && let Some(mut old) = prev_rows[index - prev_first].take()
+                    {
+                        row.reconcile(&mut old);
+                    }
+                    row
+                })
+                .collect();
+        } else {
+            // Rows still in view keep their instance, and with it element state such as
+            // a pressed button; only rows entering the view are built.
+            let previous = self.first_row..self.first_row + self.rows.len();
+            let mut kept: Vec<Option<AnyElement>> = std::mem::take(&mut self.rows)
+                .into_iter()
+                .map(Some)
+                .collect();
+            self.rows = range
+                .clone()
+                .map(|index| {
+                    if previous.contains(&index)
+                        && let Some(row) = kept[index - previous.start].take()
+                    {
+                        return row;
+                    }
+                    (self.row)(index)
+                })
+                .collect();
+        }
         self.first_row = range.start;
         // Rows take their row index as position, so scrolling keeps identities.
         self.row_nodes = (range.start as u64..)
             .zip(self.rows.iter_mut())
             .map(|(index, row)| cx.layout_child_at(index, row))
             .collect();
-        cx.new_with_children(style_to_taffy(&self.style), &self.row_nodes)
+        cx.new_with_children_style(&self.style, None, &self.row_nodes)
             .expect("Failed to create virtual list layout node")
     }
 
@@ -448,19 +500,27 @@ impl Element for VirtualList {
     }
 
     fn handle_key_event(&mut self, cx: &mut EventContext, event: &KeyEvent) -> bool {
-        if let Some(focused) = cx.focused_id()
-            && let Some(row) = self
-                .rows
-                .iter_mut()
-                .rev()
-                .find(|row| row.contains_id(focused))
-        {
-            return row.handle_key_event(cx, event);
+        let mut tried_focused = None;
+        if let Some(focused) = cx.focused_id() {
+            for (i, row) in self.rows.iter_mut().enumerate().rev() {
+                if row.contains_id(focused) {
+                    tried_focused = Some(i);
+                    if row.handle_key_event(cx, event) {
+                        return true;
+                    }
+                    break;
+                }
+            }
         }
-        self.rows
-            .iter_mut()
-            .rev()
-            .any(|row| row.handle_key_event(cx, event))
+        for (i, row) in self.rows.iter_mut().enumerate().rev() {
+            if tried_focused == Some(i) {
+                continue;
+            }
+            if row.handle_key_event(cx, event) {
+                return true;
+            }
+        }
+        false
     }
 
     fn dispatch_action(
@@ -502,10 +562,14 @@ impl Element for VirtualList {
     }
 
     fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
-        self.rows
-            .iter_mut()
-            .rev()
-            .any(|row| row.handle_window_event(event))
+        if matches!(event, crate::core::event::Event::Blur(_)) {
+            self.handle.0.borrow_mut().drag = None;
+        }
+        let mut handled = false;
+        for row in self.rows.iter_mut().rev() {
+            handled |= row.handle_window_event(event);
+        }
+        handled
     }
 
     fn children(&self) -> &[AnyElement] {

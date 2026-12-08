@@ -10,7 +10,7 @@ use crate::core::geometry::Bounds;
 use crate::core::style::Style;
 use crate::elements::element::{
     Capabilities, Element, LayoutContext, PaintContext, StableId, TextWrapRequest, WrappedLines,
-    no_reach, style_to_taffy,
+    no_reach,
 };
 use crate::elements::selection::{LeafFont, LeafLayout, SelectableLeaf};
 use crate::elements::{SelectionScope, selection_scope};
@@ -135,7 +135,6 @@ pub struct Text {
     /// [`Text::accessibility_hidden`] leaves it out.
     accessible: Option<StableId>,
     content: SharedStr,
-    style: Style,
     color: Color,
     font_size: f32,
     font_weight: FontWeight,
@@ -144,7 +143,9 @@ pub struct Text {
     own: OwnTextStyle,
     align: TextAlign,
     max_lines: Option<usize>,
-    /// Lines laid out for wrapped text; `None` keeps the text on one line.
+    /// Whether the text wraps to the width its container offers.
+    wrap: bool,
+    /// Lines laid out for wrapped text, allocated lazily in `layout`.
     wrapped: Option<WrappedLines>,
     /// Left out of the selection scope it is in, as a list marker is.
     unselectable: bool,
@@ -158,7 +159,6 @@ impl Text {
             id: None,
             accessible: Some(StableId::new()),
             content: content.into(),
-            style: Style::new(),
             color: defaults.color,
             font_size: defaults.font_size,
             font_weight: defaults.font_weight,
@@ -167,6 +167,7 @@ impl Text {
             own: OwnTextStyle::default(),
             align: TextAlign::Left,
             max_lines: None,
+            wrap: false,
             wrapped: None,
             unselectable: false,
             layout_node: None,
@@ -268,7 +269,7 @@ impl Text {
     /// Wrap onto as many lines as the container's width needs. The height
     /// reported to layout covers every line.
     pub fn wrap(mut self) -> Self {
-        self.wrapped.get_or_insert_with(WrappedLines::default);
+        self.wrap = true;
         self
     }
 
@@ -403,6 +404,25 @@ impl Text {
     fn estimate_height(&self) -> f32 {
         self.measure_with(&mut TextMeasureCache::new()).size.height
     }
+    #[inline]
+    pub(crate) fn same_props_text(&self, previous: &Text) -> bool {
+        // Inherited properties are compared in layout, against the style the
+        // previous text resolved them from.
+        let own = self.own;
+        own == previous.own
+            && (!own.color || self.color == previous.color)
+            && (!own.font_size || self.font_size == previous.font_size)
+            && (!own.font_weight || self.font_weight == previous.font_weight)
+            && (!own.font_family || self.font_family == previous.font_family)
+            && (!own.line_height || self.line_height == previous.line_height)
+            && self.id == previous.id
+            && self.content == previous.content
+            && self.align == previous.align
+            && self.max_lines == previous.max_lines
+            && self.wrap == previous.wrap
+            && self.unselectable == previous.unselectable
+            && self.accessible.is_some() == previous.accessible.is_some()
+    }
 }
 
 impl Element for Text {
@@ -417,7 +437,7 @@ impl Element for Text {
     }
 
     fn style(&self) -> &Style {
-        &self.style
+        Style::new_ref()
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -430,55 +450,38 @@ impl Element for Text {
         let Some(previous) = (previous as &dyn Any).downcast_ref::<Text>() else {
             return false;
         };
-        // Inherited properties are compared in layout, against the style the
-        // previous text resolved them from.
-        let own = self.own;
-        own == previous.own
-            && (!own.color || self.color == previous.color)
-            && (!own.font_size || self.font_size == previous.font_size)
-            && (!own.font_weight || self.font_weight == previous.font_weight)
-            && (!own.font_family || self.font_family == previous.font_family)
-            && (!own.line_height || self.line_height == previous.line_height)
-            && self.id == previous.id
-            && self.content == previous.content
-            && self.style == previous.style
-            && self.align == previous.align
-            && self.max_lines == previous.max_lines
-            && self.wrapped.is_some() == previous.wrapped.is_some()
-            && self.unselectable == previous.unselectable
-            && self.accessible.is_some() == previous.accessible.is_some()
+        self.same_props_text(previous)
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
         self.inherit(cx.text_style());
-        if let Some(lines) = &self.wrapped {
-            let request = TextWrapRequest {
-                content: self.content.share(),
-                font_size: self.font_size,
-                font_weight: self.font_weight.to_value(),
-                font_family: self.font_family.clone(),
-                line_height: self.line_height,
-                max_lines: self.max_lines,
+        if self.wrap {
+            let lines = self.wrapped.get_or_insert_with(WrappedLines::default);
+            let request = TextWrapRequest::new(
+                self.content.share(),
+                self.font_size,
+                self.font_weight.to_value(),
+                self.font_family.clone(),
+                self.line_height,
+                self.max_lines,
+            );
+            let node = match cx.new_wrapped_text_leaf_style(Style::new_ref(), request, lines.clone()) {
+                Ok(node) => node,
+                Err(err) => panic!("failed to create text layout node: {:?}", err),
             };
-            let node =
-                match cx.new_wrapped_text_leaf(style_to_taffy(&self.style), request, lines.clone())
-                {
-                    Ok(node) => node,
-                    Err(err) => panic!("failed to create text layout node: {:?}", err),
-                };
             self.layout_node = Some(node);
             return node;
         }
 
         let metrics = self.measure_with(cx.text_measurer());
 
-        let mut style = style_to_taffy(&self.style);
-        style.size = taffy::Size {
-            width: Dimension::Length(metrics.size.width),
-            height: Dimension::Length(metrics.size.height),
-        };
-
-        let node = match cx.new_leaf(style) {
+        let node = match cx.new_leaf_with_style(
+            Style::new_ref(),
+            Some(taffy::Size {
+                width: Dimension::Length(metrics.size.width),
+                height: Dimension::Length(metrics.size.height),
+            }),
+        ) {
             Ok(node) => node,
             Err(err) => panic!("failed to create text layout node: {:?}", err),
         };
@@ -496,10 +499,13 @@ impl Element for Text {
         }
 
         let bounds = cx.bounds();
-        let Some(wrapped) = &self.wrapped else {
+        if !self.wrap {
             let content = self.content.share();
             cx.paint(self.primitive(bounds, content, BaseDirection::Auto));
             return;
+        }
+        let Some(wrapped) = &self.wrapped else {
+            panic!("wrapped text painted without LayoutContext::compute_layout measuring it");
         };
 
         let lines = wrapped.borrow();
@@ -528,11 +534,17 @@ impl Element for Text {
             return Some(no_reach());
         }
         // The lines paint one below the other from the top of `bounds`.
-        let height = match &self.wrapped {
-            None => bounds.height(),
-            Some(wrapped) => {
-                wrapped.borrow().as_ref()?.lines.len() as f32 * self.font_size * self.line_height
-            }
+        let height = if !self.wrap {
+            bounds.height()
+        } else {
+            self.wrapped
+                .as_ref()?
+                .borrow()
+                .as_ref()?
+                .lines
+                .len() as f32
+                * self.font_size
+                * self.line_height
         };
         let painted = Bounds::from_xywh(bounds.x(), bounds.y(), bounds.width(), height);
         let reach = text_reach(painted, self.font_size);

@@ -277,6 +277,22 @@ impl Element for Canvas {
         // Moves keep propagating so hover elsewhere stays current, as in `Div`.
         !matches!(event.kind, PointerEventKind::Move)
     }
+
+    fn needs_pointer_cleanup(&self) -> bool {
+        self.pressed
+    }
+
+    fn layout_pure(&self) -> bool {
+        true
+    }
+
+    fn hit_layout_pure(&self) -> bool {
+        true
+    }
+
+    fn state_paint_pure(&self) -> bool {
+        self.cache_key.is_some()
+    }
 }
 
 #[cfg(test)]

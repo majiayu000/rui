@@ -7,8 +7,7 @@ fn test_div_new() {
     let d = Div::new();
     assert!(d.id.is_none());
     assert!(d.children.is_empty());
-    assert!(d.on_click.is_none());
-    assert!(d.on_hover.is_none());
+    assert!(d.handlers.is_none());
     assert!(d.layout_node.is_none());
 }
 

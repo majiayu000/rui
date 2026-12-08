@@ -399,6 +399,13 @@ where
 
     pub fn dispatch_key_event(&mut self, event: &KeyEvent) -> bool {
         self.dispatch_frame(|presenter, context| {
+            if event.key == crate::core::event::KeyCode::Escape && presenter.is_dragging() {
+                let dispatch = presenter.cancel_drag();
+                if dispatch.redraw_requested {
+                    context.request_redraw();
+                }
+                return true;
+            }
             let (handled, redraw_requested) = presenter.with_event_context(|root, event_cx| {
                 route_key_event(root, context, event_cx, event)
             });

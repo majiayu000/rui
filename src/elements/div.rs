@@ -5,35 +5,110 @@ use crate::core::color::Color;
 use crate::core::event::MouseButton;
 use crate::core::geometry::{Bounds, Edges, Point, Size};
 use crate::core::style::{
-    AlignItems, Background, BorderStyle, Corners, Dimension as StyleDimension, Display,
-    FlexDirection, JustifyContent, Overflow, Position, Shadow, Style,
+    AlignItems, Background, Corners, Dimension as StyleDimension, Display, FlexDirection,
+    JustifyContent, Overflow, Position, Shadow, Style,
 };
 use crate::core::text_editing::{TextInputCommand, TextInputEvent};
 use crate::elements::element::{
-    AnyElement, Capabilities, Element, EventContext, LayoutContext, PaintContext, PointerEvent,
-    PointerEventKind, StableId, dispatch_action_to_children, style_to_taffy,
+    AnyElement, Capabilities, DirtyViews, Element, EventContext, LayoutContext, PaintContext,
+    PointerEvent, PointerEventKind, StableId, Unrounded, dispatch_action_to_children,
 };
-use crate::elements::text::{FontWeight, TextStyleRefinement};
-use crate::renderer::text::TextMeasureCache;
+use crate::elements::text::{FontWeight, TextStyle, TextStyleRefinement};
+use crate::renderer::text::{FastMap, TextMeasureCache};
 use smallvec::SmallVec;
 use std::any::Any;
+use std::rc::Rc;
 use taffy::prelude::*;
+
+const LEAF_DISPATCH_MIN_CHILDREN: usize = 16;
+const LEAF_DISPATCH_MAX_NON_LEAVES: usize = 8;
+pub(super) const DIV_LARGE_MIN_CHILDREN: usize = 64;
+pub(super) const DIV_CHUNK_SHIFT: usize = 5;
+pub(super) const DIV_CHUNK_SIZE: usize = 1 << DIV_CHUNK_SHIFT;
+
+#[derive(Default)]
+struct LeafDispatchCache {
+    valid: bool,
+    usable: bool,
+    cleanup_dirty: bool,
+    id_to_index: FastMap<ElementId, u32>,
+    cleanup_indices: SmallVec<[u32; 2]>,
+    non_leaf_indices: SmallVec<[u32; 4]>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct DivChunkMeta {
+    pub(super) layout_valid: bool,
+    pub(super) all_memo: bool,
+    pub(super) all_paint_pure: bool,
+    pub(super) all_hit_layout_pure: bool,
+    pub(super) all_state_paint_pure: bool,
+    pub(super) all_inert: bool,
+    pub(super) node_start: u32,
+    pub(super) node_end: u32,
+    pub(super) last_node: Option<NodeId>,
+    pub(super) unseen_valid: bool,
+    pub(super) unseen_epoch: u64,
+    pub(super) replay_frame: u64,
+    pub(super) replay_epoch: u64,
+    pub(super) replay_prims: (u32, u32),
+    pub(super) replay_hits: (u32, u32),
+    pub(super) replay_a11y: (u32, u32),
+    pub(super) div_origin: Point,
+    pub(super) div_unrounded: Unrounded,
+    pub(super) first_box: [f32; 4],
+    pub(super) last_box: [f32; 4],
+    pub(super) reach: Bounds,
+}
+
+#[derive(Default)]
+pub(super) struct DivLargeCache {
+    pub(super) view_map_valid: bool,
+    pub(super) view_map_usable: bool,
+    pub(super) view_map: FastMap<crate::core::entity::EntityId, u32>,
+    pub(super) epoch: u64,
+    pub(super) identity_parent: ElementId,
+    pub(super) text_style: Option<Rc<TextStyle>>,
+    pub(super) all_memo: bool,
+    pub(super) all_paint_pure: bool,
+    pub(super) all_hit_layout_pure: bool,
+    pub(super) all_state_paint_pure: bool,
+    pub(super) all_inert: bool,
+    pub(super) chunks: Vec<DivChunkMeta>,
+}
+
+#[derive(Default)]
+struct DivHandlers {
+    on_click: Option<Box<dyn Fn()>>,
+    on_hover: Option<Box<dyn Fn(bool)>>,
+    on_context_menu: Option<Box<dyn Fn(Point)>>,
+    drag: Option<Box<drag::DragHandlers>>,
+    actions: actions::ActionHandlers,
+}
+
+impl DivHandlers {
+    #[inline]
+    fn pointer_inert(&self) -> bool {
+        self.on_click.is_none()
+            && self.on_hover.is_none()
+            && self.on_context_menu.is_none()
+            && self.drag.is_none()
+    }
+}
 
 /// A flexible container element (like HTML div)
 pub struct Div {
     id: Option<ElementId>,
     style: Style,
-    text_style: TextStyleRefinement,
+    text_style: Option<Box<TextStyleRefinement>>,
     children: SmallVec<[AnyElement; 4]>,
-    on_click: Option<Box<dyn Fn()>>,
-    on_hover: Option<Box<dyn Fn(bool)>>,
-    on_context_menu: Option<Box<dyn Fn(Point)>>,
-    /// Drag source and drop target handlers, when it has any.
-    drag: Option<Box<drag::DragHandlers>>,
-    actions: actions::ActionHandlers,
+    handlers: Option<Box<DivHandlers>>,
     hovered: bool,
     layout_node: Option<NodeId>,
+    pub(super) layout_epoch: u64,
     child_nodes: SmallVec<[NodeId; 4]>,
+    leaf_dispatch: Option<Box<LeafDispatchCache>>,
+    pub(super) large_cache: Option<Box<DivLargeCache>>,
 }
 
 impl Div {
@@ -41,16 +116,15 @@ impl Div {
         Self {
             id: None,
             style: Style::new(),
-            text_style: TextStyleRefinement::default(),
+            text_style: None,
             children: SmallVec::new(),
-            on_click: None,
-            on_hover: None,
-            on_context_menu: None,
-            drag: None,
-            actions: Vec::new(),
+            handlers: None,
             hovered: false,
             layout_node: None,
+            layout_epoch: 0,
             child_nodes: SmallVec::new(),
+            leaf_dispatch: None,
+            large_cache: None,
         }
     }
 
@@ -312,7 +386,8 @@ impl Div {
 
     // Border
     pub fn border(mut self, width: f32, color: impl Into<Color>) -> Self {
-        self.style.border = BorderStyle::new(width, color.into());
+        self.style.border.width = Edges::all(width);
+        self.style.border.color = color.into();
         self
     }
 
@@ -421,319 +496,95 @@ impl Div {
 
     // Text style inherited by descendant text that does not set its own
     pub fn text_color(mut self, color: impl Into<Color>) -> Self {
-        self.text_style.color = Some(color.into());
+        self.text_style.get_or_insert_with(Box::default).color = Some(color.into());
         self
     }
 
     /// Font size of descendant text: the em, in logical pixels.
     pub fn text_size(mut self, size: f32) -> Self {
-        self.text_style.font_size = Some(size);
+        self.text_style.get_or_insert_with(Box::default).font_size = Some(size);
         self
     }
 
     pub fn font_weight(mut self, weight: FontWeight) -> Self {
-        self.text_style.font_weight = Some(weight);
+        self.text_style.get_or_insert_with(Box::default).font_weight = Some(weight);
         self
     }
 
     pub fn font_family(mut self, family: impl Into<String>) -> Self {
-        self.text_style.font_family = Some(std::sync::Arc::from(family.into()));
+        self.text_style.get_or_insert_with(Box::default).font_family =
+            Some(std::sync::Arc::from(family.into()));
         self
     }
 
     pub fn line_height(mut self, height: f32) -> Self {
-        self.text_style.line_height = Some(height);
+        self.text_style.get_or_insert_with(Box::default).line_height = Some(height);
         self
     }
 
     // Events
     pub fn on_click(mut self, handler: impl Fn() + 'static) -> Self {
-        self.on_click = Some(Box::new(handler));
+        self.handlers.get_or_insert_with(Box::default).on_click = Some(Box::new(handler));
         self
     }
 
     /// Called with the position of a right press inside, which neither clicks
     /// nor drags: show a menu there with `cx.show_context_menu`.
     pub fn on_context_menu(mut self, handler: impl Fn(Point) + 'static) -> Self {
-        self.on_context_menu = Some(Box::new(handler));
+        self.handlers
+            .get_or_insert_with(Box::default)
+            .on_context_menu = Some(Box::new(handler));
         self
     }
 
     pub fn on_hover(mut self, handler: impl Fn(bool) + 'static) -> Self {
-        self.on_hover = Some(Box::new(handler));
+        self.handlers.get_or_insert_with(Box::default).on_hover = Some(Box::new(handler));
         self
     }
+
+    /// Conditionally apply a builder transform when `condition` is true.
+    pub fn when(self, condition: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if condition { f(self) } else { self }
+    }
+
+    /// Conditionally apply a builder transform when `option` is `Some`.
+    pub fn when_some<T>(self, option: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match option {
+            Some(value) => f(self, value),
+            None => self,
+        }
+    }
+
+    /// Append a child when `child` is `Some`.
+    pub fn child_opt(self, child: Option<impl Into<AnyElement>>) -> Self {
+        match child {
+            Some(child) => self.child(child),
+            None => self,
+        }
+    }
+
+    /// Cached `(all_layout_memo, all_paint_pure, all_hit_layout_pure, all_state_paint_pure, all_pointer_inert)`
+    /// summary over large child sets.
+    #[inline]
+    pub(crate) fn cached_child_layout_flags(
+        &self,
+        epoch: u64,
+    ) -> Option<(bool, bool, bool, bool, bool)> {
+        let cache = self.large_cache.as_ref()?;
+        (epoch != 0 && cache.epoch == epoch).then_some((
+            cache.all_memo,
+            cache.all_paint_pure,
+            cache.all_hit_layout_pure,
+            cache.all_state_paint_pure,
+            cache.all_inert,
+        ))
+    }
+
 }
 
 impl Default for Div {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Element for Div {
-    fn id(&self) -> Option<ElementId> {
-        self.id
-    }
-
-    fn stable_id_mut(&mut self) -> Option<&mut StableId> {
-        self.drag.as_mut().map(|drag| &mut drag.identity)
-    }
-
-    fn style(&self) -> &Style {
-        &self.style
-    }
-
-    fn capabilities(&self) -> Capabilities {
-        // Hover and click state change what handlers see, never layout or
-        // paint. Without handlers, its hover state is seen by nothing; a press
-        // still clears focus, so presses are always delivered.
-        Capabilities {
-            pure: true,
-            pointer_inert: self.on_click.is_none()
-                && self.on_hover.is_none()
-                && self.on_context_menu.is_none()
-                && self.drag.is_none(),
-        }
-    }
-
-    fn same_props(&self, previous: &dyn Element) -> bool {
-        let Some(previous) = (previous as &dyn Any).downcast_ref::<Div>() else {
-            return false;
-        };
-        // Handlers cannot be compared, so a div with any keeps the new instance.
-        !self.has_handlers()
-            && !previous.has_handlers()
-            && self.id == previous.id
-            && self.style == previous.style
-            && self.text_style == previous.text_style
-    }
-
-    fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
-        // Layout children first
-        let children = &mut self.children;
-        let child_nodes: SmallVec<_> = cx.with_text_style(&self.text_style, |cx| {
-            children.iter_mut().map(|child| child.layout(cx)).collect()
-        });
-
-        // Create this node
-        let taffy_style = style_to_taffy(&self.style);
-        let node = cx
-            .new_with_children(taffy_style, &child_nodes)
-            .expect("Failed to create layout node");
-
-        self.layout_node = Some(node);
-        self.child_nodes = child_nodes;
-        node
-    }
-
-    fn paint(&mut self, cx: &mut PaintContext) {
-        self.paint_div(cx);
-    }
-
-    fn unseen_reach(
-        &self,
-        taffy: &TaffyTree<ElementId>,
-        bounds: Bounds,
-        visible: &Bounds,
-    ) -> Option<Bounds> {
-        self.unseen_div_reach(taffy, bounds, visible)
-    }
-
-    fn refresh_text_geometry(&mut self, text_measurer: &mut TextMeasureCache) {
-        for child in &mut self.children {
-            child.refresh_text_geometry(text_measurer);
-        }
-    }
-
-    fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
-        let is_move = matches!(event.kind, PointerEventKind::Move);
-        let is_press = matches!(event.kind, PointerEventKind::Down);
-        // A release that ends a drag drops instead of clicking.
-        let dragging = cx.is_dragging();
-        let mut handled = false;
-
-        for (child, node) in self
-            .children
-            .iter_mut()
-            .zip(self.child_nodes.iter().copied())
-            .rev()
-        {
-            // As `AnyElement::handle_pointer_event` would, without the bounds.
-            if !is_press && child.pointer_inert() {
-                continue;
-            }
-            let child_bounds = cx.child_bounds(node).unwrap_or(cx.bounds());
-            let mut child_cx = cx.with_bounds(child_bounds);
-            let child_handled = child.handle_pointer_event(&mut child_cx, event);
-            if !is_move && child_handled {
-                handled = true;
-                break;
-            }
-        }
-
-        let inside = cx.contains_pointer(event.position);
-
-        if is_move && inside != self.hovered {
-            self.hovered = inside;
-            if let Some(handler) = &self.on_hover {
-                handler(inside);
-            }
-        }
-
-        if !handled && matches!(event.kind, PointerEventKind::Down) && !inside {
-            cx.clear_focus();
-        }
-
-        if event.button == Some(MouseButton::Right) {
-            if !handled
-                && is_press
-                && inside
-                && let Some(handler) = &self.on_context_menu
-            {
-                handler(event.position);
-                handled = true;
-            }
-            return handled;
-        }
-
-        if let Some(drag) = &mut self.drag
-            && drag.handle_pointer_event(cx, event, inside, handled)
-        {
-            handled = true;
-        }
-
-        if !handled
-            && matches!(event.kind, PointerEventKind::Up)
-            && inside
-            && !dragging
-            && let Some(handler) = &self.on_click
-        {
-            handler();
-            handled = true;
-        }
-
-        handled
-    }
-
-    fn handle_scroll_event(
-        &mut self,
-        cx: &mut EventContext,
-        event: &crate::core::event::ScrollEvent,
-    ) -> bool {
-        let focused = cx.focused_id();
-        let mut handled = false;
-
-        for (child, node) in self
-            .children
-            .iter_mut()
-            .zip(self.child_nodes.iter().copied())
-            .rev()
-        {
-            let child_bounds = cx.child_bounds(node).unwrap_or(cx.bounds());
-            let mut child_cx = cx.with_bounds(child_bounds);
-
-            if let Some(focused) = focused
-                && child.id() == Some(focused)
-            {
-                handled = child.handle_scroll_event(&mut child_cx, event);
-                break;
-            }
-
-            if child.handle_scroll_event(&mut child_cx, event) {
-                handled = true;
-                break;
-            }
-        }
-
-        handled
-    }
-
-    fn handle_key_event(
-        &mut self,
-        cx: &mut EventContext,
-        event: &crate::core::event::KeyEvent,
-    ) -> bool {
-        if let Some(focused) = cx.focused_id() {
-            for child in self.children.iter_mut().rev() {
-                if child.id() == Some(focused) {
-                    return child.handle_key_event(cx, event);
-                }
-            }
-        }
-
-        for child in self.children.iter_mut().rev() {
-            if child.handle_key_event(cx, event) {
-                return true;
-            }
-        }
-
-        false
-    }
-
-    fn dispatch_action(
-        &mut self,
-        cx: &mut EventContext,
-        action: &crate::core::action::ActionId,
-    ) -> crate::core::action::ActionOutcome {
-        let outcome = dispatch_action_to_children(&mut self.children, cx, action);
-        if outcome.is_handled() {
-            return outcome;
-        }
-        self.run_action(action)
-    }
-
-    fn handle_text_input_event(&mut self, cx: &mut EventContext, event: &TextInputEvent) -> bool {
-        if let Some(focused) = cx.focused_id() {
-            for child in self.children.iter_mut().rev() {
-                if child.id() == Some(focused) {
-                    return child.handle_text_input_event(cx, event);
-                }
-            }
-        }
-
-        for child in self.children.iter_mut().rev() {
-            if child.handle_text_input_event(cx, event) {
-                return true;
-            }
-        }
-
-        false
-    }
-
-    fn handle_text_input_command(
-        &mut self,
-        cx: &mut EventContext,
-        command: &TextInputCommand,
-    ) -> bool {
-        if let Some(focused) = cx.focused_id() {
-            for child in self.children.iter_mut().rev() {
-                if child.contains_id(focused) {
-                    return child.handle_text_input_command(cx, command);
-                }
-            }
-        }
-        self.children
-            .iter_mut()
-            .rev()
-            .any(|child| child.handle_text_input_command(cx, command))
-    }
-
-    fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
-        for child in self.children.iter_mut().rev() {
-            if child.handle_window_event(event) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn children(&self) -> &[AnyElement] {
-        &self.children
-    }
-
-    fn children_mut(&mut self) -> &mut [AnyElement] {
-        &mut self.children
     }
 }
 
@@ -745,5 +596,7 @@ pub fn div() -> Div {
 mod actions;
 mod drag;
 mod paint;
+mod element;
+mod reconcile;
 #[cfg(test)]
 mod tests;

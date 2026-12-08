@@ -270,6 +270,56 @@ pub trait Element: Any {
     fn contains_id(&self, id: ElementId) -> bool {
         self.id() == Some(id) || self.children().iter().any(|child| child.contains_id(id))
     }
+
+    /// Whether this subtree currently holds transient pointer/hover/drag state
+    /// that must receive suppressed Move/Up cleanup when filtered out.
+    #[doc(hidden)]
+    fn needs_pointer_cleanup(&self) -> bool {
+        true
+    }
+
+    /// Whether this element's own layout depends only on its props, inherited
+    /// text style, and children (never on pointer/focus/mutable event state),
+    /// so an unchanged instance in a retained pass may keep its layout nodes.
+    #[doc(hidden)]
+    fn layout_pure(&self) -> bool {
+        self.capabilities().pure
+    }
+
+    /// Whether this element's hit regions and overlays depend only on its
+    /// layout, its children, and mutations that request a redraw.
+    #[doc(hidden)]
+    fn hit_layout_pure(&self) -> bool {
+        self.capabilities().pure
+    }
+
+    /// Whether this element's paint output stays identical across frames when
+    /// it is not rebuilt, its layout and focus are unchanged, and no event
+    /// requested a redraw.
+    #[doc(hidden)]
+    fn state_paint_pure(&self) -> bool {
+        self.capabilities().pure
+    }
+
+    /// Whether this entire subtree satisfies [`Self::hit_layout_pure`].
+    #[doc(hidden)]
+    fn hit_layout_pure_subtree(&self) -> bool {
+        self.hit_layout_pure()
+            && self
+                .children()
+                .iter()
+                .all(|child| child.hit_layout_pure_subtree())
+    }
+
+    /// Whether this entire subtree satisfies [`Self::state_paint_pure`].
+    #[doc(hidden)]
+    fn state_paint_pure_subtree(&self) -> bool {
+        self.state_paint_pure()
+            && self
+                .children()
+                .iter()
+                .all(|child| child.state_paint_pure_subtree())
+    }
 }
 
 /// Static text that would only repeat its parent: under a control that names

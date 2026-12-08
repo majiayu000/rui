@@ -468,6 +468,17 @@ impl Element for SelectionScope {
         }
     }
 
+    fn needs_pointer_cleanup(&self) -> bool {
+        self.state.press.is_some()
+    }
+
+    fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
+        if matches!(event, crate::core::event::Event::Blur(_)) {
+            self.state.press = None;
+        }
+        self.child.handle_window_event(event)
+    }
+
     fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
         let inside = cx.contains_pointer(event.position);
         match event.kind {

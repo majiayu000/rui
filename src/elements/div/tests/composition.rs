@@ -72,20 +72,19 @@ fn test_div_element_trait_children() {
 #[test]
 fn test_div_on_click() {
     let d = Div::new().on_click(|| {});
-    assert!(d.on_click.is_some());
+    assert!(d.handlers.as_ref().is_some_and(|h| h.on_click.is_some()));
 }
 
 #[test]
 fn test_div_on_hover() {
     let d = Div::new().on_hover(|_hovered| {});
-    assert!(d.on_hover.is_some());
+    assert!(d.handlers.as_ref().is_some_and(|h| h.on_hover.is_some()));
 }
 
 #[test]
 fn test_div_no_event_handlers_by_default() {
     let d = Div::new();
-    assert!(d.on_click.is_none());
-    assert!(d.on_hover.is_none());
+    assert!(d.handlers.is_none());
 }
 
 // ==================== Element Trait ====================

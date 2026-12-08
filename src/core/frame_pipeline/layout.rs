@@ -46,13 +46,32 @@ impl FramePipeline {
         viewport_size: Size,
         focused: &mut Option<ElementId>,
     ) -> Result<Bounds, FramePipelineError> {
+        Self::layout_root_retained_with_focus_status(
+            root,
+            taffy,
+            nodes,
+            text_measurer,
+            viewport_size,
+            focused,
+        )
+        .map(|(bounds, _)| bounds)
+    }
+
+    pub(crate) fn layout_root_retained_with_focus_status<E: Element>(
+        root: &mut E,
+        taffy: &mut TaffyTree<ElementId>,
+        nodes: &mut LayoutNodes,
+        text_measurer: &mut TextMeasureCache,
+        viewport_size: Size,
+        focused: &mut Option<ElementId>,
+    ) -> Result<(Bounds, bool), FramePipelineError> {
         text_measurer.begin_frame();
         let mut layout_cx = LayoutContext::retained(taffy, viewport_size, text_measurer, nodes);
         layout_cx.focused = *focused;
         let root_node = root.layout(&mut layout_cx);
         *focused = layout_cx.focused;
-        Self::compute_root_layout(layout_cx, root_node, viewport_size)?;
-        Self::root_bounds(taffy, root_node)
+        let clean = Self::compute_root_layout_status(layout_cx, root_node, viewport_size)?;
+        Ok((Self::root_bounds(taffy, root_node)?, clean))
     }
 
     pub fn layout_root_with_text_measurer<E>(
@@ -77,8 +96,16 @@ impl FramePipeline {
         root_node: NodeId,
         viewport_size: Size,
     ) -> Result<(), FramePipelineError> {
+        Self::compute_root_layout_status(layout_cx, root_node, viewport_size).map(|_| ())
+    }
+
+    fn compute_root_layout_status(
+        layout_cx: LayoutContext<'_>,
+        root_node: NodeId,
+        viewport_size: Size,
+    ) -> Result<bool, FramePipelineError> {
         layout_cx
-            .compute_layout(
+            .compute_layout_with_status(
                 root_node,
                 taffy::Size {
                     width: AvailableSpace::Definite(viewport_size.width),

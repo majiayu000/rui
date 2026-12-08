@@ -6,6 +6,17 @@ use crate::core::SharedStr;
 use crate::renderer::text::FastMap;
 use smallvec::SmallVec;
 
+
+#[path = "layout_style.rs"]
+mod layout_style;
+#[path = "layout_text.rs"]
+mod layout_text;
+pub use layout_style::style_to_taffy;
+pub(crate) use layout_style::style_dimension_or;
+use layout_style::{style_to_taffy_with_size, taffy_style_matches};
+pub(crate) use layout_text::{RichLines, RichWrapRequest, TextWrapRequest, WrappedLines};
+pub(super) use layout_text::MeasuredText;
+use layout_text::OwnedNodes;
 /// Source of [`LayoutNodes`] epochs: a new one whenever the kept nodes are
 /// started over, so layout recorded against old nodes is never reused.
 static NEXT_LAYOUT_EPOCH: AtomicU64 = AtomicU64::new(1);
@@ -30,119 +41,18 @@ pub struct LayoutContext<'a> {
     /// changed while their taffy style did not.
     pub(super) previous_measured_text: FastMap<NodeId, MeasuredText>,
     /// Identity of the element whose children are being laid out.
-    pub(super) identity_parent: ElementId,
+    pub(crate) identity_parent: ElementId,
     /// Position the next child laid out under `identity_parent` takes.
     pub(super) next_child_index: u64,
-}
-
-/// Lines of a wrapped text, filled in once layout has given it a width.
-pub(crate) type WrappedLines = Rc<RefCell<Option<Arc<WrappedText>>>>;
-
-/// What a wrapped text leaf needs to be measured at any width.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TextWrapRequest {
-    pub(crate) content: SharedStr,
-    pub(crate) font_size: f32,
-    pub(crate) font_weight: u16,
-    pub(crate) font_family: Option<Arc<str>>,
-    pub(crate) line_height: f32,
-    pub(crate) max_lines: Option<usize>,
-}
-
-impl TextWrapRequest {
-    fn request(&self) -> TextRequest<'_> {
-        TextRequest::new(
-            &self.content,
-            self.font_size,
-            self.font_weight,
-            self.font_family.as_deref(),
-            self.line_height,
-        )
-    }
-
-    fn wrap(&self, measurer: &mut TextMeasureCache, width: f32) -> Arc<WrappedText> {
-        match measurer.wrap_shared(self.request(), width, self.max_lines) {
-            Ok(wrapped) => wrapped,
-            Err(err) => panic!("text layout failed: {:?}", err),
-        }
-    }
-
-    fn wrapped_size(&self, measurer: &mut TextMeasureCache, width: f32) -> Size {
-        match measurer.wrapped_size(self.request(), width, self.max_lines) {
-            Ok(size) => size,
-            Err(err) => panic!("text layout failed: {:?}", err),
-        }
-    }
-}
-
-/// Lines of a rich text, filled in once layout has given it a width.
-pub(crate) type RichLines = Rc<RefCell<Option<Arc<RichWrapped>>>>;
-
-/// What a rich text leaf needs to be measured at any width.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct RichWrapRequest {
-    pub(crate) content: Arc<str>,
-    pub(crate) spans: Vec<RichSpan>,
-    pub(crate) max_lines: Option<usize>,
+    /// Whether `identity_parent` is unchanged since the parent's previous layout.
+    pub(crate) parent_id_unchanged: bool,
+    /// Whether an element computed a detached subtree during this pass.
+    subtree_computed: bool,
+    /// True while this retained pass kept every node and element layout unchanged.
+    pub(crate) tree_clean: bool,
 }
 
 #[derive(Debug)]
-pub(super) enum MeasuredText {
-    Plain {
-        request: TextWrapRequest,
-        lines: WrappedLines,
-    },
-    Rich {
-        request: RichWrapRequest,
-        lines: RichLines,
-    },
-}
-
-impl MeasuredText {
-    fn size(&self, measurer: &mut TextMeasureCache, width: f32) -> Size {
-        match self {
-            Self::Plain { request, .. } => request.wrapped_size(measurer, width),
-            Self::Rich { request, .. } => match measurer.wrapped_rich_size(
-                &request.content,
-                &request.spans,
-                width,
-                request.max_lines,
-            ) {
-                Ok(size) => size,
-                Err(err) => panic!("rich text layout failed: {:?}", err),
-            },
-        }
-    }
-
-    /// Break the text at its final `width` and hand the lines to its element.
-    fn break_lines(&self, measurer: &mut TextMeasureCache, width: f32) {
-        match self {
-            Self::Plain { request, lines } => {
-                *lines.borrow_mut() = Some(request.wrap(measurer, width));
-            }
-            Self::Rich { request, lines } => {
-                let wrapped =
-                    measurer.wrap_rich(&request.content, &request.spans, width, request.max_lines);
-                match wrapped {
-                    Ok(wrapped) => *lines.borrow_mut() = Some(wrapped),
-                    Err(err) => panic!("rich text layout failed: {:?}", err),
-                }
-            }
-        }
-    }
-
-    fn same_request(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Plain { request: a, .. }, Self::Plain { request: b, .. }) => a == b,
-            (Self::Rich { request: a, .. }, Self::Rich { request: b, .. }) => a == b,
-            _ => false,
-        }
-    }
-}
-
-/// Where in the previous pass's nodes one element's nodes are, in creation order.
-type OwnedNodes = SmallVec<[u32; 1]>;
-
 /// Layout nodes kept from one frame to the next.
 ///
 /// A retained layout pass hands each element the nodes the element with the same
@@ -152,7 +62,6 @@ type OwnedNodes = SmallVec<[u32; 1]>;
 /// when they moved: a scrolled list's rows keep their nodes. A change of tree shape
 /// costs more restyling but stays correct: every node's style and children are
 /// still written.
-#[derive(Debug)]
 pub struct LayoutNodes {
     /// Nodes of the last pass in creation order, each with the element that made it.
     pub(super) nodes: Vec<(ElementId, NodeId)>,
@@ -165,6 +74,7 @@ pub struct LayoutNodes {
     /// Node count of the tree after the last retained pass. Anything else means the
     /// tree was changed outside a retained pass and the kept ids are stale.
     tree_node_count: usize,
+    last_computed: Option<(NodeId, taffy::Size<AvailableSpace>)>,
     measured_text: FastMap<NodeId, MeasuredText>,
 }
 
@@ -177,6 +87,7 @@ impl Default for LayoutNodes {
             spare_claimed: Vec::new(),
             epoch: next_layout_epoch(),
             tree_node_count: 0,
+            last_computed: None,
             measured_text: FastMap::default(),
         }
     }
@@ -204,6 +115,10 @@ pub(super) struct RetainedPass<'a> {
     pub(super) previous: Vec<(ElementId, NodeId)>,
     /// Which of `previous` this pass reused.
     claimed: Vec<bool>,
+    /// Highest `index + 1` claimed so far, so `start >= max_claimed` skips scanning `claimed`.
+    max_claimed: usize,
+    /// Total count of claimed nodes, so `claimed_count == previous.len()` skips removal scan.
+    claimed_count: usize,
     /// Where the next element's nodes most likely are in `previous`: right after
     /// the last ones reused, as long as the tree keeps its order.
     next: usize,
@@ -216,6 +131,7 @@ pub(super) struct RetainedPass<'a> {
 impl<'a> RetainedPass<'a> {
     fn new(kept: &'a mut LayoutNodes) -> Self {
         let previous = std::mem::replace(&mut kept.nodes, std::mem::take(&mut kept.spare_nodes));
+        kept.nodes.reserve(previous.len());
         let mut claimed = std::mem::take(&mut kept.spare_claimed);
         claimed.resize(previous.len(), false);
         let owners = std::mem::take(&mut kept.spare_owners);
@@ -223,6 +139,8 @@ impl<'a> RetainedPass<'a> {
             kept,
             previous,
             claimed,
+            max_claimed: 0,
+            claimed_count: 0,
             next: 0,
             owners,
             owners_built: false,
@@ -237,11 +155,16 @@ impl<'a> RetainedPass<'a> {
     /// The first node `owner` made in the previous pass that this pass has not
     /// reused yet.
     fn take_previous(&mut self, owner: ElementId) -> Option<NodeId> {
+        if self.previous.is_empty() {
+            return None;
+        }
         let index = match self.previous.get(self.next) {
             Some((made_by, _)) if *made_by == owner && !self.claimed[self.next] => self.next,
             _ => self.find(owner)?,
         };
         self.claimed[index] = true;
+        self.max_claimed = self.max_claimed.max(index + 1);
+        self.claimed_count += 1;
         self.next = index + 1;
         Some(self.previous[index].1)
     }
@@ -270,17 +193,42 @@ impl<'a> RetainedPass<'a> {
     /// root's last, so they are when `last` still sits at the end. Not when one
     /// was reused already. Returns `last`.
     pub(super) fn keep_range(&mut self, start: usize, end: usize, last: NodeId) -> Option<NodeId> {
-        let claimed = self.claimed.get(start..end)?;
-        if start == end
-            || self.previous[end - 1].1 != last
-            || claimed.iter().any(|claimed| *claimed)
-        {
+        if start >= end || end > self.previous.len() || self.previous[end - 1].1 != last {
+            return None;
+        }
+        if start < self.max_claimed && self.claimed[start..end].iter().any(|claimed| *claimed) {
             return None;
         }
         self.claimed[start..end].fill(true);
+        self.max_claimed = self.max_claimed.max(end);
+        self.claimed_count += end - start;
         self.kept.nodes.extend_from_slice(&self.previous[start..end]);
         self.next = end;
-        Some(self.previous[end - 1].1)
+        Some(last)
+    }
+
+    /// Fast path to claim `expected_node` when it sits next for `owner`.
+    fn claim_expected(&mut self, owner: ElementId, expected_node: NodeId) -> bool {
+        if let Some((made_by, node)) = self.previous.get(self.next)
+            && *made_by == owner
+            && *node == expected_node
+            && !self.claimed[self.next]
+        {
+            let index = self.next;
+            self.claimed[index] = true;
+            self.max_claimed = self.max_claimed.max(index + 1);
+            self.claimed_count += 1;
+            self.next = index + 1;
+            self.kept.nodes.push((owner, expected_node));
+            return true;
+        }
+        false
+    }
+
+    /// Whether every node from `previous` was reused.
+    #[inline]
+    fn all_claimed(&self) -> bool {
+        self.claimed_count == self.previous.len()
     }
 
     /// Remove nodes the previous pass had and this one did not reuse.
@@ -289,12 +237,16 @@ impl<'a> RetainedPass<'a> {
             kept,
             mut previous,
             mut claimed,
+            claimed_count,
             mut owners,
             ..
         } = self;
-        for ((_, node), claimed) in previous.iter().zip(&claimed) {
-            if !claimed {
-                let _ = taffy.remove(*node);
+        if claimed_count < previous.len() {
+            kept.last_computed = None;
+            for ((_, node), claimed) in previous.iter().zip(&claimed) {
+                if !claimed {
+                    let _ = taffy.remove(*node);
+                }
             }
         }
         previous.clear();
@@ -318,6 +270,14 @@ enum LayoutTextMeasurer<'a> {
     Borrowed(&'a mut TextMeasureCache),
 }
 
+thread_local! {
+    static DEFAULT_TEXT_STYLE: Rc<TextStyle> = Rc::default();
+}
+
+fn default_text_style() -> Rc<TextStyle> {
+    DEFAULT_TEXT_STYLE.with(Rc::clone)
+}
+
 impl<'a> LayoutContext<'a> {
     pub fn new(taffy: &'a mut TaffyTree<ElementId>, available_space: Size) -> Self {
         Self::with_measurer(
@@ -334,17 +294,21 @@ impl<'a> LayoutContext<'a> {
         text_measurer: LayoutTextMeasurer<'a>,
         retained: Option<RetainedPass<'a>>,
     ) -> Self {
+        let tree_clean = retained.is_some();
         Self {
             taffy,
             available_space,
             focused: None,
             text_measurer,
             retained,
-            text_style: Rc::default(),
+            text_style: default_text_style(),
             measured_text: FastMap::default(),
             previous_measured_text: FastMap::default(),
             identity_parent: ElementId::ROOT,
             next_child_index: 0,
+            parent_id_unchanged: true,
+            subtree_computed: false,
+            tree_clean,
         }
     }
 
@@ -356,10 +320,16 @@ impl<'a> LayoutContext<'a> {
         text_measurer: &'a mut TextMeasureCache,
         kept: &'a mut LayoutNodes,
     ) -> Self {
-        if kept.tree_node_count != taffy.total_node_count() {
+        if kept.tree_node_count != taffy.total_node_count()
+            || kept
+                .nodes
+                .last()
+                .is_some_and(|(_, node)| taffy.style(*node).is_err())
+        {
             taffy.clear();
             kept.nodes.clear();
             kept.measured_text.clear();
+            kept.last_computed = None;
             kept.epoch = next_layout_epoch();
         }
         let previous_measured_text = std::mem::take(&mut kept.measured_text);
@@ -381,30 +351,62 @@ impl<'a> LayoutContext<'a> {
     /// finishes the pass.
     pub fn finish(mut self) {
         if let Some(pass) = self.retained.take() {
-            pass.finish(self.taffy).measured_text = std::mem::take(&mut self.measured_text);
+            let kept = pass.finish(self.taffy);
+            kept.last_computed = None;
+            kept.measured_text = std::mem::take(&mut self.measured_text);
         }
     }
 
     /// Finish the pass and lay out the tree under `root`, measuring wrapped text
     /// against the width its parent offers it.
     pub fn compute_layout(
-        mut self,
+        self,
         root: NodeId,
         available_space: taffy::Size<AvailableSpace>,
     ) -> taffy::TaffyResult<()> {
-        let kept = self.retained.take().map(|pass| pass.finish(self.taffy));
-        self.compute_subtree(root, available_space)?;
-        let measurer = match &mut self.text_measurer {
-            LayoutTextMeasurer::Owned(cache) => cache,
-            LayoutTextMeasurer::Borrowed(cache) => &mut **cache,
-        };
-        for (node, text) in &self.measured_text {
-            text.break_lines(measurer, self.taffy.unrounded_layout(*node).size.width);
+        self.compute_layout_with_status(root, available_space)
+            .map(|_| ())
+    }
+
+    /// Finish the pass, compute layout if dirty, and return whether the entire
+    /// retained tree and every pure element's layout stayed completely unchanged.
+    pub(crate) fn compute_layout_with_status(
+        mut self,
+        root: NodeId,
+        available_space: taffy::Size<AvailableSpace>,
+    ) -> taffy::TaffyResult<bool> {
+        let subtree_computed = self.subtree_computed;
+        let all_claimed = self.retained.as_ref().is_some_and(RetainedPass::all_claimed);
+        let mut kept = self.retained.take().map(|pass| pass.finish(self.taffy));
+        let clean_root = kept
+            .as_ref()
+            .is_some_and(|k| k.last_computed == Some((root, available_space)))
+            && !self.taffy.dirty(root).unwrap_or(true);
+        if !clean_root {
+            self.compute_subtree(root, available_space)?;
         }
-        if let Some(kept) = kept {
+        if !self.measured_text.is_empty() {
+            let measurer = match &mut self.text_measurer {
+                LayoutTextMeasurer::Owned(cache) => cache,
+                LayoutTextMeasurer::Borrowed(cache) => &mut **cache,
+            };
+            let font_gen = measurer.current_font_generation();
+            let break_all = !clean_root || subtree_computed;
+            for (node, text) in &self.measured_text {
+                if break_all || text.needs_lines() {
+                    text.break_lines(
+                        measurer,
+                        self.taffy.unrounded_layout(*node).size.width,
+                        font_gen,
+                    );
+                }
+            }
+        }
+        if let Some(kept) = &mut kept {
+            kept.last_computed = Some((root, available_space));
             kept.measured_text = std::mem::take(&mut self.measured_text);
         }
-        Ok(())
+        Ok(self.tree_clean && all_claimed && clean_root && !subtree_computed)
     }
 
     /// Measure a subtree without ending the retained pass. Final root layout
@@ -414,6 +416,8 @@ impl<'a> LayoutContext<'a> {
         root: NodeId,
         available_space: taffy::Size<AvailableSpace>,
     ) -> taffy::TaffyResult<()> {
+        self.subtree_computed = true;
+        self.tree_clean = false;
         let measured = &self.measured_text;
         if measured.is_empty() {
             self.taffy.compute_layout(root, available_space)?;
@@ -478,42 +482,131 @@ impl<'a> LayoutContext<'a> {
         self.new_with_children(style, &[])
     }
 
+    /// Like [`Self::new_leaf`], comparing directly against `&Style` on retained
+    /// hits so no `taffy::Style` is constructed when unchanged.
+    pub(crate) fn new_leaf_with_style(
+        &mut self,
+        style: &Style,
+        size_override: Option<taffy::Size<Dimension>>,
+    ) -> taffy::TaffyResult<NodeId> {
+        self.new_with_children_style(style, size_override, &[])
+    }
+
     /// A leaf measured by taffy as text wrapped to the width it is offered.
     /// `lines` receives the final lines in [`Self::compute_layout`].
-    pub(crate) fn new_wrapped_text_leaf(
+    pub(crate) fn new_wrapped_text_leaf_style(
         &mut self,
-        style: taffy::Style,
+        style: &Style,
         request: TextWrapRequest,
         lines: WrappedLines,
     ) -> taffy::TaffyResult<NodeId> {
         *lines.borrow_mut() = None;
-        self.new_measured_text_leaf(style, MeasuredText::Plain { request, lines })
+        self.new_measured_text_leaf_style(
+            style,
+            MeasuredText::Plain {
+                request,
+                lines,
+                last_broken: Cell::new(None),
+            },
+        )
     }
 
     /// A leaf measured by taffy as rich text wrapped to the width it is
     /// offered. `lines` receives the final lines in [`Self::compute_layout`].
-    pub(crate) fn new_rich_text_leaf(
+    pub(crate) fn new_rich_text_leaf_style(
         &mut self,
-        style: taffy::Style,
+        style: &Style,
         request: RichWrapRequest,
         lines: RichLines,
     ) -> taffy::TaffyResult<NodeId> {
         *lines.borrow_mut() = None;
-        self.new_measured_text_leaf(style, MeasuredText::Rich { request, lines })
+        self.new_measured_text_leaf_style(
+            style,
+            MeasuredText::Rich {
+                request,
+                lines,
+                last_broken: Cell::new(None),
+            },
+        )
     }
 
-    fn new_measured_text_leaf(
+    fn new_measured_text_leaf_style(
         &mut self,
-        style: taffy::Style,
+        style: &Style,
         text: MeasuredText,
     ) -> taffy::TaffyResult<NodeId> {
-        let node = self.reuse_or_create(style, &[])?;
+        let node = self.reuse_or_create_style(style, None, &[])?;
         let previous = self.previous_measured_text.remove(&node);
-        if previous.is_none_or(|previous| !previous.same_request(&text)) {
+        if let Some(previous) = previous
+            && previous.same_request(&text)
+        {
+            text.copy_cached_hash_from(&previous);
+        } else {
+            self.tree_clean = false;
             self.taffy.mark_dirty(node)?;
         }
         self.measured_text.insert(node, text);
         Ok(node)
+    }
+
+    /// Current retained pass epoch, or `0` for non-retained passes.
+    #[inline]
+    pub(crate) fn retained_epoch(&self) -> u64 {
+        self.retained.as_ref().map_or(0, |pass| pass.kept.epoch)
+    }
+
+    /// Whether the previous retained pass recorded no wrapped/rich measured text.
+    #[inline]
+    pub(crate) fn previous_measured_text_is_empty(&self) -> bool {
+        self.previous_measured_text.is_empty()
+    }
+
+    /// Inherited text style pointer for chunk equivalence checks.
+    #[inline]
+    pub(crate) fn text_style_rc(&self) -> &Rc<TextStyle> {
+        &self.text_style
+    }
+
+    /// Keep a contiguous chunk `start..end` of retained nodes ending at `last`,
+    /// advancing `next_child_index` to `end_child_index`.
+    #[inline]
+    pub(crate) fn keep_chunk_range(
+        &mut self,
+        start: usize,
+        end: usize,
+        last: NodeId,
+        end_child_index: u64,
+    ) -> bool {
+        let Some(pass) = self.retained.as_mut() else {
+            return false;
+        };
+        if pass.cursor() != start || pass.keep_range(start, end, last).is_none() {
+            return false;
+        }
+        self.next_child_index = end_child_index;
+        true
+    }
+
+    /// Reuse `expected_node` without restyling or scanning `child_count` children
+    /// when the caller knows neither its style nor its `NodeId` child list changed
+    /// since `expected_node` was updated in `expected_epoch`.
+    pub(crate) fn reuse_unchanged_container(
+        &mut self,
+        expected_node: NodeId,
+        expected_epoch: u64,
+        child_count: usize,
+    ) -> Option<NodeId> {
+        let pass = self.retained.as_mut()?;
+        if expected_epoch == 0
+            || pass.kept.epoch != expected_epoch
+            || self.taffy.child_count(expected_node) != child_count
+            || (!self.previous_measured_text.is_empty()
+                && self.previous_measured_text.contains_key(&expected_node))
+        {
+            return None;
+        }
+        pass.claim_expected(self.identity_parent, expected_node)
+            .then_some(expected_node)
     }
 
     /// A layout node with `children`, reused from the previous pass when retained.
@@ -527,7 +620,75 @@ impl<'a> LayoutContext<'a> {
         if !self.previous_measured_text.is_empty()
             && self.previous_measured_text.remove(&node).is_some()
         {
+            self.tree_clean = false;
             self.taffy.mark_dirty(node)?;
+        }
+        Ok(node)
+    }
+
+    /// Like [`Self::new_with_children`], comparing directly against `&Style` on
+    /// retained hits without constructing a temporary `taffy::Style`.
+    pub(crate) fn new_with_children_style(
+        &mut self,
+        style: &Style,
+        size_override: Option<taffy::Size<Dimension>>,
+        children: &[NodeId],
+    ) -> taffy::TaffyResult<NodeId> {
+        let node = self.reuse_or_create_style(style, size_override, children)?;
+        if !self.previous_measured_text.is_empty()
+            && self.previous_measured_text.remove(&node).is_some()
+        {
+            self.tree_clean = false;
+            self.taffy.mark_dirty(node)?;
+        }
+        Ok(node)
+    }
+
+    fn reuse_or_create_style(
+        &mut self,
+        style: &Style,
+        size_override: Option<taffy::Size<Dimension>>,
+        children: &[NodeId],
+    ) -> taffy::TaffyResult<NodeId> {
+        let Some(pass) = self.retained.as_mut() else {
+            self.tree_clean = false;
+            let taffy_style = style_to_taffy_with_size(style, size_override);
+            return if children.is_empty() {
+                self.taffy.new_leaf(taffy_style)
+            } else {
+                self.taffy.new_with_children(taffy_style, children)
+            };
+        };
+        let owner = self.identity_parent;
+        let Some(node) = pass.take_previous(owner) else {
+            self.tree_clean = false;
+            let taffy_style = style_to_taffy_with_size(style, size_override);
+            let node = if children.is_empty() {
+                self.taffy.new_leaf(taffy_style)?
+            } else if pass.previous.is_empty() {
+                self.taffy.new_with_children(taffy_style, children)?
+            } else {
+                let node = self.taffy.new_leaf(taffy_style)?;
+                self.taffy.set_children(node, children)?;
+                node
+            };
+            pass.push(owner, node);
+            return Ok(node);
+        };
+        pass.push(owner, node);
+        if !taffy_style_matches(self.taffy.style(node)?, style, size_override) {
+            self.tree_clean = false;
+            self.taffy
+                .set_style(node, style_to_taffy_with_size(style, size_override))?;
+        }
+        let same_children = self.taffy.child_count(node) == children.len()
+            && children
+                .iter()
+                .enumerate()
+                .all(|(index, child)| self.taffy.child_at_index(node, index).ok() == Some(*child));
+        if !same_children {
+            self.tree_clean = false;
+            self.taffy.set_children(node, children)?;
         }
         Ok(node)
     }
@@ -538,11 +699,13 @@ impl<'a> LayoutContext<'a> {
         children: &[NodeId],
     ) -> taffy::TaffyResult<NodeId> {
         let Some(pass) = self.retained.as_mut() else {
+            self.tree_clean = false;
             return self.taffy.new_with_children(style, children);
         };
         // Nodes belong to the element being laid out.
         let owner = self.identity_parent;
         let Some(node) = pass.take_previous(owner) else {
+            self.tree_clean = false;
             // `set_children`, unlike `new_with_children`, detaches each child from
             // the parent it had last pass, which that parent may still list.
             let node = self.taffy.new_leaf(style)?;
@@ -554,6 +717,7 @@ impl<'a> LayoutContext<'a> {
         };
         pass.push(owner, node);
         if *self.taffy.style(node)? != style {
+            self.tree_clean = false;
             self.taffy.set_style(node, style)?;
         }
         let same_children = self.taffy.child_count(node) == children.len()
@@ -562,6 +726,7 @@ impl<'a> LayoutContext<'a> {
                 .enumerate()
                 .all(|(index, child)| self.taffy.child_at_index(node, index).ok() == Some(*child));
         if !same_children {
+            self.tree_clean = false;
             self.taffy.set_children(node, children)?;
         }
         Ok(node)
@@ -590,105 +755,3 @@ impl<'a> LayoutContext<'a> {
     }
 }
 
-fn dimension_to_taffy(dimension: StyleDimension) -> Dimension {
-    match dimension {
-        StyleDimension::Px(value) => Dimension::Length(value),
-        StyleDimension::Percent(value) => Dimension::Percent(value / 100.0),
-        StyleDimension::Auto => Dimension::Auto,
-        StyleDimension::Fill => Dimension::Percent(1.0),
-    }
-}
-
-fn dimension_or_px(
-    dimension: Option<StyleDimension>,
-    pixels: Option<f32>,
-    fallback: Dimension,
-) -> Dimension {
-    dimension
-        .map(dimension_to_taffy)
-        .or_else(|| pixels.map(Dimension::Length))
-        .unwrap_or(fallback)
-}
-
-pub(crate) fn style_dimension_or(
-    dimension: Option<StyleDimension>,
-    pixels: Option<f32>,
-    fallback: Dimension,
-) -> Dimension {
-    dimension_or_px(dimension, pixels, fallback)
-}
-
-/// Convert Taffy style to our style
-pub fn style_to_taffy(style: &Style) -> taffy::Style {
-    taffy::Style {
-        display: match style.display {
-            crate::core::style::Display::Flex => taffy::Display::Flex,
-            crate::core::style::Display::Block => taffy::Display::Block,
-            crate::core::style::Display::None => taffy::Display::None,
-        },
-        position: match style.position {
-            crate::core::style::Position::Relative => taffy::Position::Relative,
-            crate::core::style::Position::Absolute => taffy::Position::Absolute,
-        },
-        flex_direction: match style.flex_direction {
-            crate::core::style::FlexDirection::Row => taffy::FlexDirection::Row,
-            crate::core::style::FlexDirection::Column => taffy::FlexDirection::Column,
-            crate::core::style::FlexDirection::RowReverse => taffy::FlexDirection::RowReverse,
-            crate::core::style::FlexDirection::ColumnReverse => taffy::FlexDirection::ColumnReverse,
-        },
-        justify_content: Some(match style.justify_content {
-            crate::core::style::JustifyContent::FlexStart => taffy::JustifyContent::FlexStart,
-            crate::core::style::JustifyContent::FlexEnd => taffy::JustifyContent::FlexEnd,
-            crate::core::style::JustifyContent::Center => taffy::JustifyContent::Center,
-            crate::core::style::JustifyContent::SpaceBetween => taffy::JustifyContent::SpaceBetween,
-            crate::core::style::JustifyContent::SpaceAround => taffy::JustifyContent::SpaceAround,
-            crate::core::style::JustifyContent::SpaceEvenly => taffy::JustifyContent::SpaceEvenly,
-        }),
-        align_items: Some(match style.align_items {
-            crate::core::style::AlignItems::FlexStart => taffy::AlignItems::FlexStart,
-            crate::core::style::AlignItems::FlexEnd => taffy::AlignItems::FlexEnd,
-            crate::core::style::AlignItems::Center => taffy::AlignItems::Center,
-            crate::core::style::AlignItems::Stretch => taffy::AlignItems::Stretch,
-            crate::core::style::AlignItems::Baseline => taffy::AlignItems::Baseline,
-        }),
-        flex_grow: style.flex_grow,
-        flex_shrink: style.flex_shrink,
-        gap: taffy::Size {
-            width: LengthPercentage::Length(style.gap),
-            height: LengthPercentage::Length(style.gap),
-        },
-        size: taffy::Size {
-            width: dimension_or_px(style.dimensions.width, style.width, Dimension::Auto),
-            height: dimension_or_px(style.dimensions.height, style.height, Dimension::Auto),
-        },
-        min_size: taffy::Size {
-            width: dimension_or_px(style.dimensions.min_width, style.min_width, Dimension::Auto),
-            height: dimension_or_px(
-                style.dimensions.min_height,
-                style.min_height,
-                Dimension::Auto,
-            ),
-        },
-        max_size: taffy::Size {
-            width: dimension_or_px(style.dimensions.max_width, style.max_width, Dimension::Auto),
-            height: dimension_or_px(
-                style.dimensions.max_height,
-                style.max_height,
-                Dimension::Auto,
-            ),
-        },
-        margin: taffy::Rect {
-            top: LengthPercentageAuto::Length(style.margin.top),
-            right: LengthPercentageAuto::Length(style.margin.right),
-            bottom: LengthPercentageAuto::Length(style.margin.bottom),
-            left: LengthPercentageAuto::Length(style.margin.left),
-        },
-        padding: taffy::Rect {
-            top: LengthPercentage::Length(style.padding.top),
-            right: LengthPercentage::Length(style.padding.right),
-            bottom: LengthPercentage::Length(style.padding.bottom),
-            left: LengthPercentage::Length(style.padding.left),
-        },
-        ..Default::default()
-    }
-}

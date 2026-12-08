@@ -6,7 +6,7 @@
 
 use super::Presenter;
 use crate::core::ElementId;
-use crate::core::action::{focus_order, scope_contains, sync_focus};
+use crate::core::action::{can_refocus, focus_order, scope_contains, sync_focus};
 use crate::core::geometry::Bounds;
 use crate::elements::Element;
 use crate::elements::element::{PointerEvent, PointerEventKind};
@@ -38,8 +38,7 @@ where
         let light = overlays
             .as_deref()
             .is_some_and(|overlays| overlays.iter().any(|overlay| overlay.light_dismiss));
-        // Without a target every element sees the press anyway.
-        if !light || target.is_none() || event.kind != PointerEventKind::Down {
+        if !light || event.kind != PointerEventKind::Down {
             return false;
         }
         let overlays = overlays.clone();
@@ -71,17 +70,30 @@ where
         let mut next = self.focused_element;
         // Closed modals hand focus back to whoever had it before the first of them.
         let mut opener = None;
+        let mut closed_modals = Vec::new();
         while let Some(&(modal, had_focus)) = self.modal_openers.last() {
             if modals.contains(&modal) {
                 break;
             }
             self.modal_openers.pop();
+            closed_modals.push(modal);
             opener = Some(had_focus);
         }
+        // Drop any non-top modal that also closed.
+        self.modal_openers.retain(|(modal, _)| {
+            let keep = modals.contains(modal);
+            if !keep {
+                closed_modals.push(*modal);
+            }
+            keep
+        });
+        let remaining_modal = modals.last().copied();
         if let Some(opener) = opener
-            && next.is_none_or(|focused| !self.root.contains_id(focused))
+            && next.is_none_or(|focused| {
+                !self.root.contains_id(focused) || closed_modals.contains(&focused)
+            })
         {
-            next = opener.filter(|opener| self.root.contains_id(*opener));
+            next = opener.filter(|opener| can_refocus(&self.root, *opener, remaining_modal));
         }
 
         // A modal that opened takes focus, unless it already has it.

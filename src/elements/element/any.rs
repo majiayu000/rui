@@ -4,10 +4,14 @@
 use super::element_box::ElementBox;
 use super::*;
 
+
+#[path = "any_ops.rs"]
+mod ops;
 /// Type-erased element wrapper
 pub struct AnyElement {
     pub(super) inner: ElementBox,
-    stable_id: Option<ElementId>,
+    /// Stable identity assigned by layout; valid when `paint_record.has_stable_id`.
+    stable_id: ElementId,
     /// Layout of a memoizable subtree, which the next retained pass can keep.
     layout_record: Option<LayoutRecord>,
     /// Paint of a memoizable subtree, which the next frame can replay.
@@ -15,42 +19,145 @@ pub struct AnyElement {
     pub(super) paint_record: PaintSlot,
 }
 
-/// Frame and index of an element's [`PaintRecord`] in the scene, with a flag
-/// that fits in the same word.
+const SLOT_CONTAINS_VIEWS: u8 = 1 << 0;
+const SLOT_HAS_UNRENDERED_VIEWS: u8 = 1 << 1;
+const SLOT_KEYED: u8 = 1 << 2;
+const SLOT_IS_VIEW: u8 = 1 << 3;
+const SLOT_IS_LEAF_DIV: u8 = 1 << 4;
+const SLOT_HAS_EXPLICIT_ID: u8 = 1 << 5;
+const SLOT_MAY_NEED_CLEANUP: u8 = 1 << 6;
+const SLOT_IS_SIMPLE_LEAF: u8 = 1 << 7;
+
+/// Fast dirty-view set avoiding SipHash probes for the common 0- and 1-view frames.
+pub(crate) enum DirtyViews<'a> {
+    None,
+    One(crate::core::entity::EntityId),
+    Many(&'a std::collections::HashSet<crate::core::entity::EntityId>),
+}
+
+impl<'a> DirtyViews<'a> {
+    pub(crate) fn from_set(set: &'a std::collections::HashSet<crate::core::entity::EntityId>) -> Self {
+        match set.len() {
+            0 => Self::None,
+            1 => Self::One(*set.iter().next().unwrap()),
+            _ => Self::Many(set),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, id: crate::core::entity::EntityId) -> bool {
+        match self {
+            Self::None => false,
+            Self::One(only) => *only == id,
+            Self::Many(set) => set.contains(&id),
+        }
+    }
+}
+
+/// Compact concrete-type tag for hot elements, stored in [`PaintSlot`]'s free
+/// padding byte so reconciliation avoids dynamic `TypeId` vtable dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum ElemTag {
+    Other = 0,
+    Div = 1,
+    Text = 2,
+    View = 3,
+    VirtualList = 4,
+    VariableList = 5,
+}
+
+/// Frame and index of an element's [`PaintRecord`] in the scene, with bitflags
+/// packed into the remaining bytes of the second word.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PaintSlot {
     /// 0 when there is no record; scene frames start at 1.
     frame: u64,
     index: u32,
-    /// The subtree holds a view, so a frame that renders views visits it.
-    contains_views: bool,
-    /// The element has a key to pair it with when its siblings move, so
-    /// unkeyed siblings pair without asking.
-    pub(super) keyed: bool,
+    flags: u8,
+    /// Whether `AnyElement::stable_id` has been assigned by layout.
+    has_stable_id: bool,
+    tag: ElemTag,
 }
 
 impl PaintSlot {
+    #[inline]
     fn get(&self) -> Option<(u64, u32)> {
         (self.frame != 0).then_some((self.frame, self.index))
     }
 
+    #[inline]
     fn set(&mut self, record: Option<(u64, u32)>) {
         (self.frame, self.index) = record.unwrap_or((0, 0));
     }
 
+    #[inline]
     fn take(&mut self) -> Option<(u64, u32)> {
         let record = self.get();
         self.set(None);
         record
     }
+
+    #[inline]
+    pub(super) fn is_keyed(&self) -> bool {
+        self.flags & SLOT_KEYED != 0
+    }
+
+    #[inline]
+    pub(super) fn has_explicit_id(&self) -> bool {
+        self.flags & SLOT_HAS_EXPLICIT_ID != 0
+    }
+
+    #[inline]
+    fn contains_views(&self) -> bool {
+        self.flags & SLOT_CONTAINS_VIEWS != 0
+    }
+
+    #[inline]
+    fn has_unrendered_views(&self) -> bool {
+        self.flags & SLOT_HAS_UNRENDERED_VIEWS != 0
+    }
+
+    #[inline]
+    fn clear_unrendered_views(&mut self) {
+        self.flags &= !SLOT_HAS_UNRENDERED_VIEWS;
+    }
+
+    #[inline]
+    fn is_leaf_div(&self) -> bool {
+        self.flags & SLOT_IS_LEAF_DIV != 0
+    }
+
+    #[inline]
+    fn is_simple_leaf(&self) -> bool {
+        self.flags & SLOT_IS_SIMPLE_LEAF != 0
+    }
+
+    #[inline]
+    fn may_need_cleanup(&self) -> bool {
+        self.flags & SLOT_MAY_NEED_CLEANUP != 0
+    }
+
+    #[inline]
+    fn set_may_need_cleanup(&mut self, need: bool) {
+        if need {
+            self.flags |= SLOT_MAY_NEED_CLEANUP;
+        } else {
+            self.flags &= !SLOT_MAY_NEED_CLEANUP;
+        }
+    }
 }
 
 /// Where a memoizable subtree's layout nodes sit in the retained pass. Kept
 /// small: every element carries one, and containers hold children inline.
+/// The identity it was laid out under is `AnyElement::stable_id`.
 struct LayoutRecord {
     epoch: u64,
-    /// Identity the subtree was laid out under.
-    id: ElementId,
     /// The subtree's last node, its root's.
     last: NodeId,
     /// The subtree's nodes, in creation order, in [`LayoutNodes`]; its own node
@@ -58,96 +165,24 @@ struct LayoutRecord {
     start: u32,
     end: u32,
     text_style: Rc<TextStyle>,
+    /// Position under its parent when laid out (`u32::MAX` if > u32::MAX).
+    child_index: u32,
     /// No element in the subtree reacts to pointer moves, releases or scrolls,
     /// so dispatch can pass it by.
     pointer_inert: bool,
+    /// Every element in the subtree is [`Capabilities::pure`], so its paint can
+    /// replay unconditionally when layout and size match.
+    paint_pure: bool,
+    /// Every element in the subtree has hit regions/overlays determined only by
+    /// its layout and redraw-requesting mutations.
+    hit_layout_pure: bool,
+    /// Every element in the subtree has paint output unchanged when layout,
+    /// focus, and redraw state are unchanged.
+    state_paint_pure: bool,
 }
 
-/// Keep `previous` instead of `next`, built at the same place in the next
-/// tree, when it lays out and paints the same: the caller then keeps
-/// `previous`. When it does not, the children of `next` that match are swapped
-/// for the previous ones, with the layout and paint they already did.
-///
-/// Only [`Capabilities::pure`] elements can be kept whole. All matching
-/// container types pair their structural children through [`reconcile_children`],
-/// so an interactive wrapper does not discard an unchanged child view.
-pub fn reconcile(next: &mut dyn Element, previous: &mut dyn Element) -> bool {
-    let kind = (*next).type_id();
-    if kind != (*previous).type_id() {
-        return false;
-    }
-    if let (Some(next), Some(previous)) = (
-        (next as &mut dyn Any).downcast_mut::<crate::elements::Input>(),
-        (previous as &mut dyn Any).downcast_mut::<crate::elements::Input>(),
-    ) {
-        next.reconcile_editing_state(previous);
-    }
-    if let (Some(next), Some(previous)) = (
-        (next as &mut dyn Any).downcast_mut::<crate::elements::TextArea>(),
-        (previous as &mut dyn Any).downcast_mut::<crate::elements::TextArea>(),
-    ) {
-        next.reconcile_editing_state(previous);
-    }
-    let pure = next.capabilities().pure;
-    // What a pure element shows never depends on events, so it has no
-    // transient state to carry.
-    if !pure {
-        crate::advanced_ui::reconcile_transient_state(kind, next, previous);
-        if let (Some(next), Some(previous)) = (
-            (next as &mut dyn Any).downcast_mut::<crate::elements::SelectionScope>(),
-            (previous as &mut dyn Any).downcast_mut::<crate::elements::SelectionScope>(),
-        ) {
-            next.reconcile_selection(previous);
-        }
-    }
-    // Properties can only justify keeping two pure instances. An interactive
-    // container still participates in child reconciliation below.
-    let props = pure && previous.capabilities().pure && next.same_props(previous);
-    // A view's child is what it rendered, not what was built: the same view
-    // keeps it, and a refresh renders it again when it changed.
-    if kind == TypeId::of::<crate::elements::ViewElement>() {
-        return props;
-    }
-    if kind == TypeId::of::<crate::elements::VariableList>() {
-        let next = (next as &mut dyn std::any::Any)
-            .downcast_mut::<crate::elements::VariableList>()
-            .unwrap();
-        let previous = (previous as &mut dyn std::any::Any)
-            .downcast_mut::<crate::elements::VariableList>()
-            .unwrap();
-        next.take_rows_from(previous);
-        return false;
-    }
-    let (children, old_children) = (next.children_mut(), previous.children_mut());
-    // Children are paired whether or not the props match, so the ones that
-    // match are kept either way.
-    let same = reconcile_children(children, old_children) && props;
-    if same {
-        // `previous` is kept whole, so it gets its own children back.
-        for (child, old) in children.iter_mut().zip(old_children.iter_mut()) {
-            std::mem::swap(child, old);
-        }
-    }
-    same
-}
-
-/// Render the views placed in `element`'s subtree that are in `dirty` or have
-/// not rendered yet. Returns whether anything below changed, so what was laid
-/// out and painted for it is not reused.
-pub(crate) fn refresh_views(
-    element: &mut dyn Element,
-    app: &mut crate::core::app::AppContext,
-    dirty: &std::collections::HashSet<crate::core::entity::EntityId>,
-) -> bool {
-    if let Some(view) = (element as &mut dyn Any).downcast_mut::<crate::elements::ViewElement>() {
-        return view.refresh(app, dirty);
-    }
-    let mut changed = false;
-    for child in element.children_mut() {
-        changed |= child.refresh_views(app, dirty);
-    }
-    changed
-}
+pub use ops::reconcile;
+pub(crate) use ops::refresh_views;
 
 impl AnyElement {
     // Composite builders keep one owned child tree while accessing typed props.
@@ -159,44 +194,228 @@ impl AnyElement {
         (&mut *self.inner as &mut dyn Any).downcast_mut()
     }
 
+    #[inline]
+    fn sync_cleanup_flag(&mut self) {
+        let need = !self.pointer_inert() && self.inner.needs_pointer_cleanup();
+        self.paint_record.set_may_need_cleanup(need);
+    }
+
     pub fn new<E: Element>(element: E) -> Self {
         let is_view = TypeId::of::<E>() == TypeId::of::<crate::elements::ViewElement>();
-        let mut inner = ElementBox::new(element);
-        // Read from the box: reading the element before boxing copies it.
-        let keyed = is_view || inner.id().is_some_and(|id| !id.is_ephemeral());
-        debug_assert_eq!(
-            inner.children().len(),
-            inner.children_mut().len(),
-            "{} lists children that children_mut leaves out",
-            std::any::type_name::<E>()
-        );
-        // `children_mut` lists hidden children too, which may show later.
-        let contains_views = is_view
-            || inner
-                .children_mut()
-                .iter()
-                .any(|child| child.paint_record.contains_views);
+        let is_div = TypeId::of::<E>() == TypeId::of::<crate::elements::Div>();
+        let is_text = TypeId::of::<E>() == TypeId::of::<crate::elements::Text>();
+        let is_virtual_list = TypeId::of::<E>() == TypeId::of::<crate::elements::VirtualList>();
+        let is_variable_list = TypeId::of::<E>() == TypeId::of::<crate::elements::VariableList>();
+        let is_button = TypeId::of::<E>() == TypeId::of::<crate::advanced_ui::Button>();
+        let is_canvas = TypeId::of::<E>() == TypeId::of::<crate::elements::Canvas>();
+        let tag = if is_div {
+            ElemTag::Div
+        } else if is_text {
+            ElemTag::Text
+        } else if is_view {
+            ElemTag::View
+        } else if is_virtual_list {
+            ElemTag::VirtualList
+        } else if is_variable_list {
+            ElemTag::VariableList
+        } else {
+            ElemTag::Other
+        };
+        let (inner, flags) = ElementBox::new_with_init(element, |inner| {
+            // Inspect `E` directly in-place inside the box: no move copy and no vtable calls.
+            let has_explicit_id = inner.id().is_some_and(|id| !id.is_ephemeral());
+            let keyed = is_view || has_explicit_id;
+            let capabilities = inner.capabilities();
+            let may_need_cleanup = !capabilities.pointer_inert && inner.needs_pointer_cleanup();
+            debug_assert_eq!(
+                inner.children().len(),
+                inner.children_mut().len(),
+                "{} lists children that children_mut leaves out",
+                std::any::type_name::<E>()
+            );
+            let children = inner.children_mut();
+            let is_leaf_div = is_div && children.is_empty();
+            // `children_mut` lists hidden children too, which may show later.
+            let mut contains_views = is_view;
+            let mut has_unrendered_views = is_view;
+            for child in children.iter() {
+                contains_views |= child.paint_record.contains_views();
+                has_unrendered_views |= child.paint_record.has_unrendered_views();
+            }
+            let mut flags = 0u8;
+            if contains_views {
+                flags |= SLOT_CONTAINS_VIEWS;
+            }
+            if has_unrendered_views {
+                flags |= SLOT_HAS_UNRENDERED_VIEWS;
+            }
+            if keyed {
+                flags |= SLOT_KEYED;
+            }
+            if is_view {
+                flags |= SLOT_IS_VIEW;
+            }
+            if is_leaf_div {
+                flags |= SLOT_IS_LEAF_DIV | SLOT_IS_SIMPLE_LEAF;
+            } else if is_button || is_canvas {
+                flags |= SLOT_IS_SIMPLE_LEAF;
+            }
+            if has_explicit_id {
+                flags |= SLOT_HAS_EXPLICIT_ID;
+            }
+            if may_need_cleanup {
+                flags |= SLOT_MAY_NEED_CLEANUP;
+            }
+            flags
+        });
         Self {
             inner,
-            stable_id: None,
+            stable_id: ElementId::ROOT,
             layout_record: None,
             paint_record: PaintSlot {
                 frame: 0,
                 index: 0,
-                contains_views,
-                keyed,
+                flags,
+                has_stable_id: false,
+                tag,
             },
+        }
+    }
+
+    /// Reconcile `self` against `previous` in place without swapping them when
+    /// they match (`true`). On `false`, `self` has kept descendants/transient
+    /// state applied and its view/cleanup flags refreshed.
+    #[inline]
+    pub(crate) fn reconcile_inner(&mut self, previous: &mut AnyElement) -> bool {
+        let tag = self.paint_record.tag;
+        if tag != previous.paint_record.tag {
+            return false;
+        }
+        match tag {
+            ElemTag::Text => {
+                // SAFETY: `ElemTag::Text` is only assigned in `AnyElement::new::<Text>`.
+                let next_text =
+                    unsafe { self.inner.downcast_ref_unchecked::<crate::elements::Text>() };
+                let prev_text =
+                    unsafe { previous.inner.downcast_ref_unchecked::<crate::elements::Text>() };
+                next_text.same_props_text(prev_text)
+            }
+            ElemTag::View => {
+                // SAFETY: `ElemTag::View` is only assigned in `AnyElement::new::<ViewElement>`.
+                let next_view = unsafe {
+                    self.inner
+                        .downcast_ref_unchecked::<crate::elements::ViewElement>()
+                };
+                let prev_view = unsafe {
+                    previous
+                        .inner
+                        .downcast_ref_unchecked::<crate::elements::ViewElement>()
+                };
+                next_view.same_props_view(prev_view)
+            }
+            ElemTag::Div => {
+                let (same, contains_views, has_unrendered) = {
+                    // SAFETY: `ElemTag::Div` is only assigned in `AnyElement::new::<Div>`.
+                    let next_div =
+                        unsafe { self.inner.downcast_mut_unchecked::<crate::elements::Div>() };
+                    let prev_div = unsafe {
+                        previous
+                            .inner
+                            .downcast_mut_unchecked::<crate::elements::Div>()
+                    };
+                    if next_div.reconcile_div(prev_div) {
+                        (true, false, false)
+                    } else if self.paint_record.is_simple_leaf() {
+                        (false, false, false)
+                    } else {
+                        let mut contains_views = false;
+                        let mut has_unrendered = false;
+                        for child in next_div.children_slice() {
+                            contains_views |= child.paint_record.contains_views();
+                            has_unrendered |= child.paint_record.has_unrendered_views();
+                        }
+                        (false, contains_views, has_unrendered)
+                    }
+                };
+                if same {
+                    return true;
+                }
+                if !self.paint_record.is_simple_leaf() {
+                    if contains_views {
+                        self.paint_record.flags |= SLOT_CONTAINS_VIEWS;
+                    }
+                    if !has_unrendered {
+                        self.paint_record.clear_unrendered_views();
+                    }
+                }
+                self.sync_cleanup_flag();
+                false
+            }
+            ElemTag::VirtualList => {
+                // SAFETY: `ElemTag::VirtualList` is only assigned in `AnyElement::new::<VirtualList>`.
+                let next = unsafe {
+                    self.inner
+                        .downcast_mut_unchecked::<crate::elements::VirtualList>()
+                };
+                let prev = unsafe {
+                    previous
+                        .inner
+                        .downcast_mut_unchecked::<crate::elements::VirtualList>()
+                };
+                next.take_previous_rows_from(prev);
+                self.sync_cleanup_flag();
+                false
+            }
+            ElemTag::VariableList => {
+                // SAFETY: `ElemTag::VariableList` is only assigned in `AnyElement::new::<VariableList>`.
+                let next = unsafe {
+                    self.inner
+                        .downcast_mut_unchecked::<crate::elements::VariableList>()
+                };
+                let prev = unsafe {
+                    previous
+                        .inner
+                        .downcast_mut_unchecked::<crate::elements::VariableList>()
+                };
+                next.take_rows_from(prev);
+                self.sync_cleanup_flag();
+                false
+            }
+            ElemTag::Other => {
+                if reconcile(&mut *self.inner, &mut *previous.inner) {
+                    return true;
+                }
+                if !self.paint_record.is_simple_leaf() {
+                    // Reconciled children may have swapped kept views or transient state in.
+                    let mut contains_views = false;
+                    let mut has_unrendered = false;
+                    for child in self.inner.children() {
+                        contains_views |= child.paint_record.contains_views();
+                        has_unrendered |= child.paint_record.has_unrendered_views();
+                    }
+                    if contains_views {
+                        self.paint_record.flags |= SLOT_CONTAINS_VIEWS;
+                    }
+                    if !has_unrendered {
+                        self.paint_record.clear_unrendered_views();
+                    }
+                }
+                self.sync_cleanup_flag();
+                false
+            }
         }
     }
 
     /// Keep `previous` instead of `self` when it lays out and paints the same.
     /// See [`reconcile`].
+    #[inline]
     pub fn reconcile(&mut self, previous: &mut AnyElement) -> bool {
-        if !reconcile(&mut *self.inner, &mut *previous.inner) {
-            return false;
+        if self.reconcile_inner(previous) {
+            std::mem::swap(self, previous);
+            true
+        } else {
+            false
         }
-        std::mem::swap(self, previous);
-        true
     }
 
     pub fn style(&self) -> &Style {
@@ -210,45 +429,246 @@ impl AnyElement {
 
     pub(super) fn layout_at(&mut self, cx: &mut LayoutContext, index: u64) -> NodeId {
         cx.next_child_index = index + 1;
-        let id = match self.inner.id() {
-            Some(id) if !id.is_ephemeral() => id,
-            _ => ElementId::derived(cx.identity_parent, index, self.kind()),
+        let child_idx_u32 = u32::try_from(index).unwrap_or(u32::MAX);
+        let id = if !self.paint_record.has_explicit_id() {
+            if cx.parent_id_unchanged
+                && child_idx_u32 != u32::MAX
+                && self.paint_record.has_stable_id
+                && let Some(record) = &self.layout_record
+                && record.child_index == child_idx_u32
+            {
+                self.stable_id
+            } else if matches!(
+                self.paint_record.tag,
+                ElemTag::Div | ElemTag::Text | ElemTag::View
+            ) {
+                ElementId::derived(cx.identity_parent, index, self.kind())
+            } else {
+                match self.inner.id() {
+                    Some(id) if !id.is_ephemeral() => id,
+                    _ => ElementId::derived(cx.identity_parent, index, self.kind()),
+                }
+            }
+        } else {
+            match self.inner.id() {
+                Some(id) if !id.is_ephemeral() => id,
+                _ => ElementId::derived(cx.identity_parent, index, self.kind()),
+            }
         };
-        self.stable_id = Some(id);
-        if let Some(node) = self.keep_layout(cx) {
+        let id_unchanged = self.paint_record.has_stable_id && self.stable_id == id;
+        self.stable_id = id;
+        self.paint_record.has_stable_id = true;
+        if let Some(node) = self.keep_layout(cx, child_idx_u32, id_unchanged) {
             return node;
         }
         // Laid out again, so what it paints may have changed.
         self.paint_record.set(None);
+        match self.paint_record.tag {
+            ElemTag::Text => {
+                if !id_unchanged {
+                    cx.tree_clean = false;
+                }
+                // SAFETY: `ElemTag::Text` is only assigned in `AnyElement::new::<Text>`.
+                let text =
+                    unsafe { self.inner.downcast_mut_unchecked::<crate::elements::Text>() };
+                if let Some(slot) = text.stable_id_mut() {
+                    slot.adopt(id);
+                }
+                let parent = std::mem::replace(&mut cx.identity_parent, id);
+                let parent_unchanged =
+                    std::mem::replace(&mut cx.parent_id_unchanged, id_unchanged);
+                let next_child_index = std::mem::replace(&mut cx.next_child_index, 0);
+                let start = cx.retained.as_ref().map(|pass| pass.cursor());
+                let node = text.layout(cx);
+                cx.identity_parent = parent;
+                cx.parent_id_unchanged = parent_unchanged;
+                cx.next_child_index = next_child_index;
+                self.layout_record = match (start, &cx.retained) {
+                    (Some(start), Some(pass)) => {
+                        self.paint_record.set_may_need_cleanup(false);
+                        Some(LayoutRecord {
+                            epoch: pass.kept.epoch,
+                            last: node,
+                            start: start as u32,
+                            end: pass.cursor() as u32,
+                            text_style: Rc::clone(&cx.text_style),
+                            child_index: child_idx_u32,
+                            pointer_inert: true,
+                            paint_pure: true,
+                            hit_layout_pure: true,
+                            state_paint_pure: true,
+                        })
+                    }
+                    _ => None,
+                };
+                return node;
+            }
+            ElemTag::Div => {
+                if !id_unchanged {
+                    cx.tree_clean = false;
+                }
+                let parent = std::mem::replace(&mut cx.identity_parent, id);
+                let parent_unchanged =
+                    std::mem::replace(&mut cx.parent_id_unchanged, id_unchanged);
+                let next_child_index = std::mem::replace(&mut cx.next_child_index, 0);
+                let start = cx.retained.as_ref().map(|pass| pass.cursor());
+                let (node, record, pointer_inert) = {
+                    // SAFETY: `ElemTag::Div` is only assigned in `AnyElement::new::<Div>`.
+                    let div =
+                        unsafe { self.inner.downcast_mut_unchecked::<crate::elements::Div>() };
+                    if let Some(slot) = div.stable_id_mut() {
+                        slot.adopt(id);
+                    }
+                    let node = div.layout(cx);
+                    match (start, &cx.retained) {
+                        (Some(start), Some(pass)) => {
+                            let capabilities = div.capabilities();
+                            let children = div.children_slice();
+                            let (
+                                all_memo,
+                                all_paint_pure,
+                                all_hit_layout_pure,
+                                all_state_paint_pure,
+                                all_inert,
+                            ) = if children.len() >= 64
+                                && let Some(flags) = div.cached_child_layout_flags(pass.kept.epoch)
+                            {
+                                flags
+                            } else {
+                                let mut memo = true;
+                                let mut paint_pure = true;
+                                let mut hit_pure = true;
+                                let mut state_pure = true;
+                                let mut inert = true;
+                                for child in children {
+                                    if let Some(record) = child.layout_record.as_ref() {
+                                        paint_pure &= record.paint_pure;
+                                        hit_pure &= record.hit_layout_pure;
+                                        state_pure &= record.state_paint_pure;
+                                        inert &= record.pointer_inert;
+                                    } else {
+                                        memo = false;
+                                        paint_pure = false;
+                                        inert = false;
+                                        if hit_pure {
+                                            hit_pure = child.hit_layout_pure_subtree();
+                                        }
+                                        if state_pure {
+                                            state_pure = child.state_paint_pure_subtree();
+                                        }
+                                    }
+                                }
+                                (memo, paint_pure, hit_pure, state_pure, inert)
+                            };
+                            let pointer_inert = capabilities.pointer_inert && all_inert;
+                            let rec = all_memo.then(|| LayoutRecord {
+                                epoch: pass.kept.epoch,
+                                last: node,
+                                start: start as u32,
+                                end: pass.cursor() as u32,
+                                text_style: Rc::clone(&cx.text_style),
+                                child_index: child_idx_u32,
+                                pointer_inert,
+                                paint_pure: all_paint_pure,
+                                hit_layout_pure: all_hit_layout_pure,
+                                state_paint_pure: all_state_paint_pure,
+                            });
+                            (node, rec, pointer_inert)
+                        }
+                        _ => (node, None, false),
+                    }
+                };
+                cx.identity_parent = parent;
+                cx.parent_id_unchanged = parent_unchanged;
+                cx.next_child_index = next_child_index;
+                if pointer_inert {
+                    self.paint_record.set_may_need_cleanup(false);
+                }
+                self.layout_record = record;
+                return node;
+            }
+            _ => {}
+        }
+        if !id_unchanged || !self.inner.hit_layout_pure() {
+            cx.tree_clean = false;
+        }
         if let Some(slot) = self.inner.stable_id_mut() {
             slot.adopt(id);
         }
         let parent = std::mem::replace(&mut cx.identity_parent, id);
+        let parent_unchanged = std::mem::replace(&mut cx.parent_id_unchanged, id_unchanged);
         let next_child_index = std::mem::replace(&mut cx.next_child_index, 0);
         let start = cx.retained.as_ref().map(|pass| pass.cursor());
         let node = self.inner.layout(cx);
         cx.identity_parent = parent;
+        cx.parent_id_unchanged = parent_unchanged;
         cx.next_child_index = next_child_index;
         self.layout_record = match (start, &cx.retained) {
             (Some(start), Some(pass)) => {
                 let capabilities = self.inner.capabilities();
-                let children = self.children();
-                (capabilities.pure && children.iter().all(|child| child.layout_record.is_some()))
-                    .then(|| LayoutRecord {
-                        epoch: pass.kept.epoch,
-                        id,
-                        last: node,
-                        start: start as u32,
-                        end: pass.cursor() as u32,
-                        text_style: Rc::clone(&cx.text_style),
-                        pointer_inert: capabilities.pointer_inert
-                            && children.iter().all(|child| {
-                                child
-                                    .layout_record
-                                    .as_ref()
-                                    .is_some_and(|record| record.pointer_inert)
-                            }),
-                    })
+                let (layout_pure, hit_layout_pure, state_paint_pure) = if capabilities.pure {
+                    (true, true, true)
+                } else {
+                    (
+                        self.inner.layout_pure(),
+                        self.inner.hit_layout_pure(),
+                        self.inner.state_paint_pure(),
+                    )
+                };
+                let children = if self.paint_record.is_simple_leaf() {
+                    &[][..]
+                } else {
+                    self.inner.children()
+                };
+                let (all_memo, all_paint_pure, all_hit_layout_pure, all_state_paint_pure, all_inert) =
+                    if children.len() >= 64
+                        && let Some(div) =
+                            (&*self.inner as &dyn Any).downcast_ref::<crate::elements::Div>()
+                        && let Some(flags) = div.cached_child_layout_flags(pass.kept.epoch)
+                    {
+                        flags
+                    } else {
+                        let mut memo = true;
+                        let mut paint_pure = true;
+                        let mut hit_pure = true;
+                        let mut state_pure = true;
+                        let mut inert = true;
+                        for child in children {
+                            if let Some(record) = child.layout_record.as_ref() {
+                                paint_pure &= record.paint_pure;
+                                hit_pure &= record.hit_layout_pure;
+                                state_pure &= record.state_paint_pure;
+                                inert &= record.pointer_inert;
+                            } else {
+                                memo = false;
+                                paint_pure = false;
+                                inert = false;
+                                if hit_pure {
+                                    hit_pure = child.hit_layout_pure_subtree();
+                                }
+                                if state_pure {
+                                    state_pure = child.state_paint_pure_subtree();
+                                }
+                            }
+                        }
+                        (memo, paint_pure, hit_pure, state_pure, inert)
+                    };
+                let pointer_inert = capabilities.pointer_inert && all_inert;
+                if pointer_inert {
+                    self.paint_record.set_may_need_cleanup(false);
+                }
+                (layout_pure && all_memo).then(|| LayoutRecord {
+                    epoch: pass.kept.epoch,
+                    last: node,
+                    start: start as u32,
+                    end: pass.cursor() as u32,
+                    text_style: Rc::clone(&cx.text_style),
+                    child_index: child_idx_u32,
+                    pointer_inert,
+                    paint_pure: capabilities.pure && all_paint_pure,
+                    hit_layout_pure: hit_layout_pure && all_hit_layout_pure,
+                    state_paint_pure: state_paint_pure && all_state_paint_pure,
+                })
             }
             _ => None,
         };
@@ -258,13 +678,18 @@ impl AnyElement {
     /// The node of a memoizable subtree laid out unchanged in the previous
     /// retained pass, handed back without visiting the subtree. Its nodes must
     /// be the ones this pass reaches next, so the pass keeps them.
-    fn keep_layout(&mut self, cx: &mut LayoutContext) -> Option<NodeId> {
+    fn keep_layout(
+        &mut self,
+        cx: &mut LayoutContext,
+        child_index: u32,
+        id_unchanged: bool,
+    ) -> Option<NodeId> {
         let record = self.layout_record.as_mut()?;
         let pass = cx.retained.as_mut()?;
         let (start, end) = (record.start as usize, record.end as usize);
         let kept_start = pass.cursor();
         let node = (pass.kept.epoch == record.epoch
-            && Some(record.id) == self.stable_id
+            && id_unchanged
             && (Rc::ptr_eq(&cx.text_style, &record.text_style)
                 || *cx.text_style == *record.text_style))
             .then(|| pass.keep_range(start, end, record.last))
@@ -277,6 +702,7 @@ impl AnyElement {
         // records keep the old places, which only holds while it does not move.
         record.start = kept_start as u32;
         record.end = pass.cursor() as u32;
+        record.child_index = child_index;
         if !cx.previous_measured_text.is_empty() {
             for (_, node) in &pass.kept.nodes[kept_start..] {
                 if let Some(text) = cx.previous_measured_text.remove(node) {
@@ -287,362 +713,18 @@ impl AnyElement {
         Some(node)
     }
 
+    #[inline]
     fn kind(&self) -> TypeId {
-        // Deref first: the box's own type id is not the element's.
-        (*self.inner).type_id()
-    }
-
-    /// See [`refresh_views`]. Subtrees without views are passed by.
-    pub(crate) fn refresh_views(
-        &mut self,
-        app: &mut crate::core::app::AppContext,
-        dirty: &std::collections::HashSet<crate::core::entity::EntityId>,
-    ) -> bool {
-        if !self.paint_record.contains_views {
-            return false;
-        }
-        let changed = refresh_views(&mut *self.inner, app, dirty);
-        if changed {
-            // Something inside was rendered again: lay out and paint it anew.
-            self.layout_record = None;
-            self.paint_record.set(None);
-        }
-        changed
-    }
-
-    /// Identity given to this element by the last layout: the same for the
-    /// same element in every rebuild. `None` before the first layout.
-    pub fn stable_id(&self) -> Option<ElementId> {
-        self.stable_id
-    }
-
-    pub fn paint(&mut self, cx: &mut PaintContext) {
-        if !cx.memo {
-            // Nothing a frame leaves out registers a hit region; see `with_viewport`.
-            if cx.unseen_reach(&*self.inner).is_some() {
-                return;
-            }
-            // A selection scope collects its text in a paint of its own.
-            if cx.scene.selection.is_some() {
-                crate::elements::selection::collect_leaf(&mut *self.inner, cx);
-            }
-            if let Some(inspection) = cx.inspection {
-                inspection.enter(self, cx.bounds, cx.scene.visible_bounds_for(cx.bounds));
-                self.inner.paint(cx);
-                inspection.exit();
-                return;
-            }
-            self.inner.paint(cx);
-            return;
-        }
-        let origin = cx.bounds.origin;
-        let Some(unrounded) = cx.unrounded else {
-            self.paint_record.set(None);
-            self.inner.paint(cx);
-            return;
-        };
-        let previous = self
-            .paint_record
-            .take()
-            .filter(|(frame, _)| *frame == cx.scene.previous_frame())
-            .and_then(|(frame, index)| cx.scene.paint_record(frame, index));
-        if let Some(record) = previous
-            && record.unrounded_size == unrounded.size
-            && let (dx, dy) = (origin.x - record.origin.x, origin.y - record.origin.y)
-            // Rounding inside the subtree repeats only after a whole-pixel move.
-            && unrounded.origin.x - record.unrounded_origin.x == dx
-            && unrounded.origin.y - record.unrounded_origin.y == dy
-        {
-            // It would draw what it drew, moved: nothing of that is seen.
-            let mut reach = record.reach;
-            reach.origin.x += dx;
-            reach.origin.y += dy;
-            let seen = cx.viewport.is_none_or(|viewport| {
-                let visible = match cx.scene.current_clip() {
-                    Some(clip) => clip.intersection(&viewport),
-                    None => Some(viewport),
-                };
-                visible.is_some_and(|visible| reach.intersects(&visible))
-            });
-            let replayed = if !seen {
-                Some(0..0)
-            } else if record.painted {
-                cx.scene
-                    .replay(record.start as usize..record.end as usize, dx, dy)
-            } else {
-                None
-            };
-            if let Some(primitives) = replayed {
-                // Its accessibility regions move with what it drew; one left
-                // out keeps none, and its nodes take their parent's bounds.
-                let regions = if seen {
-                    cx.scene.replay_accessibility_regions(
-                        record.regions_start as usize..record.regions_end as usize,
-                        dx,
-                        dy,
-                    )
-                } else {
-                    let at = cx.scene.accessibility_region_count();
-                    at..at
-                };
-                let index = cx.scene.record(PaintRecord {
-                    // A subtree left out has no range to replay next time.
-                    painted: seen,
-                    replayed: true,
-                    start: primitives.start as u32,
-                    end: primitives.end as u32,
-                    regions_start: regions.start as u32,
-                    regions_end: regions.end as u32,
-                    origin,
-                    unrounded_origin: unrounded.origin,
-                    unrounded_size: unrounded.size,
-                    reach,
-                });
-                self.paint_record.set(Some((cx.scene.frame(), index)));
-                return;
-            }
-        }
-        if let Some(reach) = cx.unseen_reach(&*self.inner) {
-            // Left out as a replay leaves out what is not seen, so the next
-            // frame can pass it by the same way.
-            if self.layout_record.is_some() {
-                let start = cx.scene.len() as u32;
-                let regions = cx.scene.accessibility_region_count() as u32;
-                let index = cx.scene.record(PaintRecord {
-                    painted: false,
-                    replayed: true,
-                    start,
-                    end: start,
-                    regions_start: regions,
-                    regions_end: regions,
-                    origin,
-                    unrounded_origin: unrounded.origin,
-                    unrounded_size: unrounded.size,
-                    reach,
-                });
-                self.paint_record.set(Some((cx.scene.frame(), index)));
-            }
-            return;
-        }
-        let start = cx.scene.len();
-        // Hit regions keep a paint order that a replay cannot reproduce;
-        // accessibility regions are replayed with the primitives.
-        let hits = cx.scene.hit_region_count();
-        let regions = cx.scene.accessibility_region_count();
-        let layers = cx.scene.layers().len();
-        self.inner.paint(cx);
-        let frame = cx.scene.frame();
-        let scene = &*cx.scene;
-        let replayable = self.layout_record.is_some()
-            && scene.hit_region_count() == hits
-            && scene.layers().len() == layers
-            && self.children().iter().all(|child| {
-                child.paint_record.get().is_some_and(|(at, index)| {
-                    at == frame
-                        && scene
-                            .paint_record(at, index)
-                            .is_some_and(|record| record.painted)
-                })
-            });
-        if replayable {
-            let index = cx.scene.record(PaintRecord {
-                painted: true,
-                replayed: false,
-                start: start as u32,
-                end: cx.scene.len() as u32,
-                regions_start: regions as u32,
-                regions_end: cx.scene.accessibility_region_count() as u32,
-                origin,
-                unrounded_origin: unrounded.origin,
-                unrounded_size: unrounded.size,
-                reach: self.painted_reach(cx.scene, start),
-            });
-            self.paint_record.set(Some((frame, index)));
+        match self.paint_record.tag {
+            ElemTag::Div => TypeId::of::<crate::elements::Div>(),
+            ElemTag::Text => TypeId::of::<crate::elements::Text>(),
+            ElemTag::View => TypeId::of::<crate::elements::ViewElement>(),
+            ElemTag::VirtualList => TypeId::of::<crate::elements::VirtualList>(),
+            ElemTag::VariableList => TypeId::of::<crate::elements::VariableList>(),
+            ElemTag::Other => (*self.inner).type_id(),
         }
     }
 
-    /// What the primitives this element painted from `start` reach: each
-    /// child's recorded reach, and the primitives between children, so a
-    /// primitive is measured once however deep it is painted. Children must
-    /// all have painted records of this frame.
-    fn painted_reach(&self, scene: &Scene, start: usize) -> Bounds {
-        let (mut reach, mut at) = (Bounds::default(), start);
-        for child in self.children() {
-            let record = child
-                .paint_record
-                .get()
-                .and_then(|(frame, index)| scene.paint_record(frame, index));
-            let Some(record) = record.filter(|record| record.start as usize >= at) else {
-                return scene.reach_of(start..scene.len());
-            };
-            reach = reach
-                .union(&scene.reach_of(at..record.start as usize))
-                .union(&record.reach);
-            at = record.end as usize;
-        }
-        reach.union(&scene.reach_of(at..scene.len()))
-    }
-
-    /// Frame and index of the [`PaintRecord`] this element last left.
-    pub(crate) fn paint_record_slot(&self) -> Option<(u64, u32)> {
-        self.paint_record.get()
-    }
-
-    pub(crate) fn type_name(&self) -> &'static str {
-        self.inner.type_name()
-    }
-
-    pub fn refresh_text_geometry(&mut self, text_measurer: &mut TextMeasureCache) {
-        self.inner.refresh_text_geometry(text_measurer)
-    }
-
-    pub fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
-        // A press can clear focus in any div it misses, so presses always go in.
-        if !matches!(event.kind, PointerEventKind::Down) && self.pointer_inert() {
-            return false;
-        }
-        let matches_current = cx
-            .hit_target()
-            .map(|target| self.contains_id(target))
-            .unwrap_or(false);
-        // A press outside a light-dismiss overlay reaches its owner first, as
-        // a press outside, so it closes whatever the press lands on.
-        if cx.is_dismiss_pass() {
-            let owns_overlay = !matches_current
-                && cx
-                    .overlays()
-                    .iter()
-                    .any(|overlay| overlay.light_dismiss && self.contains_id(overlay.owner));
-            return owns_overlay
-                && self
-                    .inner
-                    .dispatch_pointer_event(&mut cx.for_blur_dispatch(), event)
-                    .is_stopped();
-        }
-        let matches_previous = cx
-            .previous_hit_target()
-            .map(|target| self.contains_id(target))
-            .unwrap_or(false);
-
-        // Outside the viewport clip: never start new presses, but still forward
-        // Move/Up (and focused Downs for blur) so unregistered pressed/hovered
-        // controls can clear state even when Presenter filters to an unrelated
-        // scene hit_target. In-viewport Move/Up filtered to an unrelated
-        // registered target also need suppressed cleanup — otherwise a press on
-        // an unregistered control sticks when released over a sibling hit
-        // region. Always deliver those cleanups with forced outside
-        // containment so background Div::on_click / hover cannot activate under
-        // a registered overlay. Focus delivery is Down-only blur: never treat
-        // focused Move/Up/Down as activatable hits through an overlay.
-        let delivers_for_focus = cx
-            .focused_id()
-            .map(|id| self.contains_id(id))
-            .unwrap_or(false);
-        let outside_hit_region = cx.pointer_outside_hit_region(event.position);
-        let focus_blur_delivery =
-            delivers_for_focus && matches!(event.kind, PointerEventKind::Down);
-        let filtered_pointer_cleanup =
-            matches!(event.kind, PointerEventKind::Move | PointerEventKind::Up)
-                && cx.has_hit_filter()
-                && !matches_current
-                && !matches_previous;
-        let is_cleanup = (matches!(event.kind, PointerEventKind::Move | PointerEventKind::Up)
-            && outside_hit_region)
-            || filtered_pointer_cleanup
-            || focus_blur_delivery;
-
-        if cx.has_hit_filter() && !matches_current && !matches_previous && !is_cleanup {
-            return false;
-        }
-
-        if outside_hit_region && !is_cleanup {
-            return false;
-        }
-
-        // Force outside containment for overlay focus blur and for filtered
-        // Move/Up cleanup so in-viewport releases over an unrelated registered
-        // hit clear pressed/hover without activating. Do not suppress normal
-        // focused Downs that are not hit-filter bypasses.
-        let force_outside = filtered_pointer_cleanup
-            || (focus_blur_delivery
-                && cx.has_hit_filter()
-                && !matches_current
-                && !matches_previous);
-        let mut dispatch_cx = if force_outside {
-            cx.for_blur_dispatch()
-        } else {
-            cx.for_pointer_dispatch(event.position)
-        };
-        self.inner
-            .dispatch_pointer_event(&mut dispatch_cx, event)
-            .is_stopped()
-    }
-
-    pub fn handle_scroll_event(&mut self, cx: &mut EventContext, event: &ScrollEvent) -> bool {
-        if self.pointer_inert() {
-            return false;
-        }
-        self.inner.handle_scroll_event(cx, event)
-    }
-
-    /// Whether the last layout found nothing in the subtree that reacts to
-    /// pointer moves, releases or scrolls.
-    pub(crate) fn pointer_inert(&self) -> bool {
-        self.layout_record
-            .as_ref()
-            .is_some_and(|record| record.pointer_inert)
-    }
-
-    pub fn handle_key_event(&mut self, cx: &mut EventContext, event: &KeyEvent) -> bool {
-        self.inner.handle_key_event(cx, event)
-    }
-
-    pub fn dispatch_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
-        self.inner.dispatch_action(cx, action)
-    }
-
-    pub fn handle_text_input_event(
-        &mut self,
-        cx: &mut EventContext,
-        event: &TextInputEvent,
-    ) -> bool {
-        self.inner.handle_text_input_event(cx, event)
-    }
-
-    pub fn handle_text_input_command(
-        &mut self,
-        cx: &mut EventContext,
-        command: &TextInputCommand,
-    ) -> bool {
-        self.inner.handle_text_input_command(cx, command)
-    }
-
-    pub fn text_input_snapshot(&self, focused: ElementId) -> Option<TextInputSnapshot> {
-        self.inner.text_input_snapshot(focused)
-    }
-
-    pub fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
-        self.inner.handle_window_event(event)
-    }
-
-    pub fn id(&self) -> Option<ElementId> {
-        self.inner.id()
-    }
-
-    pub fn contains_id(&self, id: ElementId) -> bool {
-        self.inner.contains_id(id)
-    }
-
-    pub fn children(&self) -> &[AnyElement] {
-        self.inner.children()
-    }
-
-    pub(crate) fn accessibility_nodes(
-        &self,
-        cx: &AccessibilityContext,
-    ) -> Result<Vec<AccessibilityNode>, AccessibilityError> {
-        self.inner.accessibility_nodes(cx)
-    }
 }
 
 pub(crate) fn dispatch_action_to_children(

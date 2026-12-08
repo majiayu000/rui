@@ -17,12 +17,18 @@ impl Div {
     /// div().on_action(ActionId::custom("todo.add"), cx.listener(|this, _| this.add()))
     /// ```
     pub fn on_action(mut self, action: impl Into<ActionId>, handler: impl Fn() + 'static) -> Self {
-        self.actions.push((action.into(), Box::new(handler)));
+        self.handlers
+            .get_or_insert_with(Box::default)
+            .actions
+            .push((action.into(), Box::new(handler)));
         self
     }
 
     pub(super) fn run_action(&self, action: &ActionId) -> ActionOutcome {
-        match self.actions.iter().find(|(handled, _)| handled == action) {
+        let Some(handlers) = self.handlers.as_ref() else {
+            return ActionOutcome::Ignored;
+        };
+        match handlers.actions.iter().find(|(handled, _)| handled == action) {
             Some((_, handler)) => {
                 handler();
                 ActionOutcome::handled("div")
@@ -32,11 +38,8 @@ impl Div {
     }
 
     /// Whether it has handlers, which cannot be compared between trees.
+    #[inline]
     pub(super) fn has_handlers(&self) -> bool {
-        self.on_click.is_some()
-            || self.on_hover.is_some()
-            || self.on_context_menu.is_some()
-            || self.drag.is_some()
-            || !self.actions.is_empty()
+        self.handlers.is_some()
     }
 }

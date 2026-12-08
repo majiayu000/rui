@@ -23,7 +23,10 @@ pub(super) struct DragHandlers {
 
 impl Div {
     fn drag_handlers(&mut self) -> &mut DragHandlers {
-        self.drag.get_or_insert_with(Box::default)
+        self.handlers
+            .get_or_insert_with(Box::default)
+            .drag
+            .get_or_insert_with(Box::default)
     }
 
     /// Make this div a drag source. A press inside it makes the payload and
@@ -88,6 +91,12 @@ impl DragHandlers {
     ) -> bool {
         match event.kind {
             PointerEventKind::Down => {
+                if !matches!(
+                    event.button,
+                    None | Some(crate::core::event::MouseButton::Left)
+                ) {
+                    return false;
+                }
                 let Some(make) = self
                     .on_drag
                     .as_ref()
