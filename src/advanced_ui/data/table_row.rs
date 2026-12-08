@@ -472,8 +472,20 @@ impl Element for DataTableRow {
                 self.state.update_hover_inside(inside, cx);
                 false
             }
-            PointerEventKind::Down => self.state.press_inside(inside, cx),
+            PointerEventKind::Down => {
+                if !crate::advanced_ui::state::is_primary_button(event.button) {
+                    return false;
+                }
+                let pressed = self.state.press_inside(inside, cx);
+                if pressed {
+                    cx.request_focus(Some(self.id.get()));
+                }
+                pressed
+            }
             PointerEventKind::Up => {
+                if !crate::advanced_ui::state::is_primary_button(event.button) {
+                    return false;
+                }
                 let release = self.state.release_inside(inside, cx);
                 if release.activated {
                     self.selected = true;
