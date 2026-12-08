@@ -1,4 +1,6 @@
-use crate::advanced_ui::state::{InteractionState, require_finite, require_non_empty};
+use crate::advanced_ui::state::{
+    InteractionState, is_primary_button, require_finite, require_non_empty,
+};
 use crate::advanced_ui::tokens::{ControlSize, ControlState, ControlVariant, Theme};
 use crate::core::ElementId;
 use crate::core::accessibility::{
@@ -10,7 +12,7 @@ use crate::core::action::{
     StandardAction,
 };
 use crate::core::color::Color;
-use crate::core::event::{KeyCode, KeyEvent, Modifiers, MouseButton};
+use crate::core::event::{KeyCode, KeyEvent, Modifiers};
 use crate::core::geometry::{Bounds, Edges};
 use crate::core::style::{Corners, Style};
 use crate::elements::element::StableId;
@@ -101,6 +103,10 @@ impl Slider {
         self
     }
 
+    pub fn w(self, width: f32) -> Self {
+        self.width(width)
+    }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.state.set_disabled(disabled);
         if disabled {
@@ -114,6 +120,11 @@ impl Slider {
         if read_only {
             self.dragging = false;
         }
+        self
+    }
+
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.state.set_invalid(invalid);
         self
     }
 
@@ -147,7 +158,9 @@ impl Slider {
     /// Keep the drag and hover of the slider this one replaces, so a drag
     /// survives the render its own `on_change` causes.
     pub(crate) fn reconcile_transient_state(&mut self, previous: &Self) {
-        if self.state.can_activate() {
+        let same = self.id.is_explicit() == previous.id.is_explicit()
+            && (!self.id.is_explicit() || self.id == previous.id);
+        if same && self.state.can_activate() {
             self.dragging = previous.dragging;
             self.state.set_hovered(previous.state.hovered());
             self.state.set_pressed(previous.state.pressed());
@@ -274,6 +287,7 @@ impl Element for Slider {
         ))
         .with_enabled(!self.state.disabled())
         .with_read_only(self.state.read_only())
+        .with_invalid(self.state.invalid())
         .with_focused(cx.a11y_has_focus(self.id.get()));
         if self.state.can_activate() {
             node = node.with_actions([
@@ -284,12 +298,26 @@ impl Element for Slider {
         Ok(Some(node))
     }
 
+    fn needs_pointer_cleanup(&self) -> bool {
+        self.dragging || self.state.hovered() || self.state.pressed()
+    }
+
+    fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
+        if matches!(event, crate::core::event::Event::Blur(_)) {
+            self.dragging = false;
+            self.state.clear_transient();
+        }
+        false
+    }
+
     fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
         let inside = cx.contains_pointer(event.position);
+        let bounds = cx.layout_bounds();
         match event.kind {
             PointerEventKind::Move => {
-                if self.dragging && event.button == Some(MouseButton::Left) {
-                    let value = self.value_at(cx.bounds(), event.position.x);
+                if self.dragging && is_primary_button(event.button) {
+                    cx.set_cursor(crate::core::event::Cursor::Grabbing);
+                    let value = self.value_at(bounds, event.position.x);
                     return self.set_value(value, cx);
                 }
                 self.dragging = false;
@@ -297,15 +325,19 @@ impl Element for Slider {
                 false
             }
             PointerEventKind::Down => {
-                if event.button != Some(MouseButton::Left) || !self.state.press_inside(inside, cx) {
+                if !is_primary_button(event.button) || !self.state.press_inside(inside, cx) {
                     return false;
                 }
                 cx.request_focus(Some(self.id.get()));
+                cx.set_cursor(crate::core::event::Cursor::Grabbing);
                 self.dragging = true;
-                let value = self.value_at(cx.bounds(), event.position.x);
+                let value = self.value_at(bounds, event.position.x);
                 self.set_value(value, cx)
             }
             PointerEventKind::Up => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 let was_dragging = std::mem::take(&mut self.dragging);
                 self.state.release_inside(inside, cx);
                 was_dragging
@@ -372,6 +404,7 @@ pub fn slider(label: impl Into<String>, value: f32) -> Slider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::event::MouseButton;
     use crate::core::geometry::Point;
     use std::cell::RefCell;
     use std::rc::Rc;

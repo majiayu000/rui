@@ -1,4 +1,6 @@
-use crate::advanced_ui::state::{IndexedInteractionState, InteractionState, require_non_empty};
+use crate::advanced_ui::state::{
+    IndexedInteractionState, InteractionState, is_primary_button, require_non_empty,
+};
 use crate::advanced_ui::tokens::{ControlSize, ControlState, ControlVariant, Theme};
 use crate::core::ElementId;
 use crate::core::accessibility::{
@@ -124,6 +126,11 @@ impl RadioGroup {
         if read_only {
             self.indexed_state.clear();
         }
+        self
+    }
+
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.state.set_invalid(invalid);
         self
     }
 
@@ -369,6 +376,7 @@ impl Element for RadioGroup {
             .with_selected(option.value == self.selected)
             .with_enabled(!self.state.disabled())
             .with_read_only(self.state.read_only())
+            .with_invalid(self.state.invalid())
             .with_focused(cx.a11y_has_focus(id));
             if self.state.can_activate() {
                 child = child.with_action(AccessibilityAction::Activate);
@@ -390,6 +398,9 @@ impl Element for RadioGroup {
                 false
             }
             PointerEventKind::Down => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 let pressed = self.indexed_state.press(index, cx, self.state);
                 if pressed {
                     cx.request_focus(Some(self.id.get()));
@@ -397,6 +408,9 @@ impl Element for RadioGroup {
                 pressed
             }
             PointerEventKind::Up => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 let release = self.indexed_state.release(index, cx, self.state);
                 match release.released_index {
                     Some(index) if release.activated => self.select_index(index, cx).is_handled(),
@@ -407,13 +421,17 @@ impl Element for RadioGroup {
     }
 
     fn handle_key_event(&mut self, cx: &mut EventContext, event: &KeyEvent) -> bool {
-        if event.key == KeyCode::Space
-            && event.modifiers == Modifiers::none()
-            && cx.is_focused(Some(self.id.get()))
-        {
-            return self.select_index(self.selected_index(), cx).is_handled();
+        if event.modifiers != Modifiers::none() || !cx.is_focused(Some(self.id.get())) {
+            return false;
         }
-        false
+        match event.key {
+            KeyCode::Space if !event.is_repeat => {
+                self.select_index(self.selected_index(), cx).is_handled()
+            }
+            KeyCode::Home => self.select_index(0, cx).is_handled(),
+            KeyCode::End => self.select_index(self.options.len() - 1, cx).is_handled(),
+            _ => false,
+        }
     }
 
     fn handle_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {

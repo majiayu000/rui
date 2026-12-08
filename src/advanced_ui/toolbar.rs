@@ -150,7 +150,15 @@ impl Element for Toolbar {
     }
 
     fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
-        self.state.can_activate() && self.inner.handle_pointer_event(cx, event)
+        if !self.state.can_activate() {
+            if matches!(event.kind, crate::elements::element::PointerEventKind::Move)
+                && cx.contains_pointer(event.position)
+            {
+                cx.set_cursor(self.state.cursor());
+            }
+            return false;
+        }
+        self.inner.handle_pointer_event(cx, event)
     }
 
     fn handle_scroll_event(

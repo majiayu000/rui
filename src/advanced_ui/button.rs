@@ -1,6 +1,8 @@
-use crate::advanced_ui::state::{InteractionState, require_non_empty};
-use crate::advanced_ui::tokens::{ControlSize, ControlState, ControlVariant, Theme};
-use crate::core::ElementId;
+use crate::advanced_ui::state::{InteractionState, is_primary_button, require_non_empty};
+use crate::advanced_ui::tokens::{
+    CONTROL_RADIUS, ControlSize, ControlState, ControlVariant, Theme,
+};
+use crate::core::{ElementId, SharedStr};
 use crate::core::accessibility::{
     AccessibilityAction, AccessibilityContext, AccessibilityError, AccessibilityNode,
     AccessibilityRole,
@@ -11,7 +13,6 @@ use crate::core::geometry::Edges;
 use crate::core::style::{Corners, Style};
 use crate::elements::element::{
     Element, EventContext, LayoutContext, PaintContext, PointerEvent, PointerEventKind, StableId,
-    style_to_taffy,
 };
 use crate::renderer::Primitive;
 use crate::renderer::text::BaseDirection;
@@ -19,24 +20,29 @@ use taffy::prelude::*;
 
 pub struct Button {
     id: StableId,
-    label: String,
+    label: SharedStr,
     accessibility_label: Option<String>,
     variant: ControlVariant,
     size: ControlSize,
-    theme: Theme,
+    theme: Option<Box<Theme>>,
     state: InteractionState,
     style: Style,
+    cached_width: Option<f32>,
     on_click: Option<Box<dyn Fn()>>,
 }
 
 impl Button {
     pub fn new(label: impl Into<String>) -> Self {
-        let label = label.into();
-        require_non_empty(&label, "advanced button label must not be empty");
+        let label_str = label.into();
+        require_non_empty(&label_str, "advanced button label must not be empty");
+        let label = if label_str.len() <= 38 {
+            SharedStr::from(label_str.as_str())
+        } else {
+            SharedStr::from(std::sync::Arc::<str>::from(label_str))
+        };
 
-        let theme = Theme::default();
         let mut style = Style::new();
-        style.border.radius = Corners::all(theme.control_radius());
+        style.border.radius = Corners::all(CONTROL_RADIUS);
 
         Self {
             id: StableId::new(),
@@ -44,9 +50,10 @@ impl Button {
             accessibility_label: None,
             variant: ControlVariant::default(),
             size: ControlSize::default(),
-            theme,
+            theme: None,
             state: InteractionState::default(),
             style,
+            cached_width: None,
             on_click: None,
         }
     }
@@ -87,6 +94,7 @@ impl Button {
 
     pub fn size(mut self, size: ControlSize) -> Self {
         self.size = size;
+        self.cached_width = None;
         self
     }
 
@@ -109,8 +117,9 @@ impl Button {
     }
 
     pub fn theme(mut self, theme: Theme) -> Self {
-        self.theme = theme;
-        self.style.border.radius = Corners::all(self.theme.control_radius());
+        self.style.border.radius = Corners::all(theme.control_radius());
+        self.theme = Some(Box::new(theme));
+        self.cached_width = None;
         self
     }
 
@@ -163,14 +172,49 @@ impl Button {
         self.state.cursor()
     }
 
+    #[inline]
+    fn active_theme(&self) -> &Theme {
+        match self.theme.as_deref() {
+            Some(theme) => theme,
+            None => Theme::default_ref(),
+        }
+    }
+
+    #[inline]
+    fn same_measure_theme(&self, other: &Button) -> bool {
+        match (&self.theme, &other.theme) {
+            (None, None) => true,
+            _ => {
+                let a = self.active_theme();
+                let b = other.active_theme();
+                a.typography.text_scale == b.typography.text_scale
+                    && a.typography.control_weight == b.typography.control_weight
+                    && a.typography.line_height == b.typography.line_height
+                    && a.density.scale == b.density.scale
+            }
+        }
+    }
+
+    pub(crate) fn reuse_cached_width_from(&mut self, previous: &Button) {
+        if self.cached_width.is_none()
+            && previous.cached_width.is_some()
+            && self.size == previous.size
+            && self.same_measure_theme(previous)
+            && self.label == previous.label
+        {
+            self.cached_width = previous.cached_width;
+        }
+    }
+
     fn preferred_width(&self, cx: &mut LayoutContext) -> f32 {
-        let text_width = self.theme.measure_label(
+        let theme = self.active_theme();
+        let text_width = theme.measure_label_ref(
             cx,
             &self.label,
             self.size,
-            self.theme.typography.control_weight,
+            theme.typography.control_weight,
         );
-        text_width + self.theme.horizontal_padding(self.size) * 2.0
+        text_width + theme.horizontal_padding_ref(self.size) * 2.0
     }
 }
 
@@ -200,11 +244,22 @@ impl Element for Button {
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
-        let mut style = style_to_taffy(&self.style);
-        style.size.width = Dimension::Length(self.preferred_width(cx));
-        style.size.height = Dimension::Length(self.theme.control_height(self.size));
-
-        match cx.new_leaf(style) {
+        let width = match self.cached_width {
+            Some(width) => width,
+            None => {
+                let width = self.preferred_width(cx);
+                self.cached_width = Some(width);
+                width
+            }
+        };
+        let height = self.active_theme().control_height_ref(self.size);
+        match cx.new_leaf_with_style(
+            &self.style,
+            Some(taffy::Size {
+                width: Dimension::Length(width),
+                height: Dimension::Length(height),
+            }),
+        ) {
             Ok(node) => node,
             Err(err) => panic!("failed to create advanced button layout node: {}", err),
         }
@@ -213,10 +268,14 @@ impl Element for Button {
     fn paint(&mut self, cx: &mut PaintContext) {
         let bounds = cx.bounds();
         cx.register_hit_region(self.id.get(), bounds);
+        if cx.hit_collection {
+            return;
+        }
 
+        let theme = self.active_theme();
         let mut state = self.state.control_state();
         state.focused = cx.is_focused(self.id.get()) && !state.disabled;
-        let colors = self.theme.control_colors(self.variant, state);
+        let colors = theme.control_colors_ref(self.variant, state);
         let border_widths = if state.focused {
             Edges::all(2.0)
         } else if state.invalid || matches!(self.variant, ControlVariant::Outline) {
@@ -235,13 +294,13 @@ impl Element for Button {
 
         cx.paint(Primitive::Text {
             bounds,
-            content: self.label.clone().into(),
+            content: self.label.clone(),
             color: colors.foreground.to_rgba(),
-            font_size: self.theme.text_size(self.size),
-            font_weight: self.theme.typography.control_weight,
+            font_size: theme.text_size_ref(self.size),
+            font_weight: theme.typography.control_weight,
             font_family: None,
             font_features: Default::default(),
-            line_height: self.theme.typography.line_height,
+            line_height: theme.typography.line_height,
             align: crate::elements::text::TextAlign::Center,
             direction: BaseDirection::Auto,
         });
@@ -274,6 +333,9 @@ impl Element for Button {
                 false
             }
             PointerEventKind::Down => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 if self.state.press_inside(inside, cx) {
                     cx.request_focus(Some(self.id.get()));
                     true
@@ -286,6 +348,9 @@ impl Element for Button {
                 }
             }
             PointerEventKind::Up => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 let release = self.state.release_inside(inside, cx);
                 if release.activated {
                     if let Some(handler) = &self.on_click {
@@ -333,6 +398,22 @@ impl Element for Button {
             }
             _ => ActionOutcome::Ignored,
         }
+    }
+
+    fn needs_pointer_cleanup(&self) -> bool {
+        self.state.hovered() || self.state.pressed()
+    }
+
+    fn layout_pure(&self) -> bool {
+        true
+    }
+
+    fn hit_layout_pure(&self) -> bool {
+        true
+    }
+
+    fn state_paint_pure(&self) -> bool {
+        true
     }
 }
 
