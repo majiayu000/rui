@@ -138,6 +138,7 @@ pub struct DataTree {
     indexed_state: IndexedInteractionState,
     style: Style,
     on_select: Option<DataValueHandler>,
+    on_toggle: Option<Box<dyn Fn(&str, bool)>>,
 }
 
 impl DataTree {
@@ -163,6 +164,7 @@ impl DataTree {
             indexed_state: IndexedInteractionState::default(),
             style: base_data_style(data_corners(theme).top_left),
             on_select: None,
+            on_toggle: None,
         }
     }
 
@@ -259,6 +261,40 @@ impl DataTree {
     pub fn on_select(mut self, handler: impl Fn(&str) + 'static) -> Self {
         self.on_select = Some(Box::new(handler));
         self
+    }
+
+    /// Called when a branch item is expanded or collapsed (`(value, expanded)`).
+    pub fn on_toggle(mut self, handler: impl Fn(&str, bool) + 'static) -> Self {
+        self.on_toggle = Some(Box::new(handler));
+        self
+    }
+
+    fn set_item_expanded(&mut self, value: &str, expanded: bool, cx: &EventContext) -> bool {
+        fn toggle_in(items: &mut [DataTreeItem], value: &str, expanded: bool) -> Option<String> {
+            for item in items {
+                if item.value == value {
+                    if item.children.is_empty() || item.expanded == expanded {
+                        return None;
+                    }
+                    item.expanded = expanded;
+                    return Some(item.label.clone());
+                }
+                if let Some(label) = toggle_in(&mut item.children, value, expanded) {
+                    return Some(label);
+                }
+            }
+            None
+        }
+        let Some(label) = toggle_in(&mut self.roots, value, expanded) else {
+            return false;
+        };
+        if let Some(handler) = &self.on_toggle {
+            handler(value, expanded);
+        }
+        let state_word = if expanded { "expanded" } else { "collapsed" };
+        cx.announce_accessibility_action(self.id.get(), format!("{label} {state_word}"));
+        cx.request_redraw();
+        true
     }
 
     pub fn selected_value(&self) -> Option<&str> {
@@ -440,29 +476,161 @@ impl Element for DataTree {
                 self.indexed_state.update_hover(index, cx, self.state);
                 false
             }
-            PointerEventKind::Down => self.indexed_state.press(index, cx, self.state),
+            PointerEventKind::Down => {
+                if !crate::advanced_ui::state::is_primary_button(event.button) {
+                    return false;
+                }
+                let pressed = self.indexed_state.press(index, cx, self.state);
+                if pressed {
+                    cx.request_focus(Some(self.id.get()));
+                }
+                pressed
+            }
             PointerEventKind::Up => {
+                if !crate::advanced_ui::state::is_primary_button(event.button) {
+                    return false;
+                }
                 let release = self.indexed_state.release(index, cx, self.state);
                 if !release.activated {
                     return false;
                 }
-                let visible = self.visible_items();
-                let id = visible[release.released_index.expect("selected tree index")]
-                    .item
-                    .id
-                    .get();
+                let row_idx = release.released_index.expect("selected tree index");
+                let (id, value, has_children, expanded, depth) = {
+                    let visible = self.visible_items();
+                    let row = &visible[row_idx];
+                    (
+                        row.item.id.get(),
+                        row.item.value.clone(),
+                        !row.item.children.is_empty(),
+                        row.item.expanded,
+                        row.depth,
+                    )
+                };
+                // Clicking the disclosure marker area toggles expand/collapse.
+                let marker_right = cx.bounds().x()
+                    + self.theme.horizontal_padding(self.size)
+                    + depth as f32 * self.indent_width
+                    + 20.0;
+                if has_children && event.position.x <= marker_right {
+                    self.set_item_expanded(&value, !expanded, cx);
+                }
                 self.select_item_id(id, cx).is_handled()
             }
         }
     }
 
+    fn handle_key_event(
+        &mut self,
+        cx: &mut EventContext,
+        event: &crate::core::event::KeyEvent,
+    ) -> bool {
+        if !self.state.can_activate()
+            || event.modifiers != crate::core::event::Modifiers::none()
+            || !cx.focused_id().is_some_and(|id| self.contains_id(id))
+        {
+            return false;
+        }
+        let visible_info: Vec<(ElementId, String, bool, bool, bool)> = self
+            .visible_items()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.item.id.get(),
+                    row.item.value.clone(),
+                    !row.item.children.is_empty(),
+                    row.item.expanded,
+                    row.item.can_activate(),
+                )
+            })
+            .collect();
+        let current = self
+            .selected_value
+            .as_deref()
+            .and_then(|val| visible_info.iter().position(|(_, v, _, _, _)| v == val));
+        match event.key {
+            crate::core::event::KeyCode::Home => visible_info
+                .iter()
+                .find(|(_, _, _, _, active)| *active)
+                .is_some_and(|(id, _, _, _, _)| self.select_item_id(*id, cx).is_handled()),
+            crate::core::event::KeyCode::End => visible_info
+                .iter()
+                .rev()
+                .find(|(_, _, _, _, active)| *active)
+                .is_some_and(|(id, _, _, _, _)| self.select_item_id(*id, cx).is_handled()),
+            _ => {
+                let _ = current;
+                false
+            }
+        }
+    }
+
     fn handle_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
-        if !matches!(action, ActionId::Standard(StandardAction::Activate)) {
+        if !self.state.can_activate() {
             return ActionOutcome::Ignored;
         }
-        match cx.focused_id() {
-            Some(id) => self.select_item_id(id, cx),
-            None => ActionOutcome::Ignored,
+        if matches!(action, ActionId::Standard(StandardAction::Activate))
+            && let Some(id) = cx.focused_id()
+            && id != self.id.get()
+        {
+            return self.select_item_id(id, cx);
+        }
+        if !cx.focused_id().is_some_and(|id| self.contains_id(id)) {
+            return ActionOutcome::Ignored;
+        }
+        let visible_info: Vec<(ElementId, String, bool, bool, bool)> = self
+            .visible_items()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.item.id.get(),
+                    row.item.value.clone(),
+                    !row.item.children.is_empty(),
+                    row.item.expanded,
+                    row.item.can_activate(),
+                )
+            })
+            .collect();
+        let current = self
+            .selected_value
+            .as_deref()
+            .and_then(|val| visible_info.iter().position(|(_, v, _, _, _)| v == val));
+        match action {
+            ActionId::Standard(StandardAction::MoveDown) => {
+                let start = current.map_or(0, |i| i + 1);
+                visible_info[start..]
+                    .iter()
+                    .find(|(_, _, _, _, active)| *active)
+                    .map(|(id, _, _, _, _)| self.select_item_id(*id, cx))
+                    .unwrap_or(ActionOutcome::Ignored)
+            }
+            ActionId::Standard(StandardAction::MoveUp) => {
+                let end = current.unwrap_or(visible_info.len());
+                visible_info[..end]
+                    .iter()
+                    .rev()
+                    .find(|(_, _, _, _, active)| *active)
+                    .map(|(id, _, _, _, _)| self.select_item_id(*id, cx))
+                    .unwrap_or(ActionOutcome::Ignored)
+            }
+            ActionId::Standard(StandardAction::MoveRight) => {
+                if let Some(idx) = current {
+                    let (_, ref val, has_children, expanded, _) = visible_info[idx];
+                    if has_children && !expanded && self.set_item_expanded(val, true, cx) {
+                        return ActionOutcome::handled("advanced_ui.data_tree");
+                    }
+                }
+                ActionOutcome::Ignored
+            }
+            ActionId::Standard(StandardAction::MoveLeft) => {
+                if let Some(idx) = current {
+                    let (_, ref val, has_children, expanded, _) = visible_info[idx];
+                    if has_children && expanded && self.set_item_expanded(val, false, cx) {
+                        return ActionOutcome::handled("advanced_ui.data_tree");
+                    }
+                }
+                ActionOutcome::Ignored
+            }
+            _ => ActionOutcome::Ignored,
         }
     }
 
@@ -547,6 +715,9 @@ fn tree_item_accessibility(
     .with_read_only(state.read_only() || item.read_only)
     .with_invalid(state.invalid() || item.invalid)
     .with_focused(cx.a11y_has_focus(item.id.get()));
+    if !item.children.is_empty() {
+        node = node.with_expanded(item.expanded);
+    }
     if state.can_activate() && item.can_activate() {
         node = node.with_action(AccessibilityAction::Activate);
     }
