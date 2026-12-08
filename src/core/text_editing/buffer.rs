@@ -280,6 +280,60 @@ impl TextEditBuffer {
         self.move_to(self.line_end(self.cursor()), extend)
     }
 
+    pub fn move_document_start(&mut self, extend: bool) -> Result<(), TextEditError> {
+        self.move_to(0, extend)
+    }
+
+    pub fn move_document_end(&mut self, extend: bool) -> Result<(), TextEditError> {
+        self.move_to(self.text.len(), extend)
+    }
+
+    /// Returns the byte range of the word (or punctuation/whitespace run)
+    /// containing `index`, suitable for double-click selection.
+    pub fn word_range_at(&self, index: usize) -> Result<TextRange, TextEditError> {
+        self.ensure_offset_boundary(index)?;
+        if self.text.is_empty() {
+            return Ok(TextRange::ordered(0, 0));
+        }
+
+        let probe_right = self.char_at(index).filter(|ch| *ch != '\n');
+        let probe_left = self.grapheme_base_before(index).filter(|ch| *ch != '\n');
+        let (target_class, mut start, mut end) = match (probe_right, probe_left) {
+            (Some(r), Some(l))
+                if CharClass::of(r) != CharClass::Word && CharClass::of(l) == CharClass::Word =>
+            {
+                (CharClass::Word, index, index)
+            }
+            (Some(r), _) => (CharClass::of(r), index, self.next_boundary(index)),
+            (None, Some(l)) => (CharClass::of(l), self.previous_boundary(index), index),
+            (None, None) => return Ok(TextRange::ordered(index, index)),
+        };
+
+        while let Some(ch) = self.grapheme_base_before(start) {
+            if ch == '\n' || CharClass::of(ch) != target_class {
+                break;
+            }
+            start = self.previous_boundary(start);
+        }
+        while let Some(ch) = self.char_at(end) {
+            if ch == '\n' || CharClass::of(ch) != target_class {
+                break;
+            }
+            end = self.next_boundary(end);
+        }
+
+        Ok(TextRange::ordered(start, end))
+    }
+
+    /// Returns the byte range of the line containing `index`, excluding the
+    /// trailing newline, suitable for triple-click selection.
+    pub fn line_range_at(&self, index: usize) -> Result<TextRange, TextEditError> {
+        self.ensure_offset_boundary(index)?;
+        let start = self.line_start(index);
+        let end = self.line_end(index);
+        Ok(TextRange::ordered(start, end))
+    }
+
     pub fn move_up(&mut self, extend: bool) -> Result<(), TextEditError> {
         let cursor = self.cursor();
         let current_start = self.line_start(cursor);
@@ -417,7 +471,9 @@ impl TextEditBuffer {
                 }
             }
             KeyCode::ArrowLeft => {
-                if event.modifiers.alt || event.modifiers.ctrl {
+                if event.modifiers.meta {
+                    self.move_line_start(event.modifiers.shift)?;
+                } else if event.modifiers.alt || event.modifiers.ctrl {
                     self.move_word_left(event.modifiers.shift)?;
                 } else {
                     self.move_left(event.modifiers.shift)?;
@@ -425,7 +481,9 @@ impl TextEditBuffer {
                 Ok(TextEditOutcome::default())
             }
             KeyCode::ArrowRight => {
-                if event.modifiers.alt || event.modifiers.ctrl {
+                if event.modifiers.meta {
+                    self.move_line_end(event.modifiers.shift)?;
+                } else if event.modifiers.alt || event.modifiers.ctrl {
                     self.move_word_right(event.modifiers.shift)?;
                 } else {
                     self.move_right(event.modifiers.shift)?;
@@ -433,19 +491,35 @@ impl TextEditBuffer {
                 Ok(TextEditOutcome::default())
             }
             KeyCode::ArrowUp => {
-                self.move_up(event.modifiers.shift)?;
+                if event.modifiers.meta {
+                    self.move_document_start(event.modifiers.shift)?;
+                } else {
+                    self.move_up(event.modifiers.shift)?;
+                }
                 Ok(TextEditOutcome::default())
             }
             KeyCode::ArrowDown => {
-                self.move_down(event.modifiers.shift)?;
+                if event.modifiers.meta {
+                    self.move_document_end(event.modifiers.shift)?;
+                } else {
+                    self.move_down(event.modifiers.shift)?;
+                }
                 Ok(TextEditOutcome::default())
             }
             KeyCode::Home => {
-                self.move_line_start(event.modifiers.shift)?;
+                if event.modifiers.ctrl || event.modifiers.meta {
+                    self.move_document_start(event.modifiers.shift)?;
+                } else {
+                    self.move_line_start(event.modifiers.shift)?;
+                }
                 Ok(TextEditOutcome::default())
             }
             KeyCode::End => {
-                self.move_line_end(event.modifiers.shift)?;
+                if event.modifiers.ctrl || event.modifiers.meta {
+                    self.move_document_end(event.modifiers.shift)?;
+                } else {
+                    self.move_line_end(event.modifiers.shift)?;
+                }
                 Ok(TextEditOutcome::default())
             }
             KeyCode::Enter => {
@@ -501,7 +575,8 @@ impl TextEditBuffer {
         &mut self,
         event: &KeyEvent,
     ) -> Result<TextEditOutcome, TextEditError> {
-        if event.modifiers.ctrl || event.modifiers.meta {
+        let is_alt_gr = event.modifiers.ctrl && event.modifiers.alt && !event.modifiers.meta;
+        if event.modifiers.meta || (event.modifiers.ctrl && !is_alt_gr) {
             return Ok(TextEditOutcome::default());
         }
         if let Some(ch) = event.char
@@ -533,7 +608,7 @@ impl TextEditBuffer {
     }
 
     fn ensure_text_allowed(&self, text: &str) -> Result<(), TextEditError> {
-        if !self.multiline && text.contains('\n') {
+        if !self.multiline && text.contains(['\n', '\r']) {
             return Err(TextEditError::MultilineDisabled);
         }
         Ok(())
@@ -593,11 +668,12 @@ impl TextEditBuffer {
             .unwrap_or(self.text.len())
     }
 
-    fn char_before(&self, index: usize) -> Option<char> {
+    fn grapheme_base_before(&self, index: usize) -> Option<char> {
         if index == 0 {
             return None;
         }
-        self.text[..index].chars().next_back()
+        let prev = self.previous_boundary(index);
+        self.text[prev..index].chars().next()
     }
 
     fn char_at(&self, index: usize) -> Option<char> {
@@ -605,17 +681,17 @@ impl TextEditBuffer {
     }
 
     fn word_left_boundary(&self, mut index: usize) -> usize {
-        while let Some(ch) = self.char_before(index) {
+        while let Some(ch) = self.grapheme_base_before(index) {
             if !ch.is_whitespace() {
                 break;
             }
             index = self.previous_boundary(index);
         }
-        let Some(ch) = self.char_before(index) else {
+        let Some(ch) = self.grapheme_base_before(index) else {
             return 0;
         };
         let class = CharClass::of(ch);
-        while let Some(ch) = self.char_before(index) {
+        while let Some(ch) = self.grapheme_base_before(index) {
             if CharClass::of(ch) != class || ch.is_whitespace() {
                 break;
             }

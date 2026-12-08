@@ -62,7 +62,8 @@ impl Input {
         &mut self,
         event: &KeyEvent,
     ) -> Option<Result<TextEditOutcome, TextEditError>> {
-        if event.modifiers.alt || event.modifiers.ctrl || event.modifiers.meta {
+        if self.state.disabled || event.modifiers.alt || event.modifiers.ctrl || event.modifiers.meta
+        {
             return None;
         }
         let selection = self.state_selection();
@@ -117,7 +118,44 @@ impl Input {
         })())
     }
 
-    pub(super) fn set_cursor_from_shaped_point(
+    pub(super) fn pointer_down_from_shaped_point(
+        &mut self,
+        point: Point,
+        bounds: Bounds,
+        shift: bool,
+    ) -> Result<bool, TextEditError> {
+        let origin = self.text_origin(bounds);
+        let visual_target = match self.current_text_layout() {
+            Some(layout) => {
+                layout.visual_caret_for_point(Point::new(point.x - origin.x, point.y - origin.y))
+            }
+            None => return Ok(false),
+        };
+        let display_target = visual_target.offset();
+        let Some(target) = self.value_offset_for_display_offset(display_target) else {
+            return Ok(false);
+        };
+        self.sync_editor_from_public_state_if_needed()?;
+        if self.editor.composition().is_some() {
+            self.editor.commit_current_composition()?;
+        }
+        let mask_words = self.input_type == InputType::Password;
+        let (selection, multi_click) = self.pointer_selection.begin_pointer_down(
+            &self.editor,
+            target,
+            point,
+            shift,
+            false,
+            mask_words,
+        );
+        self.editor.set_selection(selection)?;
+        self.visual_caret = (!multi_click && !shift).then_some(visual_target);
+        self.sync_state_from_editor();
+        self.ensure_caret_visible(bounds);
+        Ok(true)
+    }
+
+    pub(super) fn extend_selection_from_shaped_point(
         &mut self,
         point: Point,
         bounds: Bounds,
@@ -134,15 +172,22 @@ impl Input {
             return Ok(false);
         };
         self.sync_editor_from_public_state_if_needed()?;
-        self.editor.set_cursor(target)?;
+        let Some(selection) = self.pointer_selection.extend_drag(&self.editor, target) else {
+            return Ok(false);
+        };
+        if selection == self.editor.selection() {
+            return Ok(false);
+        }
+        self.editor.set_selection(selection)?;
         self.visual_caret = Some(visual_target);
         self.sync_state_from_editor();
+        self.ensure_caret_visible(bounds);
         Ok(true)
     }
 
     pub(super) fn current_text_layout(&self) -> Option<&TextEditLayout> {
         let display = self.input_layout_text();
-        let (font_size, line_height) = self.layout_shape_for_height(self.height.unwrap_or(40.0));
+        let (font_size, line_height) = self.layout_shape_for_height(self.height());
         self.text_layout.as_ref().filter(|layout| {
             layout.text() == display && self.text_layout_shape == Some((font_size, line_height))
         })
@@ -153,13 +198,30 @@ impl Input {
         focused: ElementId,
     ) -> Option<TextInputSnapshot> {
         (self.id.get() == focused).then(|| {
-            TextInputSnapshot::new(
-                self.state.value.clone(),
-                self.state_selection(),
-                self.state.composition_range,
-            )
-            .with_caret_bounds(self.caret_bounds)
-            .with_geometry(self.native_text_input_geometry())
+            if self.input_type == InputType::Password {
+                let display = self.display_text();
+                let selection = self.state_selection();
+                let anchor = self
+                    .display_offset_for_value_offset(selection.anchor())
+                    .unwrap_or(display.len());
+                let head = self
+                    .display_offset_for_value_offset(selection.head())
+                    .unwrap_or(display.len());
+                let composition = self
+                    .state
+                    .composition_range
+                    .and_then(|range| self.display_range_for_value_range(range));
+                TextInputSnapshot::new(display, TextSelection::new(anchor, head), composition)
+                    .with_caret_bounds(self.caret_bounds)
+            } else {
+                TextInputSnapshot::new(
+                    self.state.value.clone(),
+                    self.state_selection(),
+                    self.state.composition_range,
+                )
+                .with_caret_bounds(self.caret_bounds)
+                .with_geometry(self.native_text_input_geometry())
+            }
         })
     }
 
@@ -223,11 +285,14 @@ impl Input {
     }
 
     pub(super) fn sync_focus_from_context(&mut self, cx: &mut EventContext<'_>) -> bool {
-        let focused = cx.is_focused(Some(self.id.get()));
+        let focused = !self.state.disabled && cx.is_focused(Some(self.id.get()));
         if self.state.focused == focused {
             return false;
         }
         self.state.focused = focused;
+        if !focused {
+            self.pointer_selection.end_drag();
+        }
         if focused {
             if let Some(handler) = &self.on_focus {
                 handler();
@@ -329,14 +394,70 @@ impl Input {
 
     pub(super) fn refresh_text_layout_if_stale(&mut self, cache: &mut TextMeasureCache) {
         if self.current_text_layout().is_none() {
-            self.update_text_layout(cache, self.height.unwrap_or(40.0));
+            self.update_text_layout(cache, self.height());
+        }
+    }
+
+    pub(super) fn text_viewport(&self, bounds: Bounds) -> Bounds {
+        let width = self.text_width(bounds).max(0.0);
+        Bounds::from_xywh(
+            bounds.x() + INPUT_HORIZONTAL_PADDING,
+            bounds.y(),
+            width,
+            bounds.height(),
+        )
+    }
+
+    pub(super) fn ensure_caret_visible(&mut self, bounds: Bounds) {
+        let viewport_width = self.text_width(bounds).max(0.0);
+        if viewport_width <= 0.0 || self.state.value.is_empty() {
+            self.scroll_x = 0.0;
+            return;
+        }
+        let Some(layout) = self.current_text_layout() else {
+            self.scroll_x = 0.0;
+            return;
+        };
+        let content_width = layout
+            .lines()
+            .first()
+            .map(|line| line.measured_size().width)
+            .unwrap_or(0.0);
+        let max_scroll = (content_width + INPUT_CARET_WIDTH - viewport_width).max(0.0);
+        let caret_x = self
+            .display_offset_for_value_offset(self.normalize_cursor_position())
+            .and_then(|display_cursor| {
+                match self
+                    .visual_caret
+                    .filter(|caret| caret.offset() == display_cursor)
+                {
+                    Some(caret) => layout
+                        .caret_geometry_for_visual_caret(caret)
+                        .ok()
+                        .map(|c| c.position.x),
+                    None => layout
+                        .caret_for_offset(display_cursor)
+                        .ok()
+                        .map(|c| c.position.x),
+                }
+            });
+
+        self.scroll_x = self.scroll_x.clamp(0.0, max_scroll);
+        if let Some(caret_x) = caret_x {
+            let caret_right = caret_x + INPUT_CARET_WIDTH;
+            if caret_x < self.scroll_x {
+                self.scroll_x = caret_x;
+            } else if caret_right > self.scroll_x + viewport_width {
+                self.scroll_x = caret_right - viewport_width;
+            }
+            self.scroll_x = self.scroll_x.clamp(0.0, max_scroll);
         }
     }
 
     fn text_origin(&self, bounds: Bounds) -> Point {
         let cursor_height = self.cursor_height(bounds);
         Point::new(
-            bounds.x() + INPUT_HORIZONTAL_PADDING,
+            bounds.x() + INPUT_HORIZONTAL_PADDING - self.scroll_x,
             bounds.y() + (bounds.height() - cursor_height).max(0.0) / 2.0,
         )
     }
@@ -419,7 +540,11 @@ impl Input {
                                 rect.bounds.width(),
                                 INPUT_MARKED_UNDERLINE_HEIGHT,
                             ),
-                            background: Color::hex(0x6366f1).to_rgba(),
+                            background: self
+                                .paint_tokens()
+                                .map(|tokens| tokens.focus_ring)
+                                .unwrap_or_else(|| Color::hex(0x6366f1))
+                                .to_rgba(),
                             border_color: Rgba::TRANSPARENT,
                             border_widths: Edges::ZERO,
                             corner_radii: Corners::ZERO,
@@ -494,6 +619,9 @@ impl Input {
         if !cx.is_focused(Some(self.id.get())) && !self.state.focused {
             return ActionOutcome::Ignored;
         }
+        if self.state.disabled {
+            return ActionOutcome::Ignored;
+        }
 
         let ActionId::Standard(action) = action else {
             return ActionOutcome::Ignored;
@@ -537,6 +665,9 @@ impl Input {
             let result = self
                 .sync_editor_from_public_state_if_needed()
                 .and_then(|_| {
+                    if self.editor.composition().is_some() {
+                        self.editor.commit_current_composition()?;
+                    }
                     let end = self.editor.text().len();
                     self.editor.set_selection(TextSelection::new(0, end))
                 });
@@ -604,6 +735,11 @@ impl Input {
         // input method until the next pointer or focus event.
         if same_identity && !self.state.disabled {
             self.state.focused = previous.state.focused;
+            self.state.hovered = previous.state.hovered;
+            self.scroll_x = previous.scroll_x;
+            self.pointer_selection
+                .reconcile_from(&previous.pointer_selection);
+            self.visual_caret = previous.visual_caret;
         }
         if same_identity && (!self.value_supplied || self.editor.text() == previous.editor.text()) {
             std::mem::swap(&mut self.editor, &mut previous.editor);
