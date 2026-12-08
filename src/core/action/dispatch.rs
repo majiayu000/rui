@@ -1,7 +1,7 @@
 use super::focus::move_focus;
 use crate::core::action::{ActionId, StandardAction};
 use crate::core::app::AppContext;
-use crate::core::event::{KeyCode, KeyEvent};
+use crate::core::event::KeyEvent;
 use crate::elements::Element;
 use crate::elements::element::EventContext;
 
@@ -19,11 +19,7 @@ pub(crate) fn route_key_event<E: Element>(
         return root.handle_key_event(cx, event);
     }
 
-    if event.key == KeyCode::Space || key_event_has_text_editing_details(event) {
-        return root.handle_key_event(cx, event);
-    }
-
-    false
+    root.handle_key_event(cx, event)
 }
 
 /// Run `action` on the focused element, then the app's action handlers, as a
@@ -44,13 +40,4 @@ pub(crate) fn route_action<E: Element>(
         ActionId::Standard(StandardAction::FocusPrevious) => move_focus(root, cx, false),
         _ => false,
     }
-}
-
-fn key_event_has_text_editing_details(event: &KeyEvent) -> bool {
-    event.key.is_navigation_key()
-        || matches!(event.key, KeyCode::Backspace | KeyCode::Delete)
-        || matches!(event.key, KeyCode::Enter)
-        || event
-            .char
-            .is_some_and(|ch| !ch.is_control() || matches!(ch, '\n' | '\r'))
 }

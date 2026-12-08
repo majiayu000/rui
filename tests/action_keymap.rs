@@ -220,6 +220,11 @@ fn keymap_maps_standard_actions_from_key_events() {
             (KeyCode::C, Modifiers::ctrl(), StandardAction::Copy),
             (KeyCode::X, Modifiers::ctrl(), StandardAction::Cut),
             (KeyCode::V, Modifiers::ctrl(), StandardAction::Paste),
+            (
+                KeyCode::P,
+                Modifiers::ctrl(),
+                StandardAction::CommandPalette,
+            ),
         ]);
         cases
     };

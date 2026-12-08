@@ -601,10 +601,10 @@ impl App {
 
             // Create the main window
             let window_options = WindowOptions::default().title("RUI Application");
-            let _window_id = open_main_window(&mut self.context, window_options);
+            let _window_id = open_main_window(&mut self.context, window_options.clone());
 
             // Start the platform-specific event loop
-            crate::platform::run_native_app(self.context, build_root, WindowOptions::default());
+            crate::platform::run_native_app(self.context, build_root, window_options);
         }
 
         #[cfg(not(any(all(target_os = "macos", feature = "metal"), feature = "winit")))]

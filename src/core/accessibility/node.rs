@@ -160,9 +160,12 @@ pub struct AccessibilityNode {
     read_only: bool,
     invalid: bool,
     multiline: bool,
+    password: bool,
+    modal: bool,
     focused: bool,
     selected: Option<bool>,
     checked: Option<bool>,
+    expanded: Option<bool>,
     text_caret: Option<usize>,
     text_selection: Option<AccessibilityTextRange>,
     text_composition: Option<AccessibilityTextRange>,
@@ -184,9 +187,12 @@ impl AccessibilityNode {
             read_only: false,
             invalid: false,
             multiline: false,
+            password: false,
+            modal: false,
             focused: false,
             selected: None,
             checked: None,
+            expanded: None,
             text_caret: None,
             text_selection: None,
             text_composition: None,
@@ -231,6 +237,16 @@ impl AccessibilityNode {
         self.multiline
     }
 
+    /// Whether a text input masks sensitive characters, like a password field.
+    pub fn a11y_password(&self) -> bool {
+        self.password
+    }
+
+    /// Whether a dialog is modal and blocks interaction with background content.
+    pub fn a11y_modal(&self) -> bool {
+        self.modal
+    }
+
     pub fn a11y_focused(&self) -> bool {
         self.focused
     }
@@ -241,6 +257,10 @@ impl AccessibilityNode {
 
     pub fn a11y_checked(&self) -> Option<bool> {
         self.checked
+    }
+
+    pub fn a11y_expanded(&self) -> Option<bool> {
+        self.expanded
     }
 
     pub fn a11y_text_caret(&self) -> Option<usize> {
@@ -321,6 +341,16 @@ impl AccessibilityNode {
         self
     }
 
+    pub fn with_password(mut self, password: bool) -> Self {
+        self.password = password;
+        self
+    }
+
+    pub fn with_modal(mut self, modal: bool) -> Self {
+        self.modal = modal;
+        self
+    }
+
     pub fn with_invalid(mut self, invalid: bool) -> Self {
         self.invalid = invalid;
         self
@@ -338,6 +368,11 @@ impl AccessibilityNode {
 
     pub fn with_checked(mut self, checked: bool) -> Self {
         self.checked = Some(checked);
+        self
+    }
+
+    pub fn with_expanded(mut self, expanded: bool) -> Self {
+        self.expanded = Some(expanded);
         self
     }
 
