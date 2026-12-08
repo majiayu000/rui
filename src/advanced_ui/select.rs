@@ -1,5 +1,5 @@
 use crate::advanced_ui::menu::{Menu, MenuDirection, MenuItem};
-use crate::advanced_ui::state::{InteractionState, require_non_empty};
+use crate::advanced_ui::state::{InteractionState, is_primary_button, require_non_empty};
 use crate::advanced_ui::tokens::{ControlSize, ControlState, Theme};
 use crate::core::ElementId;
 use crate::core::accessibility::{
@@ -10,7 +10,7 @@ use crate::core::action::{
     ActionId, ActionOutcome, SYNC_ACCESSIBILITY_FOCUS_ACTION, StandardAction,
 };
 use crate::core::event::{KeyCode, KeyEvent, Modifiers};
-use crate::core::geometry::{Bounds, Edges};
+use crate::core::geometry::{Bounds, Edges, Size};
 use crate::core::style::{Corners, Style};
 use crate::elements::element::StableId;
 use crate::elements::element::{
@@ -104,6 +104,19 @@ impl Select {
         self
     }
 
+    pub fn read_only(mut self, read_only: bool) -> Self {
+        self.state.set_read_only(read_only);
+        if read_only {
+            self.menu = None;
+        }
+        self
+    }
+
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.state.set_invalid(invalid);
+        self
+    }
+
     pub fn size(mut self, size: ControlSize) -> Self {
         self.size = size;
         self
@@ -139,7 +152,9 @@ impl Select {
     /// Keep the open list of the select this one replaces, so it stays open
     /// across renders that do not change the selection.
     pub(crate) fn reconcile_transient_state(&mut self, previous: &mut Self) {
-        if self.state.can_activate() && previous.selected == self.selected {
+        let same = self.id.is_explicit() == previous.id.is_explicit()
+            && (!self.id.is_explicit() || self.id == previous.id);
+        if same && self.state.can_activate() && previous.selected == self.selected {
             self.menu = previous.menu.take();
             self.picked = Rc::clone(&previous.picked);
             self.type_ahead = std::mem::take(&mut previous.type_ahead);
@@ -251,21 +266,38 @@ impl Select {
         let Some(menu) = self.menu.as_mut() else {
             return false;
         };
-        // Typing one letter again cycles through the items it starts.
         let len = self.items.len();
+        let find_prefix = |prefix: &str, start: usize| {
+            (0..len)
+                .map(|offset| (start + offset) % len)
+                .find(|&index| {
+                    let item = &self.items[index];
+                    !item.is_disabled() && item.label().to_lowercase().starts_with(prefix)
+                })
+        };
+        // Typing one letter again cycles through the items it starts.
+        let single_char_count = self.type_ahead.chars().count();
+        let first_char = self.type_ahead.chars().next();
+        let all_same_char = single_char_count > 1
+            && first_char.is_some_and(|first| self.type_ahead.chars().all(|c| c == first));
+
         let start = menu.hovered_index().map_or(0, |index| {
-            if self.type_ahead.chars().count() == 1 {
+            if single_char_count == 1 {
                 index + 1
             } else {
                 index
             }
         });
-        let found = (0..len)
-            .map(|offset| (start + offset) % len)
-            .find(|&index| {
-                let item = &self.items[index];
-                !item.is_disabled() && item.label().to_lowercase().starts_with(&self.type_ahead)
-            });
+        let found = find_prefix(&self.type_ahead, start).or_else(|| {
+            if all_same_char {
+                let single: String = ch.to_lowercase().collect();
+                self.type_ahead = single;
+                let cycle_start = menu.hovered_index().map_or(0, |index| index + 1);
+                find_prefix(&self.type_ahead, cycle_start)
+            } else {
+                None
+            }
+        });
         if found.is_some() {
             menu.highlight(found, cx);
         }
@@ -288,9 +320,17 @@ impl Select {
     /// Where the open list goes below the `trigger`.
     fn menu_bounds(&self, taffy: &TaffyTree<ElementId>, trigger: Bounds, window: Bounds) -> Bounds {
         let gap = self.theme.control_gap() * 0.5;
+        let measured = self.slot.size(taffy).unwrap_or_else(|| {
+            let height = self
+                .menu
+                .as_ref()
+                .map_or(0.0, Menu::estimated_height);
+            Size::new(trigger.width().max(160.0), height)
+        });
+        let size = Size::new(measured.width.max(trigger.width()), measured.height);
         place_anchored(
             trigger,
-            self.slot.size(taffy).unwrap_or_default(),
+            size,
             window,
             Placement::new(Side::Bottom, Align::Start, gap),
         )
@@ -360,6 +400,8 @@ impl Element for Select {
         let mut text_color = self.theme.colors.text;
         if state.disabled {
             text_color = text_color.with_alpha(self.theme.state.disabled_opacity);
+        } else if state.read_only {
+            text_color = text_color.with_alpha(self.theme.state.read_only_opacity);
         }
         let padding = self.theme.horizontal_padding(self.size);
         let label = self.items[self.selected_index()].label().to_string();
@@ -417,7 +459,10 @@ impl Element for Select {
             &self.label,
         )?
         .value_required(self.items[self.selected_index()].label())?
+        .with_expanded(self.menu.is_some())
         .with_enabled(!self.state.disabled())
+        .with_read_only(self.state.read_only())
+        .with_invalid(self.state.invalid())
         .with_focused(cx.a11y_has_focus(self.id.get()));
         if self.state.can_activate() {
             node = node.with_action(AccessibilityAction::Activate);
@@ -454,6 +499,12 @@ impl Element for Select {
                 false
             }
             PointerEventKind::Down => {
+                if !is_primary_button(event.button) {
+                    if !inside {
+                        self.close(cx);
+                    }
+                    return false;
+                }
                 if self.state.press_inside(inside, cx) {
                     cx.request_focus(Some(self.id.get()));
                     return true;
@@ -463,6 +514,9 @@ impl Element for Select {
                 false
             }
             PointerEventKind::Up => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 if !self.state.release_inside(inside, cx).activated {
                     return false;
                 }
@@ -481,15 +535,29 @@ impl Element for Select {
             return false;
         }
         match event.key {
-            KeyCode::Space if event.modifiers == Modifiers::none() && !self.typing() => {
+            KeyCode::Space
+                if event.modifiers == Modifiers::none() && !event.is_repeat && !self.typing() =>
+            {
                 self.activate(cx)
             }
-            KeyCode::Home => {
+            KeyCode::Home if event.modifiers == Modifiers::none() => {
                 self.highlight_end(false, cx);
                 true
             }
-            KeyCode::End => {
+            KeyCode::End if event.modifiers == Modifiers::none() => {
                 self.highlight_end(true, cx);
+                true
+            }
+            KeyCode::PageUp if event.modifiers == Modifiers::none() => {
+                for _ in 0..5 {
+                    self.move_highlight(MenuDirection::Backward, cx);
+                }
+                true
+            }
+            KeyCode::PageDown if event.modifiers == Modifiers::none() => {
+                for _ in 0..5 {
+                    self.move_highlight(MenuDirection::Forward, cx);
+                }
                 true
             }
             _ => match event.char {

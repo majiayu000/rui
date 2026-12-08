@@ -29,6 +29,7 @@ pub struct Dialog {
     label: String,
     open: bool,
     modal: bool,
+    close_on_backdrop_click: bool,
     state: InteractionState,
     content: Vec<AnyElement>,
     slot: OverlaySlot,
@@ -50,6 +51,7 @@ impl Dialog {
             label,
             open: true,
             modal: true,
+            close_on_backdrop_click: false,
             state: InteractionState::default(),
             content: vec![content.into()],
             slot: OverlaySlot::default(),
@@ -71,6 +73,12 @@ impl Dialog {
 
     pub fn modal(mut self, modal: bool) -> Self {
         self.modal = modal;
+        self
+    }
+
+    /// Dismiss the dialog when clicking the dimmed backdrop outside its content.
+    pub fn close_on_backdrop_click(mut self, close: bool) -> Self {
+        self.close_on_backdrop_click = close;
         self
     }
 
@@ -222,6 +230,7 @@ impl Element for Dialog {
                 AccessibilityRole::Dialog,
                 &self.label,
             )?
+            .with_modal(self.modal)
             .with_enabled(!self.state.disabled())
             .with_read_only(self.state.read_only())
             .with_invalid(self.state.invalid())
@@ -240,6 +249,17 @@ impl Element for Dialog {
             self.modal && cx.for_overlay(window).contains_pointer(event.position);
         let mut content_cx = cx.for_overlay(content_bounds);
         let inside_content = content_cx.contains_pointer(event.position);
+        if inside_modal_region
+            && !inside_content
+            && matches!(event.kind, crate::elements::element::PointerEventKind::Down)
+        {
+            if self.close_on_backdrop_click
+                && crate::advanced_ui::state::is_primary_button(event.button)
+            {
+                self.dismiss(cx);
+            }
+            return true;
+        }
         if self.content[0].handle_pointer_event(&mut content_cx, event) {
             return true;
         }
@@ -254,7 +274,10 @@ impl Element for Dialog {
 
         let content_bounds = self.content_bounds(cx.taffy, cx.window());
         let mut content_cx = cx.for_overlay(content_bounds);
-        self.content[0].handle_scroll_event(&mut content_cx, event)
+        if self.content[0].handle_scroll_event(&mut content_cx, event) {
+            return true;
+        }
+        self.modal
     }
 
     fn handle_key_event(&mut self, cx: &mut EventContext, event: &KeyEvent) -> bool {

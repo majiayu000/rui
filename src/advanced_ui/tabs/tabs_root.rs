@@ -171,6 +171,18 @@ impl Tabs {
             })
             .find(|(_, panel)| panel.value() == self.selected_value())
     }
+
+    pub(crate) fn reconcile_transient_state(&mut self, previous: &mut Self) {
+        let same = self.id.is_explicit() == previous.id.is_explicit()
+            && (!self.id.is_explicit() || self.id == previous.id);
+        if same {
+            crate::advanced_ui::transient::carry_press(
+                std::any::TypeId::of::<TabList>(),
+                &mut self.tab_list,
+                &mut previous.tab_list,
+            );
+        }
+    }
 }
 
 impl Element for Tabs {
@@ -301,7 +313,13 @@ impl Element for Tabs {
     ) -> bool {
         if let Some(focused) = cx.focused_id() {
             if self.tab_list.contains_id(focused) {
-                return self.tab_list.handle_key_event(cx, event);
+                if self.tab_list.handle_key_event(cx, event) {
+                    return true;
+                }
+                if let Some(panel_index) = self.selected_panel_index {
+                    return self.panels[panel_index].handle_key_event(cx, event);
+                }
+                return false;
             }
 
             if let Some(panel_index) = self.selected_panel_index
@@ -309,6 +327,10 @@ impl Element for Tabs {
             {
                 return self.panels[panel_index].handle_key_event(cx, event);
             }
+        }
+
+        if let Some(panel_index) = self.selected_panel_index {
+            return self.panels[panel_index].handle_key_event(cx, event);
         }
 
         false

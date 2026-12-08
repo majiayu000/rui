@@ -250,6 +250,7 @@ impl Element for Popover {
                 AccessibilityRole::Popover,
                 &self.label,
             )?
+            .with_expanded(self.open)
             .with_enabled(!self.state.disabled())
             .with_read_only(self.state.read_only())
             .with_invalid(self.state.invalid())
@@ -387,6 +388,14 @@ impl Element for Popover {
             || self.children[..self.visible_child_count()]
                 .iter()
                 .any(|child| child.contains_id(id))
+    }
+
+    fn hit_layout_pure(&self) -> bool {
+        true
+    }
+
+    fn state_paint_pure(&self) -> bool {
+        true
     }
 }
 

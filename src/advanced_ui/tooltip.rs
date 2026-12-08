@@ -66,6 +66,17 @@ impl Tooltip {
     pub fn interaction_state(&self) -> InteractionState {
         self.state
     }
+
+    pub(crate) fn reconcile_transient_state(&mut self, previous: &Self) {
+        let same = self.id.is_explicit() == previous.id.is_explicit()
+            && (!self.id.is_explicit() || self.id == previous.id);
+        if same && self.state.can_activate() {
+            self.state.set_hovered(previous.state.hovered());
+            if self.content == previous.content && self.theme == previous.theme {
+                self.content_width = previous.content_width;
+            }
+        }
+    }
 }
 
 impl Element for Tooltip {
@@ -147,9 +158,28 @@ impl Element for Tooltip {
     }
 
     fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
-        if matches!(event.kind, PointerEventKind::Move) {
-            self.state
-                .update_hover_inside(cx.contains_pointer(event.position), cx);
+        match event.kind {
+            PointerEventKind::Move => {
+                let inside = cx.contains_pointer(event.position);
+                if !self.state.can_activate() {
+                    if self.state.hovered() {
+                        self.state.clear_transient();
+                        cx.request_redraw();
+                    }
+                    return false;
+                }
+                if self.state.hovered() != inside {
+                    self.state.set_hovered(inside);
+                    cx.request_redraw();
+                }
+            }
+            PointerEventKind::Down => {
+                if self.state.hovered() {
+                    self.state.set_hovered(false);
+                    cx.request_redraw();
+                }
+            }
+            PointerEventKind::Up => {}
         }
 
         if !self.state.can_activate() {
@@ -171,6 +201,10 @@ impl Element for Tooltip {
         cx: &mut EventContext,
         event: &crate::core::event::ScrollEvent,
     ) -> bool {
+        if self.state.hovered() {
+            self.state.set_hovered(false);
+            cx.request_redraw();
+        }
         self.child.handle_scroll_event(cx, event)
     }
 
@@ -179,6 +213,10 @@ impl Element for Tooltip {
         cx: &mut EventContext,
         event: &crate::core::event::KeyEvent,
     ) -> bool {
+        if event.key == crate::core::event::KeyCode::Escape && self.state.hovered() {
+            self.state.set_hovered(false);
+            cx.request_redraw();
+        }
         self.child.handle_key_event(cx, event)
     }
 
@@ -187,6 +225,14 @@ impl Element for Tooltip {
         cx: &mut EventContext,
         action: &crate::core::action::ActionId,
     ) -> crate::core::action::ActionOutcome {
+        if matches!(
+            action,
+            crate::core::action::ActionId::Standard(crate::core::action::StandardAction::Cancel)
+        ) && self.state.hovered()
+        {
+            self.state.set_hovered(false);
+            cx.request_redraw();
+        }
         self.child.dispatch_action(cx, action)
     }
 
@@ -207,6 +253,9 @@ impl Element for Tooltip {
     }
 
     fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
+        if matches!(event, crate::core::event::Event::Blur(_)) {
+            self.state.clear_transient();
+        }
         self.child.handle_window_event(event)
     }
 
