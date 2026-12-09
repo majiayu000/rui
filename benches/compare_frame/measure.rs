@@ -59,6 +59,10 @@ pub(super) fn measure(
     let mut thread_instructions = Vec::with_capacity(samples);
     let (mut draw_calls, mut instances) = (Vec::new(), Vec::new());
     let mut completion_ms = Vec::new();
+    // One process-wide CPU/wall interval around steady sampling, not a timer
+    // per frame. Serial mode includes its fence waits in this wall time.
+    #[cfg(target_os = "linux")]
+    let (wall_start, cpu_start) = (Instant::now(), process_counters::process_cpu_time());
     for turn in warmup..warmup + samples {
         gpu_time::set_frame(turn);
         let (i0, a0) = (instructions_m(), ALLOCATIONS.load(Ordering::Relaxed));
@@ -82,6 +86,21 @@ pub(super) fn measure(
             harness.redraw(turn, redraws)?;
         }
     }
+    #[cfg(target_os = "linux")]
+    let cpu = {
+        let cpu_end = process_counters::process_cpu_time();
+        let wall = wall_start.elapsed();
+        let percent = cpu_start
+            .zip(cpu_end)
+            .and_then(|(start, end)| end.checked_sub(start))
+            .filter(|_| !wall.is_zero())
+            .map_or(f64::NAN, |used| {
+                100.0 * used.as_secs_f64() / wall.as_secs_f64()
+            });
+        format!(" process_cpu_percent={percent:.2}")
+    };
+    #[cfg(not(target_os = "linux"))]
+    let cpu = "";
     gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
     let memory = process_counters::memory_mb();
     let memory_label = process_counters::MEMORY_LABEL;
@@ -149,7 +168,7 @@ pub(super) fn measure(
     #[cfg(not(target_os = "linux"))]
     let thread = "";
     println!(
-        "rui {case} cold_instructions_m={:.2} cold_ms={:.3} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} {memory_label}={memory:.1} draw_calls={:.0} instances={:.0}{thread}{gpu}{queue}",
+        "rui {case} cold_instructions_m={:.2} cold_ms={:.3} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} {memory_label}={memory:.1} draw_calls={:.0} instances={:.0}{thread}{gpu}{queue}{cpu}",
         cold.0,
         cold.1,
         percentile(&mut instructions, 0.5),
