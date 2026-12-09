@@ -192,6 +192,7 @@ path = "examples/counter.rs"
 name = "streaming_reply"
 path = "examples/streaming_reply.rs"
 required-features = ["markdown"]
+test = true
 
 [[example]]
 name = "dashboard"
