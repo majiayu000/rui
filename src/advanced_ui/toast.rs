@@ -216,6 +216,9 @@ impl ToasterState {
                 .remaining
                 .is_none_or(|remaining| now.saturating_duration_since(entry.since) < remaining)
         });
+        if self.entries.is_empty() {
+            self.paused = false;
+        }
         self.entries.len() != before
     }
 
@@ -332,6 +335,9 @@ impl Toaster {
         state.entries.retain(|entry| entry.id != id);
         state.resume_if_empty();
         let dismissed = state.entries.len() != before;
+        if state.entries.is_empty() {
+            state.paused = false;
+        }
         if dismissed {
             state.notify();
         }
@@ -340,6 +346,7 @@ impl Toaster {
 
     pub fn dismiss_all(&self) {
         let mut state = self.state.borrow_mut();
+        state.paused = false;
         if !state.entries.is_empty() {
             state.entries.clear();
             state.resume_if_empty();
@@ -370,6 +377,9 @@ impl Toaster {
             let mut state = self.state.borrow_mut();
             state.notifier = Some(cx.notifier());
             state.expire(Instant::now());
+            if state.entries.is_empty() {
+                state.paused = false;
+            }
             state.next_expiry()
         };
         if let Some(at) = next_expiry {
@@ -457,22 +467,29 @@ impl ToastStack {
         };
         for (index, card) in self.cards.iter().enumerate().rev() {
             let size = card.slot.size(taffy).unwrap_or_default();
+            let max_width = (window.width() - margin * 2.0).max(0.0);
+            let width = if max_width > 0.0 {
+                size.width.min(max_width)
+            } else {
+                size.width
+            };
+            let clamped_size = crate::core::geometry::Size::new(width, size.height);
             let x = if self.corner.left() {
                 window.x() + margin
             } else {
-                window.max_x() - margin - size.width
+                (window.max_x() - margin - clamped_size.width).max(window.x() + margin)
             };
             let y = if self.corner.top() {
                 edge
             } else {
-                edge - size.height
+                edge - clamped_size.height
             };
             edge = if self.corner.top() {
-                edge + size.height + gap
+                edge + clamped_size.height + gap
             } else {
-                edge - size.height - gap
+                edge - clamped_size.height - gap
             };
-            bounds[index] = Bounds::new(Point::new(x.round(), y.round()), size);
+            bounds[index] = Bounds::new(Point::new(x.round(), y.round()), clamped_size);
         }
         bounds
     }

@@ -602,5 +602,15 @@ pub(crate) fn reconcile_transient_state(
         previous.downcast_ref::<Hoverable>(),
     ) {
         next.reconcile_transient_state(previous);
+    } else if let (Some(next), Some(previous)) = (
+        next.downcast_mut::<Tooltip>(),
+        previous.downcast_ref::<Tooltip>(),
+    ) {
+        next.reconcile_transient_state(previous);
+    } else if let (Some(next), Some(previous)) = (
+        next.downcast_mut::<Tabs>(),
+        previous.downcast_mut::<Tabs>(),
+    ) {
+        next.reconcile_transient_state(previous);
     }
 }
