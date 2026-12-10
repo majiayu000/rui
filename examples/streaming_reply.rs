@@ -7,6 +7,7 @@
 use rui::core::entity::Entity;
 use rui::elements::{AnyElement, SelectionScope};
 use rui::prelude::*;
+use std::rc::Rc;
 use std::time::Duration;
 
 const HISTORY_COUNT: usize = 32;
@@ -23,9 +24,9 @@ struct Reply {
     streaming: bool,
 }
 
-#[derive(Default)]
 struct StreamingReply {
     replies: Vec<Entity<Reply>>,
+    on_link: Rc<dyn Fn(&str)>,
 }
 
 impl View for StreamingReply {
@@ -36,7 +37,10 @@ impl View for StreamingReply {
             self.replies = conversation_replies(cx.app_mut());
         }
         let active = self.replies[HISTORY_COUNT];
-        let rows = cx.rows(&self.replies, |reply, _| render_reply(reply));
+        let on_link = Rc::clone(&self.on_link);
+        let rows = cx.rows(&self.replies, move |reply, _| {
+            render_reply(reply, Rc::clone(&on_link))
+        });
         conversation(
             button("Stream reply")
                 .primary()
@@ -64,10 +68,10 @@ fn conversation_replies(cx: &mut AppContext) -> Vec<Entity<Reply>> {
     replies
 }
 
-fn render_reply(reply: &Reply) -> SelectionScope {
+fn render_reply(reply: &Reply, on_link: Rc<dyn Fn(&str)>) -> SelectionScope {
     markdown(reply.text.as_str())
         .theme(Theme::dark())
-        .on_link(|url| println!("link clicked: {url}"))
+        .on_link(move |url| on_link(url))
         .selectable()
 }
 
@@ -138,7 +142,10 @@ fn main() {
         WindowOptions::new()
             .title("RUI streaming reply")
             .size(656.0, 480.0),
-        StreamingReply::default(),
+        StreamingReply {
+            replies: Vec::new(),
+            on_link: Rc::new(|url| println!("link clicked: {url}")),
+        },
     );
 }
 
@@ -149,7 +156,7 @@ mod tests {
     use rui::core::text_editing::ClipboardItem;
     use rui::renderer::Primitive;
     use rui::testing::mount;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     fn text_y(primitives: &[Primitive], needle: &str) -> Option<f32> {
         primitives.iter().find_map(|primitive| match primitive {
@@ -171,13 +178,18 @@ mod tests {
 
     #[test]
     fn history_selection_scroll_and_final_text_survive_the_stream() {
+        let clicked = Rc::new(RefCell::new(Vec::new()));
         let active = Cell::new(None);
         let view = Cell::new(None);
         let mut session = mount(Size::new(656.0, 480.0), |cx| {
             let view = view.get().unwrap_or_else(|| {
                 let replies = conversation_replies(cx);
                 active.set(Some(replies[HISTORY_COUNT]));
-                let entity = cx.new_view(StreamingReply { replies });
+                let clicked = Rc::clone(&clicked);
+                let entity = cx.new_view(StreamingReply {
+                    replies,
+                    on_link: Rc::new(move |url| clicked.borrow_mut().push(url.to_owned())),
+                });
                 view.set(Some(entity));
                 entity
             });
@@ -185,7 +197,10 @@ mod tests {
         })
         .expect("mount");
         let handle = active.get().expect("active reply entity");
-        assert!(session.dispatch_scroll_event(&wheel(1200.0)));
+        let updates = session.app_context().app_handle();
+        // Same requested wheel offset as the foreground probe in #415. Fonts
+        // can differ by backend, so identify the visible heading from the frame.
+        assert!(session.dispatch_scroll_event(&wheel(3860.0)));
         let (heading, initial_y) = (1..=HISTORY_COUNT)
             .find_map(|index| {
                 let heading = format!("History {index:02}");
@@ -219,7 +234,9 @@ mod tests {
         assert_eq!(copy(&mut session), heading);
 
         for index in 0..CHUNKS {
-            append_chunk(session.app_context_mut(), handle, index);
+            updates
+                .update(move |cx| append_chunk(cx, handle, index))
+                .expect("queue chunk");
             session.frame().expect("streamed frame");
             assert_eq!(
                 text_y(session.primitives(), &heading),
@@ -250,6 +267,7 @@ mod tests {
                 assert_eq!(session.cursor(), Cursor::Pointer);
                 session.pointer_down(link);
                 assert!(session.pointer_up(link));
+                assert_eq!(*clicked.borrow(), ["https://github.com/majiayu000/rui"]);
                 select_heading(&mut session);
             }
         }
