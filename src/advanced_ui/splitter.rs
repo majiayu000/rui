@@ -1,5 +1,5 @@
 use crate::advanced_ui::slider::format_number;
-use crate::advanced_ui::state::{require_finite, require_non_empty};
+use crate::advanced_ui::state::{is_primary_button, require_finite, require_non_empty};
 use crate::advanced_ui::tokens::Theme;
 use crate::core::ElementId;
 use crate::core::accessibility::{
@@ -11,7 +11,7 @@ use crate::core::action::{
     StandardAction, accessibility_set_value,
 };
 use crate::core::color::Color;
-use crate::core::event::{Cursor, KeyCode, KeyEvent, Modifiers, MouseButton, ScrollEvent};
+use crate::core::event::{Cursor, KeyCode, KeyEvent, Modifiers, ScrollEvent};
 use crate::core::geometry::{Bounds, Edges, Point};
 use crate::core::style::{Corners, Style};
 use crate::core::text_editing::{TextInputCommand, TextInputEvent, TextInputSnapshot};
@@ -126,9 +126,17 @@ impl Splitter {
         self
     }
 
+    pub fn w(self, width: f32) -> Self {
+        self.width(width)
+    }
+
     pub fn height(mut self, height: f32) -> Self {
         self.style.height = Some(height);
         self
+    }
+
+    pub fn h(self, height: f32) -> Self {
+        self.height(height)
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
@@ -159,12 +167,16 @@ impl Splitter {
     }
 
     pub(crate) fn reconcile_transient_state(&mut self, previous: &Self) {
-        if !self.disabled {
-            self.dragging = previous.dragging;
-            self.grab = previous.grab;
-            self.hovered = previous.hovered;
+        let same = self.id.is_explicit() == previous.id.is_explicit()
+            && (!self.id.is_explicit() || self.id == previous.id);
+        if same {
+            if !self.disabled {
+                self.dragging = previous.dragging;
+                self.grab = previous.grab;
+                self.hovered = previous.hovered;
+            }
+            self.extent = previous.extent;
         }
-        self.extent = previous.extent;
     }
 
     fn largest(&self) -> f32 {
@@ -428,28 +440,41 @@ impl Element for Splitter {
         Ok(nodes)
     }
 
+    fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
+        if matches!(event, crate::core::event::Event::Blur(_)) {
+            self.dragging = false;
+            self.hovered = false;
+        }
+        let mut handled = false;
+        for child in &mut self.children {
+            handled |= child.handle_window_event(event);
+        }
+        handled
+    }
+
     fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
-        let bounds = cx.bounds();
+        let bounds = cx.layout_bounds();
         let divider = self.divider_bounds(bounds);
         let on_divider = cx.with_bounds(divider).contains_pointer(event.position);
         match event.kind {
             // A drag lasts from the press to the release. Only AppKit names
-            // the held button on the moves between them.
-            PointerEventKind::Move if self.dragging => {
+            // the held button on the moves between them (`None` is primary).
+            PointerEventKind::Move if self.dragging && is_primary_button(event.button) => {
                 cx.set_cursor(self.cursor());
                 let at = self.along(event.position) - self.start(bounds) - self.grab;
                 return self.set_position(at, cx);
             }
             PointerEventKind::Down
-                if on_divider && !self.disabled && event.button == Some(MouseButton::Left) =>
+                if on_divider && !self.disabled && is_primary_button(event.button) =>
             {
                 self.dragging = true;
                 self.grab = self.along(event.position) - self.start(divider);
                 cx.request_focus(Some(self.id.get()));
+                cx.set_cursor(self.cursor());
                 cx.request_redraw();
                 return true;
             }
-            PointerEventKind::Up if self.dragging => {
+            PointerEventKind::Up if self.dragging && is_primary_button(event.button) => {
                 self.dragging = false;
                 cx.request_redraw();
                 return true;
@@ -460,7 +485,9 @@ impl Element for Splitter {
                     self.hovered = hovered;
                     cx.request_redraw();
                 }
-                if hovered {
+                if on_divider && self.disabled {
+                    cx.set_cursor(Cursor::NotAllowed);
+                } else if hovered {
                     cx.set_cursor(self.cursor());
                 }
             }

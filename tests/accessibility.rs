@@ -117,13 +117,18 @@ fn accessibility_checkbox_exposes_checked_value_and_action_feedback() {
     );
 
     let announcements = event_cx.take_accessibility_announcements();
-    assert_eq!(announcements.len(), 1);
+    assert_eq!(announcements.len(), 2);
     assert_eq!(announcements[0].node_id(), id);
     assert_eq!(
         announcements[0].kind(),
+        AccessibilityAnnouncementKind::FocusChanged
+    );
+    assert_eq!(announcements[1].node_id(), id);
+    assert_eq!(
+        announcements[1].kind(),
         AccessibilityAnnouncementKind::ActionFeedback
     );
-    assert_eq!(announcements[0].message(), "Sync checked");
+    assert_eq!(announcements[1].message(), "Sync checked");
 }
 
 #[test]
