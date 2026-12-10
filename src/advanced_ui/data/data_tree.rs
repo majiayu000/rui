@@ -125,6 +125,8 @@ impl From<(&str, &str)> for DataTreeItem {
     }
 }
 
+type DataTreeToggleHandler = Box<dyn Fn(&str, bool)>;
+
 pub struct DataTree {
     id: StableId,
     roots: Vec<DataTreeItem>,
@@ -138,7 +140,7 @@ pub struct DataTree {
     indexed_state: IndexedInteractionState,
     style: Style,
     on_select: Option<DataValueHandler>,
-    on_toggle: Option<Box<dyn Fn(&str, bool)>>,
+    on_toggle: Option<DataTreeToggleHandler>,
 }
 
 impl DataTree {

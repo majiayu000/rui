@@ -23,10 +23,10 @@ fn char_key(code: KeyCode, ch: char) -> KeyEvent {
     ev
 }
 
-fn find_a11y_node<'a>(
-    nodes: &'a [AccessibilityNode],
+fn find_a11y_node(
+    nodes: &[AccessibilityNode],
     id: ElementId,
-) -> Option<&'a AccessibilityNode> {
+) -> Option<&AccessibilityNode> {
     nodes.iter().find_map(|node| {
         (node.a11y_id() == id)
             .then_some(node)
