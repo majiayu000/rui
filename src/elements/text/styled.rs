@@ -5,7 +5,7 @@ use crate::core::accessibility::{
     AccessibilityContext, AccessibilityError, AccessibilityNode, AccessibilityRole,
 };
 use crate::core::color::Color;
-use crate::core::event::Cursor;
+use crate::core::event::{Cursor, MouseButton};
 use crate::core::geometry::{Bounds, Edges, Point};
 use crate::core::style::{Corners, Style};
 use crate::core::{ElementId, SharedStr};
@@ -192,6 +192,7 @@ pub struct StyledText {
     align: TextAlign,
     max_lines: Option<usize>,
     on_link: Option<LinkHandler>,
+    pressed_link: Option<Arc<str>>,
     /// The style the spans refine, set in layout.
     inherited: TextStyle,
     /// Each span's font family, resolved in layout.
@@ -278,6 +279,7 @@ impl StyledText {
             align: TextAlign::Left,
             max_lines: None,
             on_link: None,
+            pressed_link: None,
             inherited: TextStyle::default(),
             families: Vec::new(),
             lines: RichLines::default(),
@@ -484,9 +486,16 @@ impl Element for StyledText {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            pure: true,
+            pure: self.on_link.is_none(),
             pointer_inert: self.on_link.is_none(),
         }
+    }
+
+    fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
+        if matches!(event, crate::core::event::Event::Blur(_)) {
+            self.pressed_link = None;
+        }
+        false
     }
 
     /// Kept when every span sets the same text and style properties. What
@@ -672,21 +681,42 @@ impl Element for StyledText {
         let Some(handler) = self.on_link.clone() else {
             return false;
         };
-        if !cx.contains_pointer(event.position) {
-            return false;
-        }
-        let Some(link) = self.link_at(cx.bounds(), event.position) else {
-            return false;
-        };
+        let inside = cx.contains_pointer(event.position);
+        let link = inside
+            .then(|| self.link_at(cx.bounds(), event.position))
+            .flatten();
         match event.kind {
             PointerEventKind::Move => {
-                cx.set_cursor(Cursor::Pointer);
+                if link.is_some() {
+                    cx.set_cursor(Cursor::Pointer);
+                }
                 false
             }
-            PointerEventKind::Down => true,
+            PointerEventKind::Down => {
+                if !matches!(event.button, None | Some(MouseButton::Left)) {
+                    return false;
+                }
+                if let Some(link) = link {
+                    self.pressed_link = Some(link);
+                    true
+                } else {
+                    self.pressed_link = None;
+                    false
+                }
+            }
             PointerEventKind::Up => {
-                handler(&link);
-                true
+                if !matches!(event.button, None | Some(MouseButton::Left)) {
+                    return false;
+                }
+                let pressed = self.pressed_link.take();
+                if let Some(pressed) = pressed {
+                    if !cx.is_dragging() && link.as_deref() == Some(pressed.as_ref()) {
+                        handler(&pressed);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
         }
     }

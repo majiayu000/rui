@@ -545,7 +545,13 @@ impl Scene {
 
     /// Push a clipping layer
     pub fn push_layer(&mut self, bounds: Bounds) {
-        self.layer_stack.push(bounds);
+        let effective = match self.layer_stack.last() {
+            Some(parent) => parent
+                .intersection(&bounds)
+                .unwrap_or_else(|| Bounds::from_xywh(0.0, 0.0, 0.0, 0.0)),
+            None => bounds,
+        };
+        self.layer_stack.push(effective);
         self.insert(Primitive::PushClip {
             bounds,
             corner_radii: Default::default(),

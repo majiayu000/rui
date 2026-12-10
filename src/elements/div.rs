@@ -5,8 +5,8 @@ use crate::core::color::Color;
 use crate::core::event::MouseButton;
 use crate::core::geometry::{Bounds, Edges, Point, Size};
 use crate::core::style::{
-    AlignItems, Background, BorderStyle, Corners, Dimension as StyleDimension, Display,
-    FlexDirection, JustifyContent, Overflow, Position, Shadow, Style,
+    AlignItems, Background, Corners, Dimension as StyleDimension, Display, FlexDirection,
+    JustifyContent, Overflow, Position, Shadow, Style,
 };
 use crate::core::text_editing::{TextInputCommand, TextInputEvent};
 use crate::elements::element::{
@@ -313,7 +313,8 @@ impl Div {
 
     // Border
     pub fn border(mut self, width: f32, color: impl Into<Color>) -> Self {
-        self.style.border = BorderStyle::new(width, color.into());
+        self.style.border.width = Edges::all(width);
+        self.style.border.color = color.into();
         self
     }
 
