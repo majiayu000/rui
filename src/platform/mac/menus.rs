@@ -128,19 +128,26 @@ impl MacMenus {
             let _: () = unsafe { msg_send![app, setMainMenu: &*bar] };
             self.bar_items = self.target.ivars().actions.borrow().len();
         }
+        let mut context_menu_window = None;
         if let Some(request) = context.take_context_menu() {
+            context_menu_window = request.window;
             self.pop_up(request, context, windows.clone());
         }
         let chosen = std::mem::take(&mut *self.target.ivars().chosen.borrow_mut());
         if chosen.is_empty() {
             return;
         }
-        // As AppKit sends menu actions: to the key window, else the main one.
-        let target = windows
-            .clone()
-            .find(|(_, window)| window.is_focused())
-            .or_else(|| windows.clone().next())
-            .map(|(id, _)| id);
+        // Context-menu choices route to the window that opened the menu;
+        // menu-bar actions go to the key window, else the first open one.
+        let target = context_menu_window
+            .filter(|id| windows.clone().any(|(window_id, _)| window_id == *id))
+            .or_else(|| {
+                windows
+                    .clone()
+                    .find(|(_, window)| window.is_focused())
+                    .or_else(|| windows.clone().next())
+                    .map(|(id, _)| id)
+            });
         // Queued on that window's frame state, so it draws next and routes them.
         let routed = target.is_some_and(|id| context.activate_window(id));
         for action in chosen {

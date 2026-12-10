@@ -43,6 +43,10 @@ impl InputState {
         Size::new(logical.width, logical.height)
     }
 
+    pub(super) fn cursor_position(&self) -> Point {
+        self.cursor
+    }
+
     /// The platform event `event` is, if it is one the frame driver uses.
     pub(super) fn translate(&mut self, event: &WindowEvent) -> Option<PlatformWindowEvent> {
         let input = |input| Some(PlatformWindowEvent::Input(input));
