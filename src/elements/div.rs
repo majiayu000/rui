@@ -464,6 +464,27 @@ impl Div {
         self.on_hover = Some(Box::new(handler));
         self
     }
+
+    /// Conditionally apply a builder transform when `condition` is true.
+    pub fn when(self, condition: bool, f: impl FnOnce(Self) -> Self) -> Self {
+        if condition { f(self) } else { self }
+    }
+
+    /// Conditionally apply a builder transform when `option` is `Some`.
+    pub fn when_some<T>(self, option: Option<T>, f: impl FnOnce(Self, T) -> Self) -> Self {
+        match option {
+            Some(value) => f(self, value),
+            None => self,
+        }
+    }
+
+    /// Append a child when `child` is `Some`.
+    pub fn child_opt(self, child: Option<impl Into<AnyElement>>) -> Self {
+        match child {
+            Some(child) => self.child(child),
+            None => self,
+        }
+    }
 }
 
 impl Default for Div {
@@ -617,12 +638,28 @@ impl Element for Div {
         handled
     }
 
+    fn accessibility_nodes(
+        &self,
+        cx: &crate::core::accessibility::AccessibilityContext,
+    ) -> Result<
+        Vec<crate::core::accessibility::AccessibilityNode>,
+        crate::core::accessibility::AccessibilityError,
+    > {
+        if self.style.display == Display::None {
+            return Ok(Vec::new());
+        }
+        let mut child_nodes = Vec::new();
+        for child in self.children() {
+            child_nodes.extend(child.accessibility_nodes(cx)?);
+        }
+        Ok(child_nodes)
+    }
+
     fn handle_scroll_event(
         &mut self,
         cx: &mut EventContext,
         event: &crate::core::event::ScrollEvent,
     ) -> bool {
-        let focused = cx.focused_id();
         let mut handled = false;
 
         for (child, node) in self
@@ -633,13 +670,6 @@ impl Element for Div {
         {
             let child_bounds = cx.child_bounds(node).unwrap_or(cx.bounds());
             let mut child_cx = cx.with_bounds(child_bounds);
-
-            if let Some(focused) = focused
-                && child.id() == Some(focused)
-            {
-                handled = child.handle_scroll_event(&mut child_cx, event);
-                break;
-            }
 
             if child.handle_scroll_event(&mut child_cx, event) {
                 handled = true;
@@ -655,15 +685,23 @@ impl Element for Div {
         cx: &mut EventContext,
         event: &crate::core::event::KeyEvent,
     ) -> bool {
+        let mut tried_focused = None;
         if let Some(focused) = cx.focused_id() {
-            for child in self.children.iter_mut().rev() {
-                if child.id() == Some(focused) {
-                    return child.handle_key_event(cx, event);
+            for (i, child) in self.children.iter_mut().enumerate().rev() {
+                if child.contains_id(focused) {
+                    tried_focused = Some(i);
+                    if child.handle_key_event(cx, event) {
+                        return true;
+                    }
+                    break;
                 }
             }
         }
 
-        for child in self.children.iter_mut().rev() {
+        for (i, child) in self.children.iter_mut().enumerate().rev() {
+            if tried_focused == Some(i) {
+                continue;
+            }
             if child.handle_key_event(cx, event) {
                 return true;
             }
@@ -687,7 +725,7 @@ impl Element for Div {
     fn handle_text_input_event(&mut self, cx: &mut EventContext, event: &TextInputEvent) -> bool {
         if let Some(focused) = cx.focused_id() {
             for child in self.children.iter_mut().rev() {
-                if child.id() == Some(focused) {
+                if child.contains_id(focused) {
                     return child.handle_text_input_event(cx, event);
                 }
             }
@@ -721,12 +759,17 @@ impl Element for Div {
     }
 
     fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
-        for child in self.children.iter_mut().rev() {
-            if child.handle_window_event(event) {
-                return true;
+        if matches!(event, crate::core::event::Event::Blur(_)) && self.hovered {
+            self.hovered = false;
+            if let Some(handler) = &self.on_hover {
+                handler(false);
             }
         }
-        false
+        let mut handled = false;
+        for child in self.children.iter_mut().rev() {
+            handled |= child.handle_window_event(event);
+        }
+        handled
     }
 
     fn children(&self) -> &[AnyElement] {

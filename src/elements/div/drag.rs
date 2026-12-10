@@ -88,6 +88,12 @@ impl DragHandlers {
     ) -> bool {
         match event.kind {
             PointerEventKind::Down => {
+                if !matches!(
+                    event.button,
+                    None | Some(crate::core::event::MouseButton::Left)
+                ) {
+                    return false;
+                }
                 let Some(make) = self
                     .on_drag
                     .as_ref()

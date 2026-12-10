@@ -7,29 +7,35 @@ use crate::core::accessibility::{
 };
 
 impl<E> Presenter<E> {
-    /// Queue an announcement for each live region in `tree` that was not in
-    /// the tree passed last time, and remember the ones in `tree`.
+    /// Queue an announcement for each live region in `tree` that is new or
+    /// whose status message changed since the previous tree, and remember the
+    /// current messages.
     pub fn queue_live_region_announcements(&mut self, tree: &AccessibilityTree) {
         let regions = tree.live_regions();
-        if self.accessibility_announcements_enabled {
-            for node in &regions {
-                if self.live_regions.contains(&node.a11y_id()) {
-                    continue;
-                }
-                let message = match (node.a11y_label(), node.a11y_value()) {
-                    (Some(label), Some(value)) => format!("{label}. {value}"),
-                    (Some(text), None) | (None, Some(text)) => text.to_string(),
-                    (None, None) => continue,
-                };
+        let mut next = crate::renderer::text::FastMap::default();
+        next.reserve(regions.len());
+        for node in &regions {
+            let message = match (node.a11y_label(), node.a11y_value()) {
+                (Some(label), Some(value)) => format!("{label}. {value}"),
+                (Some(text), None) | (None, Some(text)) => text.to_string(),
+                (None, None) => continue,
+            };
+            let id = node.a11y_id();
+            let changed = self
+                .live_regions
+                .get(&id)
+                .is_none_or(|previous| previous != &message);
+            if self.accessibility_announcements_enabled && changed {
                 self.pending_accessibility_announcements
                     .push(AccessibilityAnnouncement::new(
-                        node.a11y_id(),
+                        id,
                         AccessibilityAnnouncementKind::ActionFeedback,
-                        message,
+                        message.clone(),
                     ));
             }
+            next.insert(id, message);
         }
-        self.live_regions = regions.iter().map(|node| node.a11y_id()).collect();
+        self.live_regions = next;
     }
 }
 

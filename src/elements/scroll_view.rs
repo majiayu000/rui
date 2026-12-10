@@ -23,6 +23,7 @@ use crate::renderer::text::TextMeasureCache;
 use smallvec::SmallVec;
 use taffy::prelude::*;
 
+mod scrollbar;
 mod state;
 pub use state::{ScrollMetrics, ScrollState};
 
@@ -204,6 +205,33 @@ impl ScrollView {
         self
     }
 
+    /// Initial scroll offset (clamped once content and viewport are measured).
+    pub fn offset(mut self, x: f32, y: f32) -> Self {
+        self.state.offset_x = x.max(0.0);
+        self.state.offset_y = y.max(0.0);
+        self
+    }
+
+    pub fn scroll_offset(&self) -> (f32, f32) {
+        (self.state.offset_x, self.state.offset_y)
+    }
+
+    /// Preserve scroll position and active scrollbar drag across view rebuilds.
+    pub(crate) fn reconcile_scroll_state(&mut self, previous: &Self) {
+        let same = self.id.is_explicit() == previous.id.is_explicit()
+            && (!self.id.is_explicit() || self.id == previous.id);
+        if same {
+            self.state.offset_x = previous.state.offset_x;
+            self.state.offset_y = previous.state.offset_y;
+            self.state.content_size = previous.state.content_size;
+            self.state.viewport_size = previous.state.viewport_size;
+            self.state.scrollbar_hovered = previous.state.scrollbar_hovered;
+            self.state.scrollbar_dragging = previous.state.scrollbar_dragging;
+            self.state.drag_axis = previous.state.drag_axis;
+            self.state.drag_grab = previous.state.drag_grab;
+        }
+    }
+
     pub fn can_scroll_forward(&self) -> bool {
         match self.direction {
             ScrollDirection::Vertical => self.state.can_scroll_down(),
@@ -358,84 +386,14 @@ impl Element for ScrollView {
                     bounds.height() + layout.scroll_height(),
                 )
             });
+        self.state
+            .scroll_to(self.state.offset_x, self.state.offset_y);
 
         // Pop clipping mask
         cx.scene.pop_layer();
 
         // Paint scrollbars
-        let (show_x, show_y) = self.should_show_scrollbar();
-
-        if show_y {
-            let (thumb_pos, thumb_size) = self.state.scrollbar_y();
-            let track_height = bounds.height() - if show_x { self.scrollbar_width } else { 0.0 };
-            let track_x = bounds.max_x() - self.scrollbar_width;
-            let track_y = bounds.y();
-
-            // Track
-            cx.paint(Primitive::Quad {
-                bounds: Bounds::from_xywh(track_x, track_y, self.scrollbar_width, track_height),
-                background: Color::hex(0x000000).with_alpha(0.05).to_rgba(),
-                border_color: crate::core::color::Rgba::TRANSPARENT,
-                border_widths: Edges::ZERO,
-                corner_radii: Corners::all(self.scrollbar_width / 2.0),
-            });
-
-            // Thumb
-            let thumb_y = track_y + thumb_pos * track_height;
-            let thumb_height = thumb_size * track_height;
-            let thumb_color = if self.state.scrollbar_dragging {
-                Color::hex(0x000000).with_alpha(0.5)
-            } else if self.state.scrollbar_hovered {
-                Color::hex(0x000000).with_alpha(0.3)
-            } else {
-                Color::hex(0x000000).with_alpha(0.2)
-            };
-
-            cx.paint(Primitive::Quad {
-                bounds: Bounds::from_xywh(
-                    track_x + 1.0,
-                    thumb_y,
-                    self.scrollbar_width - 2.0,
-                    thumb_height,
-                ),
-                background: thumb_color.to_rgba(),
-                border_color: crate::core::color::Rgba::TRANSPARENT,
-                border_widths: Edges::ZERO,
-                corner_radii: Corners::all((self.scrollbar_width - 2.0) / 2.0),
-            });
-        }
-
-        if show_x {
-            let (thumb_pos, thumb_size) = self.state.scrollbar_x();
-            let track_width = bounds.width() - if show_y { self.scrollbar_width } else { 0.0 };
-            let track_x = bounds.x();
-            let track_y = bounds.max_y() - self.scrollbar_width;
-
-            // Track
-            cx.paint(Primitive::Quad {
-                bounds: Bounds::from_xywh(track_x, track_y, track_width, self.scrollbar_width),
-                background: Color::hex(0x000000).with_alpha(0.05).to_rgba(),
-                border_color: crate::core::color::Rgba::TRANSPARENT,
-                border_widths: Edges::ZERO,
-                corner_radii: Corners::all(self.scrollbar_width / 2.0),
-            });
-
-            // Thumb
-            let thumb_x = track_x + thumb_pos * track_width;
-            let thumb_width = thumb_size * track_width;
-            cx.paint(Primitive::Quad {
-                bounds: Bounds::from_xywh(
-                    thumb_x,
-                    track_y + 1.0,
-                    thumb_width,
-                    self.scrollbar_width - 2.0,
-                ),
-                background: Color::hex(0x000000).with_alpha(0.2).to_rgba(),
-                border_color: crate::core::color::Rgba::TRANSPARENT,
-                border_widths: Edges::ZERO,
-                corner_radii: Corners::all((self.scrollbar_width - 2.0) / 2.0),
-            });
-        }
+        self.paint_scrollbars(cx, bounds);
     }
 
     fn children(&self) -> &[AnyElement] {
@@ -492,6 +450,9 @@ impl Element for ScrollView {
         // intersects against the real viewport when legacy hit bounds are
         // suppressed to the never-hit sentinel.
         let bounds = cx.layout_bounds();
+        if self.handle_scrollbar_pointer(cx, event, bounds) {
+            return true;
+        }
 
         // Keep scrolled_bounds as the layout/coordinate origin so nested
         // child_bounds stay correct after scroll. Clip pointer hit-testing to
@@ -527,13 +488,45 @@ impl Element for ScrollView {
         cx: &mut EventContext,
         event: &crate::core::event::ScrollEvent,
     ) -> bool {
-        let bounds = cx.bounds();
-        if !self.can_scroll() || !bounds.contains(event.position) {
+        let bounds = cx.layout_bounds();
+        // Let nested scrollable children (nested ScrollViews, TextAreas, VirtualLists)
+        // consume scroll events over their visible bounds first.
+        if cx.taffy.total_node_count() > 0 {
+            for (child, node) in self
+                .children
+                .iter_mut()
+                .zip(self.child_nodes.iter().copied())
+                .rev()
+            {
+                let child_bounds = cx.child_bounds(node).unwrap_or(bounds);
+                let scrolled_bounds = Bounds::from_xywh(
+                    child_bounds.x() - self.state.offset_x,
+                    child_bounds.y() - self.state.offset_y,
+                    child_bounds.width(),
+                    child_bounds.height(),
+                );
+                let mut child_cx = cx.with_bounds_and_hit_clip(scrolled_bounds, bounds);
+                if child.handle_scroll_event(&mut child_cx, event) {
+                    return true;
+                }
+            }
+        }
+
+        if !self.can_scroll() || !cx.contains_pointer(event.position) {
             return false;
         }
 
-        let mut dx = event.delta_x;
-        let mut dy = event.delta_y;
+        let (mut dx, mut dy) = if event.modifiers.shift
+            && event.delta_x == 0.0
+            && event.delta_y != 0.0
+            && matches!(
+                self.direction,
+                ScrollDirection::Horizontal | ScrollDirection::Both
+            ) {
+            (event.delta_y, 0.0)
+        } else {
+            (event.delta_x, event.delta_y)
+        };
 
         match self.direction {
             ScrollDirection::Vertical => dx = 0.0,
@@ -545,7 +538,11 @@ impl Element for ScrollView {
             return false;
         }
 
+        let before = (self.state.offset_x, self.state.offset_y);
         self.state.scroll_by(dx, dy);
+        if (self.state.offset_x, self.state.offset_y) != before {
+            cx.request_redraw();
+        }
         if let Some(handler) = &self.on_scroll {
             handler(self.state.offset_x, self.state.offset_y);
         }
@@ -558,15 +555,23 @@ impl Element for ScrollView {
         cx: &mut EventContext,
         event: &crate::core::event::KeyEvent,
     ) -> bool {
+        let mut tried_focused = None;
         if let Some(focused) = cx.focused_id() {
-            for child in self.children.iter_mut().rev() {
-                if child.id() == Some(focused) {
-                    return child.handle_key_event(cx, event);
+            for (i, child) in self.children.iter_mut().enumerate().rev() {
+                if child.contains_id(focused) {
+                    tried_focused = Some(i);
+                    if child.handle_key_event(cx, event) {
+                        return true;
+                    }
+                    break;
                 }
             }
         }
 
-        for child in self.children.iter_mut().rev() {
+        for (i, child) in self.children.iter_mut().enumerate().rev() {
+            if tried_focused == Some(i) {
+                continue;
+            }
             if child.handle_key_event(cx, event) {
                 return true;
             }
@@ -723,12 +728,16 @@ impl Element for ScrollView {
     }
 
     fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
-        for child in self.children.iter_mut().rev() {
-            if child.handle_window_event(event) {
-                return true;
-            }
+        if matches!(event, crate::core::event::Event::Blur(_)) {
+            self.state.scrollbar_dragging = false;
+            self.state.scrollbar_hovered = false;
+            self.state.drag_axis = None;
         }
-        false
+        let mut handled = false;
+        for child in self.children.iter_mut().rev() {
+            handled |= child.handle_window_event(event);
+        }
+        handled
     }
 }
 

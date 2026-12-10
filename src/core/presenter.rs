@@ -66,8 +66,9 @@ pub struct Presenter<E = ()> {
     focus_before_blur: Option<ElementId>,
     accessibility_announcements_enabled: bool,
     pending_accessibility_announcements: Vec<AccessibilityAnnouncement>,
-    /// Live regions in the last tree published, so only new ones are announced.
-    live_regions: Vec<ElementId>,
+    /// Live regions in the last tree published with their last announced message,
+    /// so new regions and updated status messages are announced once per change.
+    live_regions: FastMap<ElementId, String>,
     last_pointer_hit_target: Option<ElementId>,
     pointer_capture_target: Option<ElementId>,
     /// The cursor the elements under the pointer asked for at its last move.
@@ -101,7 +102,7 @@ impl<E> Presenter<E> {
             focus_before_blur: None,
             accessibility_announcements_enabled: false,
             pending_accessibility_announcements: Vec::new(),
-            live_regions: Vec::new(),
+            live_regions: FastMap::default(),
             last_pointer_hit_target: None,
             pointer_capture_target: None,
             cursor: Cursor::Default,
@@ -410,6 +411,18 @@ where
         {
             self.focused_element = None;
         }
+        if self
+            .pointer_capture_target
+            .is_some_and(|id| !self.root.contains_id(id))
+        {
+            self.pointer_capture_target = None;
+        }
+        if self
+            .last_pointer_hit_target
+            .is_some_and(|id| !self.root.contains_id(id))
+        {
+            self.last_pointer_hit_target = None;
+        }
         self.scene_dirty = true;
         self.root_bounds = root_bounds;
         self.laid_out_viewport = viewport_size;
@@ -530,9 +543,21 @@ where
         } else {
             self.hit_test(event.position)
         };
-        let dispatch_target = self.pointer_dispatch_target(hit_target);
-        let previous_target = self.previous_pointer_target(event.kind);
         let preview_moved = self.drag_follow_pointer(event);
+        let dragging_now = self.is_dragging();
+        if dragging_now {
+            self.pointer_capture_target = None;
+        }
+        let dispatch_target = if dragging_now {
+            None
+        } else {
+            self.pointer_dispatch_target(hit_target)
+        };
+        let previous_target = if dragging_now {
+            None
+        } else {
+            self.previous_pointer_target(event.kind)
+        };
         let overlays = overlays.unwrap_or_else(|| self.scene.overlay_stack());
         let dismissed = self.dismiss_light_overlays(event, &overlays, dispatch_target);
 
@@ -544,10 +569,14 @@ where
             let stopped = root.dispatch_pointer_event(event_cx, event).is_stopped();
             (stopped, event_cx.cursor())
         });
-        if matches!(event.kind, PointerEventKind::Move) {
-            self.cursor = cursor.unwrap_or_default();
-        }
         let preview_ended = self.drag_end_on_release(event);
+        if self.is_dragging() {
+            self.cursor = Cursor::Grabbing;
+        } else if matches!(event.kind, PointerEventKind::Move) {
+            self.cursor = cursor.unwrap_or_default();
+        } else if let Some(next_cursor) = cursor {
+            self.cursor = next_cursor;
+        }
 
         self.update_pointer_tracking(event.kind, stopped, dispatch_target, hit_target);
 
