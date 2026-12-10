@@ -60,7 +60,8 @@ impl TextArea {
         &mut self,
         event: &KeyEvent,
     ) -> Option<Result<TextEditOutcome, TextEditError>> {
-        if event.modifiers.alt || event.modifiers.ctrl || event.modifiers.meta {
+        if self.state.disabled || event.modifiers.alt || event.modifiers.ctrl || event.modifiers.meta
+        {
             return None;
         }
         let selection = self.state_selection();
@@ -114,7 +115,40 @@ impl TextArea {
         })())
     }
 
-    pub(super) fn set_cursor_from_shaped_point(
+    pub(super) fn pointer_down_from_shaped_point(
+        &mut self,
+        point: Point,
+        bounds: Bounds,
+        shift: bool,
+    ) -> Result<bool, TextEditError> {
+        let origin = self.text_origin(bounds);
+        let visual_target = match self.current_text_layout() {
+            Some(layout) => {
+                layout.visual_caret_for_point(Point::new(point.x - origin.x, point.y - origin.y))
+            }
+            None => return Ok(false),
+        };
+        let target = visual_target.offset();
+        self.sync_editor_from_public_state_if_needed()?;
+        if self.editor.composition().is_some() {
+            self.editor.commit_current_composition()?;
+        }
+        let (selection, multi_click) = self.pointer_selection.begin_pointer_down(
+            &self.editor,
+            target,
+            point,
+            shift,
+            true,
+            false,
+        );
+        self.editor.set_selection(selection)?;
+        self.visual_caret = (!multi_click && !shift).then_some(visual_target);
+        self.sync_state_from_editor();
+        self.ensure_caret_visible(bounds);
+        Ok(true)
+    }
+
+    pub(super) fn extend_selection_from_shaped_point(
         &mut self,
         point: Point,
         bounds: Bounds,
@@ -128,9 +162,16 @@ impl TextArea {
         };
         let target = visual_target.offset();
         self.sync_editor_from_public_state_if_needed()?;
-        self.editor.set_cursor(target)?;
+        let Some(selection) = self.pointer_selection.extend_drag(&self.editor, target) else {
+            return Ok(false);
+        };
+        if selection == self.editor.selection() {
+            return Ok(false);
+        }
+        self.editor.set_selection(selection)?;
         self.visual_caret = Some(visual_target);
         self.sync_state_from_editor();
+        self.ensure_caret_visible(bounds);
         Ok(true)
     }
 
@@ -187,10 +228,77 @@ impl TextArea {
         }
     }
 
-    pub(super) fn text_origin(&self, bounds: Bounds) -> Point {
-        Point::new(
+    pub(super) fn text_viewport(&self, bounds: Bounds) -> Bounds {
+        let width = self.text_width(bounds).max(0.0);
+        let height = (bounds.height() - TEXT_AREA_VERTICAL_PADDING * 2.0).max(0.0);
+        Bounds::from_xywh(
             bounds.x() + TEXT_AREA_HORIZONTAL_PADDING,
             bounds.y() + TEXT_AREA_VERTICAL_PADDING,
+            width,
+            height,
+        )
+    }
+
+    pub(super) fn max_scroll_offsets(&self, bounds: Bounds) -> (f32, f32) {
+        let viewport = self.text_viewport(bounds);
+        let Some(layout) = self.current_text_layout() else {
+            return (0.0, 0.0);
+        };
+        let content_width = layout
+            .lines()
+            .iter()
+            .map(|line| line.measured_size().width)
+            .fold(0.0_f32, f32::max);
+        let content_height = layout.lines().len() as f32 * TEXT_AREA_LINE_HEIGHT;
+        let max_x = (content_width + TEXT_AREA_CARET_WIDTH - viewport.width()).max(0.0);
+        let max_y = (content_height - viewport.height()).max(0.0);
+        (max_x, max_y)
+    }
+
+    pub(super) fn ensure_caret_visible(&mut self, bounds: Bounds) {
+        let viewport = self.text_viewport(bounds);
+        if viewport.width() <= 0.0 || viewport.height() <= 0.0 || self.state.value.is_empty() {
+            self.scroll_x = 0.0;
+            self.scroll_y = 0.0;
+            return;
+        }
+        let (max_x, max_y) = self.max_scroll_offsets(bounds);
+        self.scroll_x = self.scroll_x.clamp(0.0, max_x);
+        self.scroll_y = self.scroll_y.clamp(0.0, max_y);
+
+        let Some(layout) = self.current_text_layout() else {
+            return;
+        };
+        let cursor = self.normalize_cursor_position();
+        let caret = match self
+            .visual_caret
+            .filter(|caret| caret.offset() == cursor)
+        {
+            Some(caret) => layout.caret_geometry_for_visual_caret(caret).ok(),
+            None => layout.caret_for_offset(cursor).ok(),
+        };
+        if let Some(caret) = caret {
+            let caret_right = caret.position.x + TEXT_AREA_CARET_WIDTH;
+            if caret.position.x < self.scroll_x {
+                self.scroll_x = caret.position.x;
+            } else if caret_right > self.scroll_x + viewport.width() {
+                self.scroll_x = caret_right - viewport.width();
+            }
+            let caret_bottom = caret.position.y + caret.height;
+            if caret.position.y < self.scroll_y {
+                self.scroll_y = caret.position.y;
+            } else if caret_bottom > self.scroll_y + viewport.height() {
+                self.scroll_y = caret_bottom - viewport.height();
+            }
+            self.scroll_x = self.scroll_x.clamp(0.0, max_x);
+            self.scroll_y = self.scroll_y.clamp(0.0, max_y);
+        }
+    }
+
+    pub(super) fn text_origin(&self, bounds: Bounds) -> Point {
+        Point::new(
+            bounds.x() + TEXT_AREA_HORIZONTAL_PADDING - self.scroll_x,
+            bounds.y() + TEXT_AREA_VERTICAL_PADDING - self.scroll_y,
         )
     }
 
@@ -288,6 +396,12 @@ impl TextArea {
         // input method until the next pointer or focus event.
         if same_identity && !self.state.disabled {
             self.state.focused = previous.state.focused;
+            self.state.hovered = previous.state.hovered;
+            self.scroll_x = previous.scroll_x;
+            self.scroll_y = previous.scroll_y;
+            self.pointer_selection
+                .reconcile_from(&previous.pointer_selection);
+            self.visual_caret = previous.visual_caret;
         }
         if same_identity && (!self.value_supplied || self.editor.text() == previous.editor.text()) {
             std::mem::swap(&mut self.editor, &mut previous.editor);
