@@ -27,6 +27,7 @@ from device memory and window presentation.
 | `instructions_m` | `proc_pid_rusage` `ri_instructions`, whole process | `perf_event_open(PERF_COUNT_HW_INSTRUCTIONS)`, user space only, inherited by every thread started after `main` begins |
 | `thread_instructions_m` | — | the same counter on the main thread alone |
 | memory | `footprint_mb`: `ri_phys_footprint` | `private_dirty_mb`: `Private_Dirty` from `/proc/self/smaps_rollup`. It counts pages the process wrote, with no compressed memory or driver-side GPU allocations, so it is not the same number and is printed under its own name |
+| CPU utilization | — | `process_cpu_percent`: CPU time of all process threads divided by wall time over the sampled loop, excluding warmup and reporting. 100% is one fully busy core; workers can take it above 100%. Serial fence waits are included; the default queue is not drained at the end of this interval |
 | process age (`startup`) | `ri_proc_start_abstime` | `/proc/self/stat` start time, 10 ms resolution |
 | GPU time | Metal command buffers | none |
 
@@ -34,6 +35,8 @@ The main-thread count exists because a software Vulkan driver runs the "GPU" wor
 threads of the bench process: lavapipe's rasterizer threads do 99% of the process's
 instructions. The main thread builds, lays out, paints and encodes each frame, and
 submits it. That is the CPU-side cost that compares with the macOS numbers.
+
+The CPU percentage is not system or GPU utilization. On lavapipe it includes CPU rasterization. On a physical GPU, record GPU utilization separately with a driver-appropriate sampler. The process CPU clock works independently of the instruction counter (and prints `NaN` if unavailable).
 
 Where the counter cannot be opened, the bench prints `NaN` and says why on stderr.
 

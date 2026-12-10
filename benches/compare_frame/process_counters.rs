@@ -137,6 +137,18 @@ mod imp {
         counters().map_or(f64::NAN, |(_, thread)| read_m(thread))
     }
 
+    /// CPU time consumed by all threads, including driver workers. This clock
+    /// does not require hardware performance counters or elevated privileges.
+    pub fn process_cpu_time() -> Option<std::time::Duration> {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: the output points to one writable timespec.
+        let status = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) };
+        (status == 0).then(|| std::time::Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32))
+    }
+
     pub fn memory_mb() -> f64 {
         let rollup = std::fs::read_to_string("/proc/self/smaps_rollup")
             .expect("reading /proc/self/smaps_rollup");

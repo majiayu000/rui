@@ -122,6 +122,15 @@ jobs:
       - name: Check the winit runner, examples and frame benchmark
         run: cargo check --locked --no-default-features --features winit --lib --example hello_world --example counter --example multi_window --bench compare_frame
 
+      - name: Check sampled Linux process CPU output on lavapipe
+        env:
+          RUI_COMPARE_BACKEND: wgpu
+          COMPARE_SAMPLES: "2"
+        run: |
+          cargo test --locked --no-default-features --features winit --bench compare_frame -- list_virtual_100k |
+            tee "$RUNNER_TEMP/rui-linux-cpu.txt"
+          grep -Eq '^rui list_virtual_100k .* process_cpu_percent=[0-9]+[.][0-9]+( |$)' "$RUNNER_TEMP/rui-linux-cpu.txt"
+
       - name: Library tests without Metal
         run: cargo test --locked --no-default-features --features winit --lib
 
