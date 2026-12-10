@@ -133,13 +133,14 @@ impl Keymap {
         keymap.bind(KeyCode::C, Modifiers::meta(), StandardAction::Copy)?;
         keymap.bind(KeyCode::X, Modifiers::meta(), StandardAction::Cut)?;
         keymap.bind(KeyCode::V, Modifiers::meta(), StandardAction::Paste)?;
-        // Off macOS, Ctrl is the shortcut modifier for the clipboard too.
+        // Off macOS, Ctrl is the shortcut modifier for clipboard and command palette too.
         #[cfg(not(target_os = "macos"))]
         for (key, action) in [
             (KeyCode::A, StandardAction::SelectAll),
             (KeyCode::C, StandardAction::Copy),
             (KeyCode::X, StandardAction::Cut),
             (KeyCode::V, StandardAction::Paste),
+            (KeyCode::P, StandardAction::CommandPalette),
         ] {
             keymap.bind(key, Modifiers::ctrl(), action)?;
         }
@@ -194,20 +195,34 @@ impl Keymap {
 
     pub fn action_for_event(&self, event: &KeyEvent) -> Option<&ActionId> {
         self.action_for_chord(KeyChord::from(event)).or_else(|| {
+            let meta_shift = Modifiers {
+                meta: true,
+                shift: true,
+                ..Modifiers::none()
+            };
             if event.key == KeyCode::Z && event.modifiers == Modifiers::meta() {
-                Some(&ActionId::Standard(StandardAction::Undo))
-            } else if event.key == KeyCode::Z
-                && event.modifiers
-                    == (Modifiers {
-                        meta: true,
-                        shift: true,
-                        ..Modifiers::none()
-                    })
-            {
-                Some(&ActionId::Standard(StandardAction::Redo))
-            } else {
-                None
+                return Some(&ActionId::Standard(StandardAction::Undo));
             }
+            if event.key == KeyCode::Z && event.modifiers == meta_shift {
+                return Some(&ActionId::Standard(StandardAction::Redo));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let ctrl_shift = Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Modifiers::none()
+                };
+                if event.key == KeyCode::Z && event.modifiers == Modifiers::ctrl() {
+                    return Some(&ActionId::Standard(StandardAction::Undo));
+                }
+                if (event.key == KeyCode::Z && event.modifiers == ctrl_shift)
+                    || (event.key == KeyCode::Y && event.modifiers == Modifiers::ctrl())
+                {
+                    return Some(&ActionId::Standard(StandardAction::Redo));
+                }
+            }
+            None
         })
     }
 

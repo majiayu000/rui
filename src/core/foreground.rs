@@ -165,6 +165,7 @@ impl AppContext {
         }
         if requests.whole_app {
             self.frame.needs_rebuild = true;
+            self.frame.explicit_rebuild = true;
         }
         for entity in requests.entities {
             self.notify(entity);

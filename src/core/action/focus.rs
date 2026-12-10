@@ -16,9 +16,17 @@ pub(crate) fn move_focus<E: Element>(root: &mut E, cx: &mut EventContext, forwar
     let Some(last) = order.len().checked_sub(1) else {
         return false;
     };
-    let current = cx
-        .focused_id()
-        .and_then(|focused| order.iter().position(|id| *id == focused));
+    let current = cx.focused_id().and_then(|focused| {
+        order.iter().position(|id| *id == focused).or_else(|| {
+            let nodes = root
+                .accessibility_nodes(&AccessibilityContext::new(Some(focused)))
+                .ok()?;
+            order.iter().position(|&ancestor| {
+                find_node(&nodes, ancestor)
+                    .is_some_and(|node| find_node(node.a11y_children(), focused).is_some())
+            })
+        })
+    });
     let next = match (current, forward) {
         (Some(index), true) if index < last => index + 1,
         (Some(_), true) | (None, true) => 0,

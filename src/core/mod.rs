@@ -76,6 +76,24 @@ impl ElementId {
         Self(GENERATED_BIT | (count & !(GENERATED_BIT | DERIVED_BIT)))
     }
 
+    /// Deterministic application identity derived from `name`.
+    ///
+    /// Matches [`ElementId::from`] for `&str`: stable across rebuilds and
+    /// never classified as ephemeral or framework-derived.
+    pub fn named(name: &str) -> Self {
+        Self::from(name)
+    }
+
+    /// Deterministic application identity derived from any hashable `key`.
+    ///
+    /// Masks out internal framework bits so the returned ID is always treated
+    /// as an explicit, stable element identity.
+    pub fn key<K: Hash + ?Sized>(key: &K) -> Self {
+        let mut hasher = IdHasher(0x517c_c1b7_2722_0a95);
+        key.hash(&mut hasher);
+        Self(hasher.finish() & !(GENERATED_BIT | DERIVED_BIT))
+    }
+
     /// Identity of the child at `index` under `parent` whose type is `kind`.
     /// The same inputs give the same id in every rebuild.
     pub fn derived(parent: ElementId, index: u64, kind: TypeId) -> Self {
