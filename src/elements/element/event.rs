@@ -34,6 +34,14 @@ impl EventResult {
     }
 }
 
+// Child contexts share one request. A later redraw must not lose a relayout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Invalidation {
+    None,
+    Paint,
+    Layout,
+}
+
 pub struct EventContext<'a> {
     pub(crate) bounds: Bounds,
     /// Optional absolute-space clip for pointer hit-testing.
@@ -68,7 +76,7 @@ pub struct EventContext<'a> {
     hit_target: Option<ElementId>,
     previous_hit_target: Option<ElementId>,
     cursor: Rc<Cell<Option<Cursor>>>,
-    redraw_requested: Rc<Cell<bool>>,
+    invalidation: Rc<Cell<Invalidation>>,
     accessibility_announcements: Rc<RefCell<Vec<AccessibilityAnnouncement>>>,
     /// The app clipboard, attached while key actions run.
     clipboard: Option<SharedClipboard>,
@@ -103,7 +111,7 @@ impl<'a> EventContext<'a> {
             hit_target: None,
             previous_hit_target: None,
             cursor: Rc::new(Cell::new(None)),
-            redraw_requested: Rc::new(Cell::new(false)),
+            invalidation: Rc::new(Cell::new(Invalidation::None)),
             accessibility_announcements: Rc::new(RefCell::new(Vec::new())),
             clipboard: None,
             drag: None,
@@ -237,11 +245,21 @@ impl<'a> EventContext<'a> {
     }
 
     pub fn request_redraw(&self) {
-        self.redraw_requested.set(true);
+        if !self.redraw_requested() {
+            self.invalidation.set(Invalidation::Paint);
+        }
     }
 
     pub fn redraw_requested(&self) -> bool {
-        self.redraw_requested.get()
+        self.invalidation.get() != Invalidation::None
+    }
+
+    pub(crate) fn request_layout(&self) {
+        self.invalidation.set(Invalidation::Layout);
+    }
+
+    pub(crate) fn layout_requested(&self) -> bool {
+        self.invalidation.get() == Invalidation::Layout
     }
 
     pub fn set_cursor(&self, cursor: Cursor) {
@@ -330,7 +348,7 @@ impl<'a> EventContext<'a> {
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
             cursor: Rc::clone(&self.cursor),
-            redraw_requested: Rc::clone(&self.redraw_requested),
+            invalidation: Rc::clone(&self.invalidation),
             accessibility_announcements: Rc::clone(&self.accessibility_announcements),
             clipboard: self.clipboard.clone(),
             drag: self.drag.clone(),
@@ -366,7 +384,7 @@ impl<'a> EventContext<'a> {
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
             cursor: Rc::clone(&self.cursor),
-            redraw_requested: Rc::clone(&self.redraw_requested),
+            invalidation: Rc::clone(&self.invalidation),
             accessibility_announcements: Rc::clone(&self.accessibility_announcements),
             clipboard: self.clipboard.clone(),
             drag: self.drag.clone(),
@@ -482,7 +500,7 @@ impl<'a> EventContext<'a> {
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
             cursor: Rc::clone(&self.cursor),
-            redraw_requested: Rc::clone(&self.redraw_requested),
+            invalidation: Rc::clone(&self.invalidation),
             accessibility_announcements: Rc::clone(&self.accessibility_announcements),
             clipboard: self.clipboard.clone(),
             drag: self.drag.clone(),
