@@ -105,7 +105,8 @@ fn div_scroll_reaches_scroll_view_even_when_later_sibling_is_focused() {
                 scroll_view()
                     .w(280.0)
                     .h(120.0)
-                    .on_scroll(move |_, _| s.set(true))
+                    .offset(0.0, 40.0)
+                    .on_scroll(move |_, y| s.set(y == 10.0))
                     .child(div().w(280.0).h(400.0)),
             )
             .child(button("Focus Me").id(btn_id))
@@ -130,6 +131,48 @@ fn div_scroll_reaches_scroll_view_even_when_later_sibling_is_focused() {
         modifiers: Modifiers::none(),
     }));
     assert!(scrolled.get());
+}
+
+#[test]
+fn nested_scroll_view_yields_at_both_edges_and_recaptures_on_reverse() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut session = mount(Size::new(160.0, 100.0), |_| {
+        let inner = Rc::clone(&log);
+        let outer = Rc::clone(&log);
+        scroll_view()
+            .w(160.0)
+            .h(100.0)
+            .on_scroll(move |_, y| outer.borrow_mut().push(("outer", y)))
+            .child(
+                scroll_view()
+                    .w(160.0)
+                    .h(200.0)
+                    .on_scroll(move |_, y| inner.borrow_mut().push(("inner", y)))
+                    .child(div().w(140.0).h(300.0)),
+            )
+    })
+    .expect("mount");
+
+    let mut wheel = |delta_y| {
+        session.dispatch_scroll_event(&ScrollEvent {
+            position: Point::new(40.0, 40.0),
+            delta_x: 0.0,
+            delta_y,
+            modifiers: Modifiers::none(),
+        })
+    };
+    // Even a partial move belongs to the inner view. Only the next wheel
+    // event at its limit should reach the outer view.
+    assert!(wheel(120.0));
+    assert_eq!(log.take(), [("inner", 100.0)]);
+    assert!(wheel(20.0));
+    assert_eq!(log.take(), [("outer", 20.0)]);
+    assert!(wheel(-120.0));
+    assert_eq!(log.take(), [("inner", 0.0)]);
+    assert!(wheel(-20.0));
+    assert_eq!(log.take(), [("outer", 0.0)]);
+    assert!(!wheel(-20.0));
+    assert!(log.borrow().is_empty());
 }
 
 fn scroll_with_canvas(height: f32, offset: f32) -> ScrollView {
