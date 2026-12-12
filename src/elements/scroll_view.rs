@@ -341,8 +341,20 @@ impl Element for ScrollView {
         let bounds = cx.bounds();
         cx.register_accessibility_region(self.id.get(), bounds);
 
-        // Update viewport size
+        // Clamp initial and restored offsets before children paint and register hit regions.
         self.state.viewport_size = bounds.size;
+        // A stretched child's box can match the viewport while its content extends beyond it.
+        self.state.content_size = self
+            .layout_node
+            .and_then(|node| cx.taffy.layout(node).ok())
+            .map_or(Size::ZERO, |layout| {
+                Size::new(
+                    bounds.width() + layout.scroll_width(),
+                    bounds.height() + layout.scroll_height(),
+                )
+            });
+        self.state
+            .scroll_to(self.state.offset_x, self.state.offset_y);
 
         // Paint background if any
         if let crate::core::style::Background::Solid(color) = &self.style.background {
@@ -375,19 +387,6 @@ impl Element for ScrollView {
             let mut child_cx = cx.with_bounds(scrolled_bounds);
             child.paint(&mut child_cx);
         }
-
-        // A stretched child's box can match the viewport while its content extends beyond it.
-        self.state.content_size = self
-            .layout_node
-            .and_then(|node| cx.taffy.layout(node).ok())
-            .map_or(Size::ZERO, |layout| {
-                Size::new(
-                    bounds.width() + layout.scroll_width(),
-                    bounds.height() + layout.scroll_height(),
-                )
-            });
-        self.state
-            .scroll_to(self.state.offset_x, self.state.offset_y);
 
         // Pop clipping mask
         cx.scene.pop_layer();

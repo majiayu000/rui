@@ -132,6 +132,64 @@ fn div_scroll_reaches_scroll_view_even_when_later_sibling_is_focused() {
     assert!(scrolled.get());
 }
 
+fn scroll_with_canvas(height: f32, offset: f32) -> ScrollView {
+    scroll_view()
+        .id(ElementId::named("viewport"))
+        .w(220.0)
+        .h(120.0)
+        .offset(0.0, offset)
+        .child(
+            rui::elements::canvas(|bounds, painter| painter.fill(bounds, Color::hex(0x123456)))
+                .id(ElementId::named("content"))
+                .w(200.0)
+                .h(height)
+                .on_pointer(|_| {}),
+        )
+}
+
+fn assert_scrolled_canvas(scene: &Scene, offset: f32) {
+    let painted_y = scene
+        .primitives()
+        .iter()
+        .find_map(|primitive| match primitive {
+            Primitive::Quad {
+                bounds, background, ..
+            } if *background == Color::hex(0x123456).to_rgba() => Some(bounds.y()),
+            _ => None,
+        });
+    assert_eq!(painted_y, Some(-offset));
+    assert_eq!(
+        scene.hit_test(Point::new(20.0, 100.0)),
+        Some(ElementId::named("content"))
+    );
+}
+
+#[test]
+fn scroll_view_clamps_initial_offset_before_first_paint() {
+    let session = mount(Size::new(220.0, 120.0), |_| {
+        scroll_with_canvas(500.0, 1000.0)
+    })
+    .expect("mount");
+    assert_scrolled_canvas(session.scene(), 380.0);
+}
+
+#[test]
+fn scroll_view_clamps_restored_offset_on_the_frame_content_shrinks() {
+    let dimensions = Cell::new((500.0, 320.0));
+    let mut session = mount(Size::new(220.0, 120.0), |_| {
+        let (height, initial_offset) = dimensions.get();
+        scroll_with_canvas(height, initial_offset)
+    })
+    .expect("mount");
+    assert_scrolled_canvas(session.scene(), 320.0);
+
+    // Only reconciliation can carry the old offset into the smaller view.
+    dimensions.set((180.0, 0.0));
+    session.app_context_mut().request_rebuild();
+    session.frame().expect("rebuild with shorter content");
+    assert_scrolled_canvas(session.scene(), 60.0);
+}
+
 #[test]
 fn scroll_view_preserves_offset_across_rebuild_and_supports_scrollbar_drag() {
     let scroll_id = ElementId::named("persisted-scroll");
