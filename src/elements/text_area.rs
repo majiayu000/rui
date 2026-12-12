@@ -11,7 +11,7 @@ use crate::core::accessibility::{
 use crate::core::action::{ActionId, ActionOutcome, StandardAction};
 use crate::core::color::Color;
 use crate::core::event::{Cursor, KeyCode, KeyEvent, Modifiers};
-use crate::core::geometry::{Bounds, Edges};
+use crate::core::geometry::{Bounds, Edges, Point};
 use crate::core::style::{Corners, Style};
 use crate::core::text_editing::{
     Clipboard, PointerSelectionState, TextEditBuffer, TextEditError, TextEditOutcome,
@@ -62,11 +62,13 @@ pub struct TextArea {
     on_change: Option<TextCallback>,
     on_focus: Option<Box<dyn Fn()>>,
     on_blur: Option<Box<dyn Fn()>>,
-    caret_bounds: Option<Bounds>,
+    // Clamped IME anchor and actual text origin, which can diverge after scrolling.
+    painted_caret: Option<(Bounds, Point)>,
     text_layout: Option<crate::core::text_editing::TextEditLayout>,
     visual_caret: Option<VisualCaret>,
     scroll_x: f32,
     scroll_y: f32,
+    wheel_scrolled: bool,
     pointer_selection: PointerSelectionState,
 }
 
@@ -90,11 +92,12 @@ impl TextArea {
             on_change: None,
             on_focus: None,
             on_blur: None,
-            caret_bounds: None,
+            painted_caret: None,
             text_layout: None,
             visual_caret: None,
             scroll_x: 0.0,
             scroll_y: 0.0,
+            wheel_scrolled: false,
             pointer_selection: PointerSelectionState::default(),
         }
     }
@@ -210,6 +213,7 @@ impl TextArea {
             self.pointer_selection.end_drag();
         }
         if focused {
+            self.wheel_scrolled = false;
             if let Some(handler) = &self.on_focus {
                 handler();
             }
@@ -414,6 +418,7 @@ impl TextArea {
     }
 
     fn sync_state_from_editor(&mut self) {
+        self.wheel_scrolled = false;
         self.state.value = self.editor.text().to_string();
         self.state.cursor_position = self.editor.selection().head();
         let range = self.editor.selection().normalized_range();
