@@ -134,6 +134,57 @@ fn toast_shows_in_the_corner_as_a_status_with_its_buttons() {
     assert!(tree_has_no_status(&session));
 }
 
+#[test]
+fn toast_card_reflows_when_the_window_shrinks_and_grows() {
+    let (mut session, _, _) = toast_session(|| {
+        Toast::success("Saved")
+            .description("All changes have been stored. You can undo this action.")
+            .action("Undo", || {})
+            .persistent()
+    });
+    click(&mut session, 10.0, 10.0);
+    let wide = session.scene().overlays()[0].bounds;
+    session.resize(Size::new(240.0, 320.0));
+    session.frame().expect("narrow layout");
+    let narrow = session.scene().overlays()[0].bounds;
+    assert_eq!(narrow.width(), 240.0 - 2.0 * 16.0);
+    assert!(narrow.height() > wide.height(), "{narrow:?} vs {wide:?}");
+
+    session.resize(Size::new(480.0, 320.0));
+    session.frame().expect("wide layout");
+    assert_eq!(session.scene().overlays()[0].bounds, wide);
+}
+
+#[test]
+fn narrow_toast_keeps_action_and_dismiss_buttons_inside_the_card() {
+    for label in ["Undo", "Dismiss Saved"] {
+        let undone = Rc::new(Cell::new(false));
+        let result = Rc::clone(&undone);
+        let (mut session, toaster, _) = toast_session(move || {
+            let result = Rc::clone(&result);
+            Toast::success("Saved")
+                .action("Undo", move || result.set(true))
+                .persistent()
+        });
+        session.resize(Size::new(240.0, 320.0));
+        session.frame().expect("narrow layout");
+        click(&mut session, 10.0, 10.0);
+        let card = session.scene().overlays()[0].bounds;
+        let tree = tree(&session);
+        let button = find_label(tree.roots(), label).expect("button");
+        let bounds = button.a11y_bounds().expect("button bounds");
+        assert!(
+            bounds.x() >= card.x() && bounds.max_x() <= card.max_x(),
+            "{label}: {bounds:?} outside {card:?}"
+        );
+        let center = bounds.center();
+        assert_eq!(session.scene().hit_test(center), Some(button.a11y_id()));
+        click(&mut session, center.x, center.y);
+        assert_eq!(undone.get(), label == "Undo");
+        assert!(toaster.toasts().is_empty());
+    }
+}
+
 fn tree_has_no_status<F: FnMut(&mut AppContext) -> E, E: Element>(
     session: &HeadlessSession<F, E>,
 ) -> bool {

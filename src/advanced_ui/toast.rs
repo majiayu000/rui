@@ -454,10 +454,14 @@ impl ToastStack {
         }
     }
 
+    fn card_margin(&self) -> f32 {
+        self.theme.control_gap() * 2.0
+    }
+
     /// Where each card goes in `window`, in `cards` order; the newest is
     /// nearest the corner.
     fn card_bounds(&self, taffy: &taffy::TaffyTree<ElementId>, window: Bounds) -> Vec<Bounds> {
-        let margin = self.theme.control_gap() * 2.0;
+        let margin = self.card_margin();
         let gap = self.theme.control_gap();
         let mut bounds = vec![Bounds::default(); self.cards.len()];
         let mut edge = if self.corner.top() {
@@ -467,29 +471,22 @@ impl ToastStack {
         };
         for (index, card) in self.cards.iter().enumerate().rev() {
             let size = card.slot.size(taffy).unwrap_or_default();
-            let max_width = (window.width() - margin * 2.0).max(0.0);
-            let width = if max_width > 0.0 {
-                size.width.min(max_width)
-            } else {
-                size.width
-            };
-            let clamped_size = crate::core::geometry::Size::new(width, size.height);
             let x = if self.corner.left() {
                 window.x() + margin
             } else {
-                (window.max_x() - margin - clamped_size.width).max(window.x() + margin)
+                (window.max_x() - margin - size.width).max(window.x() + margin)
             };
             let y = if self.corner.top() {
                 edge
             } else {
-                edge - clamped_size.height
+                edge - size.height
             };
             edge = if self.corner.top() {
-                edge + clamped_size.height + gap
+                edge + size.height + gap
             } else {
-                edge - clamped_size.height - gap
+                edge - size.height - gap
             };
-            bounds[index] = Bounds::new(Point::new(x.round(), y.round()), clamped_size);
+            bounds[index] = Bounds::new(Point::new(x.round(), y.round()), size);
         }
         bounds
     }
@@ -558,6 +555,7 @@ fn card_element(toaster: &Toaster, entry: &Entry, id: ElementId, theme: Theme) -
     container()
         .id(id)
         .w(CARD_WIDTH * theme.density.scale)
+        .max_w_percent(100.0)
         .padding(theme.control_gap() * 1.5)
         .background(theme.colors.surface)
         .border(1.0, theme.colors.border)
@@ -585,8 +583,11 @@ impl Element for ToastStack {
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
+        // Measure wrapped text and button positions at the width used for painting.
+        let mut available = cx.available_space;
+        available.width = (available.width - 2.0 * self.card_margin()).max(0.0);
         for (card, element) in self.cards.iter_mut().zip(self.elements.iter_mut()) {
-            card.slot.layout(cx, element);
+            card.slot.layout_in(cx, available, |cx| element.layout(cx));
         }
         cx.new_leaf(style_to_taffy(&self.style))
             .unwrap_or_else(|err| panic!("failed to create toast stack layout node: {err}"))
