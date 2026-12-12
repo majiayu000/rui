@@ -92,6 +92,16 @@ pub fn reconcile(next: &mut dyn Element, previous: &mut dyn Element) -> bool {
     if !pure {
         crate::advanced_ui::reconcile_transient_state(kind, next, previous);
         if let (Some(next), Some(previous)) = (
+            (next as &mut dyn Any).downcast_mut::<crate::elements::ScrollView>(),
+            (previous as &mut dyn Any).downcast_ref::<crate::elements::ScrollView>(),
+        ) {
+            next.reconcile_scroll_state(previous);
+        } else if let (Some(next), Some(previous)) = (
+            (next as &mut dyn Any).downcast_mut::<crate::elements::StyledText>(),
+            (previous as &mut dyn Any).downcast_mut::<crate::elements::StyledText>(),
+        ) {
+            next.reconcile_link_press(previous);
+        } else if let (Some(next), Some(previous)) = (
             (next as &mut dyn Any).downcast_mut::<crate::elements::SelectionScope>(),
             (previous as &mut dyn Any).downcast_mut::<crate::elements::SelectionScope>(),
         ) {

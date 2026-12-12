@@ -1,11 +1,14 @@
-use crate::advanced_ui::state::{IndexedInteractionState, InteractionState, require_non_empty};
-use crate::advanced_ui::tokens::{ControlSize, ControlVariant, Theme};
+use crate::advanced_ui::state::{
+    IndexedInteractionState, InteractionState, is_primary_button, require_non_empty,
+};
+use crate::advanced_ui::tokens::{ControlSize, ControlState, ControlVariant, Theme};
 use crate::core::ElementId;
 use crate::core::accessibility::{
     AccessibilityAction, AccessibilityContext, AccessibilityError, AccessibilityNode,
     AccessibilityRole,
 };
 use crate::core::action::{ActionId, ActionOutcome, StandardAction};
+use crate::core::event::{KeyCode, KeyEvent, Modifiers};
 use crate::core::geometry::{Bounds, Edges};
 use crate::core::style::{Corners, Style};
 use crate::elements::element::StableId;
@@ -272,7 +275,8 @@ impl Element for SegmentedControl {
     fn paint(&mut self, cx: &mut PaintContext) {
         let bounds = cx.bounds();
         cx.register_hit_region(self.id.get(), bounds);
-        let container_state = self.state.into();
+        let mut container_state: ControlState = self.state.into();
+        container_state.focused = cx.is_focused(self.id.get()) && !container_state.disabled;
 
         cx.paint(Primitive::Quad {
             bounds,
@@ -284,7 +288,7 @@ impl Element for SegmentedControl {
                 .theme
                 .state_border_color(container_state, self.theme.colors.border)
                 .to_rgba(),
-            border_widths: Edges::all(1.0),
+            border_widths: Edges::all(if container_state.focused { 2.0 } else { 1.0 }),
             corner_radii: self.style.border.radius,
         });
 
@@ -411,8 +415,20 @@ impl Element for SegmentedControl {
                 self.indexed_state.update_hover(index, cx, self.state);
                 false
             }
-            PointerEventKind::Down => self.indexed_state.press(index, cx, self.state),
+            PointerEventKind::Down => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
+                let pressed = self.indexed_state.press(index, cx, self.state);
+                if pressed {
+                    cx.request_focus(Some(self.id.get()));
+                }
+                pressed
+            }
             PointerEventKind::Up => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 let release = self.indexed_state.release(index, cx, self.state);
                 if release.activated {
                     let released = match release.released_index {
@@ -435,6 +451,24 @@ impl Element for SegmentedControl {
                 }
                 false
             }
+        }
+    }
+
+    fn handle_key_event(&mut self, cx: &mut EventContext, event: &KeyEvent) -> bool {
+        if !self.state.can_activate()
+            || event.modifiers != Modifiers::none()
+            || !cx.is_focused(Some(self.id.get()))
+        {
+            return false;
+        }
+        match event.key {
+            KeyCode::Space if !event.is_repeat => self
+                .selected_index()
+                .map(|index| self.select_index(index, cx).is_handled())
+                .unwrap_or(false),
+            KeyCode::Home => self.select_index(0, cx).is_handled(),
+            KeyCode::End => self.select_index(self.options.len() - 1, cx).is_handled(),
+            _ => false,
         }
     }
 
@@ -471,6 +505,10 @@ impl Element for SegmentedControl {
             ActionId::Standard(StandardAction::Activate) => self.select_index(selected, cx),
             _ => ActionOutcome::Ignored,
         }
+    }
+
+    fn contains_id(&self, id: ElementId) -> bool {
+        self.id.get() == id || self.option_ids.contains(&id)
     }
 }
 

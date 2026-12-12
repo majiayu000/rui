@@ -1,4 +1,7 @@
 use crate::core::color::Color;
+use std::sync::LazyLock;
+
+static DEFAULT_LIGHT_THEME: LazyLock<Theme> = LazyLock::new(Theme::build_light);
 
 pub const CONTROL_RADIUS: f32 = 6.0;
 pub const CONTROL_GAP: f32 = 8.0;
@@ -222,7 +225,16 @@ pub struct Theme {
 }
 
 impl Theme {
+    #[inline]
+    pub(crate) fn default_ref() -> &'static Self {
+        &DEFAULT_LIGHT_THEME
+    }
+
     pub fn light() -> Self {
+        *Self::default_ref()
+    }
+
+    fn build_light() -> Self {
         Self {
             mode: ThemeMode::Light,
             colors: ThemeColors {
@@ -409,12 +421,21 @@ impl Theme {
     }
 
     pub fn control_colors(self, variant: ControlVariant, state: ControlState) -> ControlColors {
-        let mut colors = self.variant_palette(variant).resolve(state);
+        self.control_colors_ref(variant, state)
+    }
+
+    #[inline]
+    pub(crate) fn control_colors_ref(
+        &self,
+        variant: ControlVariant,
+        state: ControlState,
+    ) -> ControlColors {
+        let mut colors = self.variant_palette_ref(variant).resolve(state);
         if state.loading {
             colors.background = self.state.loading_surface;
             colors.foreground = self.colors.text;
         }
-        colors.border = self.state_border_color(state, colors.border);
+        colors.border = self.state_border_color_ref(state, colors.border);
         if state.disabled {
             colors.with_alpha_preserving_transparency(self.state.disabled_opacity)
         } else if state.read_only {
@@ -425,6 +446,11 @@ impl Theme {
     }
 
     pub fn state_border_color(self, state: ControlState, default: Color) -> Color {
+        self.state_border_color_ref(state, default)
+    }
+
+    #[inline]
+    pub(crate) fn state_border_color_ref(&self, state: ControlState, default: Color) -> Color {
         if state.error {
             self.state.error
         } else if state.invalid {
@@ -471,9 +497,19 @@ impl Theme {
         size: ControlSize,
         weight: u16,
     ) -> f32 {
+        self.measure_label_ref(cx, label, size, weight)
+    }
+
+    pub(crate) fn measure_label_ref(
+        &self,
+        cx: &mut crate::elements::element::LayoutContext,
+        label: &str,
+        size: ControlSize,
+        weight: u16,
+    ) -> f32 {
         let request = crate::renderer::text::TextRequest::new(
             label,
-            self.text_size(size),
+            self.text_size_ref(size),
             weight,
             None,
             self.typography.line_height,
@@ -486,14 +522,29 @@ impl Theme {
     }
 
     pub fn control_height(self, size: ControlSize) -> f32 {
+        self.control_height_ref(size)
+    }
+
+    #[inline]
+    pub(crate) fn control_height_ref(&self, size: ControlSize) -> f32 {
         size.control_height() * self.density.scale
     }
 
     pub fn text_size(self, size: ControlSize) -> f32 {
+        self.text_size_ref(size)
+    }
+
+    #[inline]
+    pub(crate) fn text_size_ref(&self, size: ControlSize) -> f32 {
         size.text_size() * self.typography.text_scale
     }
 
     pub fn horizontal_padding(self, size: ControlSize) -> f32 {
+        self.horizontal_padding_ref(size)
+    }
+
+    #[inline]
+    pub(crate) fn horizontal_padding_ref(&self, size: ControlSize) -> f32 {
         size.horizontal_padding() * self.density.scale
     }
 
@@ -517,7 +568,8 @@ impl Theme {
         self.radius.indicator
     }
 
-    fn variant_palette(self, variant: ControlVariant) -> ControlVariantPalette {
+    #[inline]
+    fn variant_palette_ref(&self, variant: ControlVariant) -> ControlVariantPalette {
         match variant {
             ControlVariant::Primary => self.colors.primary,
             ControlVariant::Secondary => self.colors.secondary,

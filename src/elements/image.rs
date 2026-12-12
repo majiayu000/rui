@@ -182,11 +182,15 @@ impl Image {
     }
 
     pub fn from_data(data: Vec<u8>, width: u32, height: u32) -> Self {
-        Self::new(ImageSource::Data {
+        let mut img = Self::new(ImageSource::Data {
             data,
             width,
             height,
-        })
+        });
+        if width > 0 && height > 0 {
+            img.intrinsic_size = Some(Size::new(width as f32, height as f32));
+        }
+        img
     }
 
     pub fn from_texture(texture_id: u32) -> Self {
@@ -358,27 +362,30 @@ impl Element for Image {
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
         let mut style = style_to_taffy(&self.style);
 
-        // Use intrinsic size if no explicit size set
-        if self.style.width.is_none() && self.style.height.is_none() {
-            if let Some(intrinsic) = self.intrinsic_size
-                && self.shrink_to_width
+        // Use intrinsic size if no explicit size set, or preserve aspect ratio on single-axis sizing.
+        if let Some(intrinsic) = self.intrinsic_size {
+            if self.style.width.is_none() && self.style.height.is_none() {
+                if self.shrink_to_width && intrinsic.width > 0.0 && intrinsic.height > 0.0 {
+                    style.size = taffy::Size {
+                        width: Dimension::Length(intrinsic.width),
+                        height: Dimension::Auto,
+                    };
+                    style.max_size.width = Dimension::Percent(1.0);
+                    // Its height follows its width: a column short of room must not
+                    // squeeze it out of its aspect ratio.
+                    style.flex_shrink = 0.0;
+                    style.aspect_ratio = Some(intrinsic.width / intrinsic.height);
+                } else {
+                    style.size = taffy::Size {
+                        width: Dimension::Length(intrinsic.width),
+                        height: Dimension::Length(intrinsic.height),
+                    };
+                }
+            } else if (self.style.width.is_none() ^ self.style.height.is_none())
                 && intrinsic.width > 0.0
                 && intrinsic.height > 0.0
             {
-                style.size = taffy::Size {
-                    width: Dimension::Length(intrinsic.width),
-                    height: Dimension::Auto,
-                };
-                style.max_size.width = Dimension::Percent(1.0);
-                // Its height follows its width: a column short of room must not
-                // squeeze it out of its aspect ratio.
-                style.flex_shrink = 0.0;
                 style.aspect_ratio = Some(intrinsic.width / intrinsic.height);
-            } else if let Some(intrinsic) = self.intrinsic_size {
-                style.size = taffy::Size {
-                    width: Dimension::Length(intrinsic.width),
-                    height: Dimension::Length(intrinsic.height),
-                };
             }
         }
 
@@ -416,14 +423,17 @@ impl Element for Image {
             });
         }
 
-        // A failed image says so, never shows blank.
-        if failed {
+        // A failed image says so, never shows blank, and clips text to its own bounds.
+        if failed && !bounds.is_empty() {
             let message = self.alt_text.as_deref().or(self.error.as_deref());
             if let Some(message) = message {
-                let text_x = bounds.x() + 8.0;
-                let text_y = bounds.y() + bounds.height() / 2.0 - 7.0;
+                let pad = if bounds.width() >= 24.0 { 8.0 } else { 2.0 };
+                let text_width = (bounds.width() - pad * 2.0).max(0.0);
+                let text_x = bounds.x() + pad;
+                let text_y = bounds.y() + (bounds.height() - 14.0) * 0.5;
+                cx.scene.push_layer(bounds);
                 cx.paint(Primitive::Text {
-                    bounds: Bounds::from_xywh(text_x, text_y, bounds.width() - 16.0, 14.0),
+                    bounds: Bounds::from_xywh(text_x, text_y, text_width, 14.0),
                     content: message.to_string().into(),
                     color: Color::hex(0xb91c1c).to_rgba(),
                     font_size: 12.0,
@@ -434,6 +444,7 @@ impl Element for Image {
                     align: crate::elements::text::TextAlign::Center,
                     direction: BaseDirection::Auto,
                 });
+                cx.scene.pop_layer();
             }
         }
     }

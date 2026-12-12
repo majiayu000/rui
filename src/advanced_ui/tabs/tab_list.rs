@@ -359,12 +359,18 @@ impl Element for TabList {
                 false
             }
             PointerEventKind::Down => {
+                if !crate::advanced_ui::state::is_primary_button(event.button) {
+                    return false;
+                }
                 if index.is_some() && self.state.can_activate() {
                     cx.request_focus(Some(self.id.get()));
                 }
                 self.indexed_state.press(index, cx, self.state)
             }
             PointerEventKind::Up => {
+                if !crate::advanced_ui::state::is_primary_button(event.button) {
+                    return false;
+                }
                 let release = self.indexed_state.release(index, cx, self.state);
                 if release.activated {
                     return release
@@ -428,21 +434,27 @@ impl TabList {
         let selected = tab.value == self.selected;
         let hovered = self.indexed_state.hovered_index() == Some(index);
         let pressed = self.indexed_state.pressed_index() == Some(index);
+        let focused = !self.state.disabled()
+            && !tab.disabled
+            && (cx.is_focused(tab.id.get()) || (selected && cx.is_focused(self.id.get())));
         let mut tab_state = self.state;
         tab_state.set_selected(selected);
         tab_state.set_hovered(hovered && !tab.disabled);
         tab_state.set_pressed(pressed && !tab.disabled);
+        tab_state.set_focused(focused);
         if tab.disabled {
             tab_state.set_disabled(true);
         }
 
-        if selected || hovered {
+        if selected || hovered || focused {
             let tab_background = if selected {
                 self.theme.colors.surface
             } else {
                 self.theme.surface_color_for_state(tab_state.into())
             };
-            let tab_border = if selected {
+            let tab_border = if focused {
+                self.theme.state.focus_ring
+            } else if selected {
                 self.theme
                     .state_border_color(self.state.into(), self.theme.colors.border)
             } else {
@@ -452,7 +464,9 @@ impl TabList {
                 bounds,
                 background: tab_background.to_rgba(),
                 border_color: tab_border.to_rgba(),
-                border_widths: if selected {
+                border_widths: if focused {
+                    Edges::all(2.0)
+                } else if selected {
                     Edges::all(1.0)
                 } else {
                     Edges::ZERO

@@ -223,6 +223,7 @@ pub struct Animation<T: Animatable> {
     easing: Easing,
     delay: Duration,
     start_time: Option<Instant>,
+    accumulated: Duration,
     state: AnimationState,
     on_complete: Option<Box<dyn Fn()>>,
 }
@@ -236,6 +237,7 @@ impl<T: Animatable> Animation<T> {
             easing: Easing::default(),
             delay: Duration::ZERO,
             start_time: None,
+            accumulated: Duration::ZERO,
             state: AnimationState::Pending,
             on_complete: None,
         }
@@ -257,25 +259,43 @@ impl<T: Animatable> Animation<T> {
     }
 
     pub fn start(&mut self) {
+        self.accumulated = Duration::ZERO;
         self.start_time = Some(Instant::now());
         self.state = AnimationState::Running;
     }
 
     pub fn pause(&mut self) {
         if self.state == AnimationState::Running {
+            if let Some(start_time) = self.start_time.take() {
+                self.accumulated = self.accumulated.saturating_add(start_time.elapsed());
+            }
             self.state = AnimationState::Paused;
         }
     }
 
     pub fn resume(&mut self) {
         if self.state == AnimationState::Paused {
+            self.start_time = Some(Instant::now());
             self.state = AnimationState::Running;
         }
     }
 
     pub fn reset(&mut self) {
         self.start_time = None;
+        self.accumulated = Duration::ZERO;
         self.state = AnimationState::Pending;
+    }
+
+    fn elapsed_duration(&self) -> Option<Duration> {
+        match self.state {
+            AnimationState::Pending => None,
+            AnimationState::Running => Some(
+                self.accumulated
+                    .saturating_add(self.start_time.map_or(Duration::ZERO, |t| t.elapsed())),
+            ),
+            AnimationState::Paused => Some(self.accumulated),
+            AnimationState::Completed => Some(self.delay.saturating_add(self.duration)),
+        }
     }
 
     pub fn state(&self) -> AnimationState {
@@ -292,11 +312,9 @@ impl<T: Animatable> Animation<T> {
 
     /// Get the current animated value
     pub fn value(&self) -> T {
-        let Some(start_time) = self.start_time else {
+        let Some(elapsed) = self.elapsed_duration() else {
             return self.from.clone();
         };
-
-        let elapsed = start_time.elapsed();
 
         // Handle delay
         if elapsed < self.delay {
@@ -326,14 +344,15 @@ impl<T: Animatable> Animation<T> {
             return false;
         }
 
-        let Some(start_time) = self.start_time else {
+        let Some(elapsed) = self.elapsed_duration() else {
             return false;
         };
 
-        let elapsed = start_time.elapsed();
         let total_duration = self.delay + self.duration;
 
         if elapsed >= total_duration {
+            self.accumulated = total_duration;
+            self.start_time = None;
             self.state = AnimationState::Completed;
             if let Some(ref on_complete) = self.on_complete {
                 on_complete();

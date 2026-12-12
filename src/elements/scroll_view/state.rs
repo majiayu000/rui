@@ -3,6 +3,12 @@
 
 use crate::core::geometry::Size;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollbarDragAxis {
+    Vertical,
+    Horizontal,
+}
+
 /// Scroll state
 #[derive(Debug, Clone, Default)]
 pub struct ScrollState {
@@ -12,6 +18,8 @@ pub struct ScrollState {
     pub viewport_size: Size,
     pub scrollbar_hovered: bool,
     pub scrollbar_dragging: bool,
+    pub(crate) drag_axis: Option<ScrollbarDragAxis>,
+    pub(crate) drag_grab: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
