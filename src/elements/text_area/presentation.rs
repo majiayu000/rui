@@ -183,22 +183,8 @@ impl TextArea {
 
     pub(super) fn native_text_input_geometry(&self) -> Option<TextInputGeometry> {
         let layout = self.current_text_layout()?;
-        let selection_head = self.state_selection().head();
-        let caret = match self
-            .visual_caret
-            .filter(|caret| caret.offset() == selection_head)
-        {
-            Some(caret) => layout.caret_geometry_for_visual_caret(caret).ok()?,
-            None => layout.caret_for_offset(selection_head).ok()?,
-        };
-        let bounds = self.caret_bounds?;
-        Some(
-            TextInputGeometry::new(
-                layout.clone(),
-                Point::new(bounds.x() - caret.position.x, bounds.y() - caret.position.y),
-            )
-            .with_visual_caret(self.visual_caret),
-        )
+        let (_, origin) = self.painted_caret?;
+        Some(TextInputGeometry::new(layout.clone(), origin).with_visual_caret(self.visual_caret))
     }
 
     pub(super) fn update_text_layout(&mut self, cache: &mut TextMeasureCache) {
@@ -265,6 +251,11 @@ impl TextArea {
         let (max_x, max_y) = self.max_scroll_offsets(bounds);
         self.scroll_x = self.scroll_x.clamp(0.0, max_x);
         self.scroll_y = self.scroll_y.clamp(0.0, max_y);
+        // A wheel scroll can intentionally leave the caret off screen. Keep
+        // clamping to the content, but follow the caret again only on input or focus.
+        if self.wheel_scrolled {
+            return;
+        }
 
         let Some(layout) = self.current_text_layout() else {
             return;
@@ -406,6 +397,7 @@ impl TextArea {
         if same_identity && (!self.value_supplied || self.editor.text() == previous.editor.text()) {
             std::mem::swap(&mut self.editor, &mut previous.editor);
             self.sync_state_from_editor();
+            self.wheel_scrolled = !self.state.disabled && previous.wheel_scrolled;
         }
     }
 }

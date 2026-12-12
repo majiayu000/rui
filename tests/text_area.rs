@@ -1,7 +1,7 @@
 use rui::core::accessibility::{AccessibilityAction, AccessibilityContext, AccessibilityTree};
 use rui::core::action::{ActionId, StandardAction};
-use rui::core::event::{KeyCode, KeyEvent, Modifiers};
-use rui::core::geometry::{Bounds, Size};
+use rui::core::event::{KeyCode, KeyEvent, Modifiers, ScrollEvent};
+use rui::core::geometry::{Bounds, Point, Size};
 use rui::core::text_editing::{MemoryClipboard, TextEditError, TextInputEvent, TextRange};
 use rui::elements::element::{EventContext, LayoutContext, PaintContext};
 use rui::elements::{Element, TextArea, div};
@@ -236,6 +236,90 @@ fn text_area_paint_clips_multiline_content_to_bounds() {
     );
 }
 
+fn scroll_to_first_line() -> ScrollEvent {
+    ScrollEvent {
+        position: Point::new(20.0, 20.0),
+        delta_x: 0.0,
+        delta_y: 60.0,
+        modifiers: Modifiers::none(),
+    }
+}
+
+fn first_line_origin(scene: &Scene) -> Point {
+    scene
+        .primitives()
+        .iter()
+        .find_map(|primitive| match primitive {
+            Primitive::Text { bounds, .. } => Some(bounds.origin),
+            _ => None,
+        })
+        .expect("first line")
+}
+
+#[test]
+fn unfocused_wheel_scroll_survives_repaint_and_rebuild_until_focus() {
+    let mut session = rui::testing::mount(Size::new(160.0, 40.0), |_| {
+        TextArea::new()
+            .w(160.0)
+            .h(40.0)
+            .read_only(true)
+            .accessibility_label("Notes")
+            .value("one\ntwo\nthree\nfour")
+    })
+    .expect("mount");
+    let at_caret = first_line_origin(session.scene());
+    assert!(session.dispatch_scroll_event(&scroll_to_first_line()));
+    assert_eq!(session.focused_element(), None);
+    let scrolled = first_line_origin(session.scene());
+    assert_eq!(scrolled.y, at_caret.y + 60.0);
+    session.app_context_mut().request_rebuild();
+    session.frame().expect("rebuild");
+    assert_eq!(first_line_origin(session.scene()), scrolled);
+
+    assert!(session.dispatch_key_event(&key_event(KeyCode::Tab)));
+    assert!(session.focused_element().is_some());
+    assert_eq!(first_line_origin(session.scene()), at_caret);
+}
+
+#[test]
+fn focused_wheel_scroll_keeps_native_geometry_until_edit_reveals_the_caret() {
+    use rui::elements::element::{PointerEvent, PointerEventKind};
+
+    let id = rui::core::ElementId::new();
+    let mut area = TextArea::new()
+        .id(id)
+        .w(160.0)
+        .h(40.0)
+        .value("one\ntwo\nthree\nfour");
+    let (taffy, bounds) = layout_text_area(&mut area);
+    let mut focused = Some(id);
+    let mut cx = EventContext::new(bounds, &taffy, &mut focused);
+    area.handle_pointer_event(
+        &mut cx,
+        &PointerEvent {
+            kind: PointerEventKind::Move,
+            position: Point::new(20.0, 20.0),
+            button: None,
+        },
+    );
+    let paint = |area: &mut TextArea| {
+        let mut scene = Scene::new();
+        area.paint(&mut PaintContext::new(&mut scene, bounds, &taffy));
+        first_line_origin(&scene)
+    };
+    let at_caret = paint(&mut area);
+    assert!(area.handle_scroll_event(&mut cx, &scroll_to_first_line()));
+    let scrolled = paint(&mut area);
+    assert_eq!(scrolled.y, at_caret.y + 60.0);
+    let snapshot = area.text_input_snapshot(id).expect("focused editor");
+    assert_eq!(snapshot.geometry().expect("shaped text").origin(), scrolled);
+    assert_eq!(snapshot.caret_bounds().expect("IME anchor").y(), scrolled.y);
+    assert!(area.handle_key_event(&mut cx, &typed_char_event('x')));
+    assert_eq!(area.value_text(), "one\ntwo\nthree\nfourx");
+    area.refresh_text_geometry(&mut rui::renderer::text::TextMeasureCache::new());
+    assert_eq!(paint(&mut area), at_caret);
+}
+
 #[test]
 fn text_area_uses_shaped_visual_order_for_rtl_navigation() {
     let id = rui::core::ElementId::new();
@@ -280,7 +364,6 @@ fn text_area_mixed_bidi_navigation_crosses_both_run_boundary_affinities() {
 #[test]
 fn text_area_pointer_hit_testing_uses_multiline_shaped_geometry() {
     use rui::core::event::MouseButton;
-    use rui::core::geometry::Point;
     use rui::elements::element::{PointerEvent, PointerEventKind};
     use rui::renderer::text::{TextMeasureCache, TextRequest};
 
