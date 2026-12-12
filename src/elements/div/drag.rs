@@ -2,6 +2,7 @@
 
 use super::Div;
 use crate::core::drag::{ActiveDrag, ExternalPaths};
+use crate::core::event::MouseButton;
 use crate::core::geometry::Point;
 use crate::elements::AnyElement;
 use crate::elements::element::{EventContext, PointerEvent, PointerEventKind, StableId};
@@ -86,14 +87,15 @@ impl DragHandlers {
         inside: bool,
         handled_by_child: bool,
     ) -> bool {
+        // Match the presenter's release rule: other buttons must not drop
+        // the payload or clear its hover while the primary drag continues.
+        if matches!(event.kind, PointerEventKind::Down | PointerEventKind::Up)
+            && !matches!(event.button, None | Some(MouseButton::Left))
+        {
+            return false;
+        }
         match event.kind {
             PointerEventKind::Down => {
-                if !matches!(
-                    event.button,
-                    None | Some(crate::core::event::MouseButton::Left)
-                ) {
-                    return false;
-                }
                 let Some(make) = self
                     .on_drag
                     .as_ref()
