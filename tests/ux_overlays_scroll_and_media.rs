@@ -234,6 +234,82 @@ fn scroll_view_clamps_restored_offset_on_the_frame_content_shrinks() {
 }
 
 #[test]
+fn a_dialogs_scrollbar_tracks_accept_click_and_drag_over_plain_content() {
+    let id = ElementId::named("dialog-scroll");
+    let offset = Rc::new(Cell::new((0.0, 0.0)));
+    let mut session = mount(Size::new(360.0, 240.0), |_| {
+        let offset = Rc::clone(&offset);
+        Dialog::new(
+            "Details",
+            scroll_view()
+                .id(id)
+                .both()
+                .w(160.0)
+                .h(120.0)
+                .child(div().min_w(800.0).h(600.0))
+                .on_scroll(move |x, y| offset.set((x, y))),
+        )
+    })
+    .expect("mount");
+
+    // The dialog centers its viewport at (100, 60); the child has no hit region.
+    let vertical = Point::new(256.0, 140.0);
+    let horizontal = Point::new(210.0, 176.0);
+    session.pointer_down(vertical);
+    let (x, y) = offset.get();
+    assert!(
+        y > 0.0 && x == 0.0,
+        "vertical track click: {:?}",
+        offset.get()
+    );
+    session.pointer_move(Point::new(256.0, 100.0));
+    session.pointer_up(Point::new(256.0, 100.0));
+    assert!(offset.get().1 < y);
+    let y = offset.get().1;
+    session.pointer_down(horizontal);
+    let x = offset.get().0;
+    assert!(x > 0.0);
+    session.pointer_move(Point::new(160.0, 176.0));
+    session.pointer_up(Point::new(160.0, 176.0));
+    assert!(offset.get().0 < x);
+    assert_eq!(offset.get().1, y);
+    assert_eq!(session.scene().hit_test(vertical), Some(id));
+    assert_eq!(session.scene().hit_test(horizontal), Some(id));
+    assert_ne!(session.scene().hit_test(Point::new(140.0, 90.0)), Some(id));
+}
+
+#[test]
+fn inert_scrollbar_tracks_do_not_steal_child_hits() {
+    let child = ElementId::named("under-track");
+    for (height, disabled, read_only) in [
+        (500.0, true, false),
+        (500.0, false, true),
+        (100.0, false, false),
+    ] {
+        let session = mount(Size::new(160.0, 100.0), |_| {
+            scroll_view()
+                .w(160.0)
+                .h(100.0)
+                .scrollbar_always()
+                .disabled(disabled)
+                .read_only(read_only)
+                .child(
+                    rui::elements::canvas(|_, _| {})
+                        .id(child)
+                        .w(160.0)
+                        .h(height)
+                        .on_pointer(|_| {}),
+                )
+        })
+        .expect("mount");
+        assert_eq!(
+            session.scene().hit_test(Point::new(156.0, 60.0)),
+            Some(child)
+        );
+    }
+}
+
+#[test]
 fn scroll_view_preserves_offset_across_rebuild_and_supports_scrollbar_drag() {
     let scroll_id = ElementId::named("persisted-scroll");
     let last_y = Rc::new(Cell::new(0.0f32));
