@@ -620,8 +620,9 @@ impl Element for DataTree {
             }
             ActionId::Standard(StandardAction::MoveRight) => {
                 if let Some(idx) = current {
-                    let (_, ref val, has_children, expanded, _) = visible_info[idx];
-                    if has_children && !expanded && self.set_item_expanded(val, true, cx) {
+                    let (_, ref val, has_children, expanded, active) = visible_info[idx];
+                    if active && has_children && !expanded && self.set_item_expanded(val, true, cx)
+                    {
                         return ActionOutcome::handled("advanced_ui.data_tree");
                     }
                 }
@@ -629,8 +630,9 @@ impl Element for DataTree {
             }
             ActionId::Standard(StandardAction::MoveLeft) => {
                 if let Some(idx) = current {
-                    let (_, ref val, has_children, expanded, _) = visible_info[idx];
-                    if has_children && expanded && self.set_item_expanded(val, false, cx) {
+                    let (_, ref val, has_children, expanded, active) = visible_info[idx];
+                    if active && has_children && expanded && self.set_item_expanded(val, false, cx)
+                    {
                         return ActionOutcome::handled("advanced_ui.data_tree");
                     }
                 }
