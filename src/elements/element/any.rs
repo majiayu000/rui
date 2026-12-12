@@ -97,6 +97,11 @@ pub fn reconcile(next: &mut dyn Element, previous: &mut dyn Element) -> bool {
         ) {
             next.reconcile_scroll_state(previous);
         } else if let (Some(next), Some(previous)) = (
+            (next as &mut dyn Any).downcast_mut::<crate::elements::StyledText>(),
+            (previous as &mut dyn Any).downcast_mut::<crate::elements::StyledText>(),
+        ) {
+            next.reconcile_link_press(previous);
+        } else if let (Some(next), Some(previous)) = (
             (next as &mut dyn Any).downcast_mut::<crate::elements::SelectionScope>(),
             (previous as &mut dyn Any).downcast_mut::<crate::elements::SelectionScope>(),
         ) {
