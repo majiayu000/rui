@@ -319,13 +319,18 @@ where
 }
 
 struct FileDrop {
-    position: Point,
+    position: Option<Point>,
     paths: Vec<PathBuf>,
 }
 
 impl FileDrop {
     fn append(self, ordered: &mut Vec<OrderedInputEvent>) {
         let Self { position, paths } = self;
+        let Some(position) = position else {
+            log::warn!("winit file drop did not have a native cursor position");
+            ordered.push(OrderedInputEvent::FileDrag(FileDragEvent::Exited));
+            return;
+        };
         ordered.extend([
             OrderedInputEvent::FileDrag(FileDragEvent::Entered { position, paths }),
             OrderedInputEvent::FileDrag(FileDragEvent::Dropped { position }),
@@ -378,13 +383,13 @@ where
         match event {
             WindowEvent::HoveredFile(path) => {
                 self.hovered_files.push(path.clone());
-                let position = file_drop_position(&self.window.window)
-                    .unwrap_or_else(|| self.input.cursor_position());
-                self.events
-                    .push(QueuedEvent::FileDrag(FileDragEvent::Entered {
-                        position,
-                        paths: self.hovered_files.clone(),
-                    }));
+                if let Some(position) = file_drop_position(&self.window.window) {
+                    self.events
+                        .push(QueuedEvent::FileDrag(FileDragEvent::Entered {
+                            position,
+                            paths: self.hovered_files.clone(),
+                        }));
+                }
                 return;
             }
             WindowEvent::HoveredFileCancelled => {
@@ -398,10 +403,10 @@ where
                 if let Some(drop) = &mut self.file_drop {
                     drop.paths.push(path.clone());
                 } else {
-                    let position = file_drop_position(&self.window.window)
-                        .unwrap_or_else(|| self.input.cursor_position());
+                    // A normal mouse move can predate the entire native drag.
+                    // Keep one location (or lack of one) for the whole drop.
                     self.file_drop = Some(FileDrop {
-                        position,
+                        position: file_drop_position(&self.window.window),
                         paths: vec![path.clone()],
                     });
                 }

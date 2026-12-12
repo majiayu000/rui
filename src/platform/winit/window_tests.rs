@@ -76,7 +76,7 @@ fn a_native_drop_delivers_all_paths_together_to_the_target_at_its_position() {
     presenter.paint();
     let mut ordered = Vec::new();
     FileDrop {
-        position: Point::new(150.0, 50.0),
+        position: Some(Point::new(150.0, 50.0)),
         paths: paths.clone(),
     }
     .append(&mut ordered);
@@ -87,4 +87,37 @@ fn a_native_drop_delivers_all_paths_together_to_the_target_at_its_position() {
         presenter.dispatch_file_drag(&event);
     }
     assert_eq!(*output.borrow(), [paths]);
+}
+
+#[test]
+fn a_native_drop_without_position_cancels_hover_without_delivering_paths() {
+    let size = Size::new(200.0, 100.0);
+    let root = div()
+        .w(200.0)
+        .h(100.0)
+        .on_drop_files(|_| panic!("a drop without a native position must not reach a target"));
+    let mut presenter = Presenter::with_root(size, root);
+    presenter.layout(size).expect("drop target lays out");
+    presenter.paint();
+    let paths = vec![PathBuf::from("first.txt"), PathBuf::from("second.txt")];
+    presenter.dispatch_file_drag(&FileDragEvent::Entered {
+        position: Point::new(50.0, 50.0),
+        paths: paths.clone(),
+    });
+
+    let mut ordered = Vec::new();
+    FileDrop {
+        position: None,
+        paths,
+    }
+    .append(&mut ordered);
+    assert!(matches!(
+        ordered.as_slice(),
+        [OrderedInputEvent::FileDrag(FileDragEvent::Exited)]
+    ));
+    presenter.dispatch_file_drag(&FileDragEvent::Exited);
+    // A later release at the last hovered point cannot deliver the old drag.
+    presenter.dispatch_file_drag(&FileDragEvent::Dropped {
+        position: Point::new(50.0, 50.0),
+    });
 }

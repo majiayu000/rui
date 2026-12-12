@@ -197,18 +197,34 @@ def main():
         lambda: caret_after(lambda rect: rect[2] > 0 and rect[3] > 1),
     )
     print(f"initial caret rectangle {start}")
-    for preedit in ("拼", "拼音"):
+    # Equal-width preedit and commit do not require a duplicate cursor
+    # rectangle. End preedit with a wider string so committing shorter text
+    # must move the compositor's caret back.
+    preedit_right = start
+    for preedit in ("拼", "拼音输入"):
+        before_preedit = len(caret_rectangles(sway_log))
+        previous_x = preedit_right[0]
         ime.preedit(preedit)
         wait_for(f"preedit {preedit!r}", lambda: value("Filter") == preedit or None)
-        check(True, f"AT-SPI read preedit {preedit!r} in Filter")
+        preedit_right = wait_for(
+            f"caret moves right after preedit {preedit!r}",
+            lambda: caret_after(lambda rect: rect[0] > previous_x, before_preedit),
+        )
+        print(f"preedit {preedit!r} caret rectangle {preedit_right}")
     before_commit = len(caret_rectangles(sway_log))
     ime.commit("中文")
     wait_for("committed Chinese text", lambda: value("Filter") == "中文" or None)
     check(value("Draft") == "", "committed '中文' once to Filter, leaving Draft empty")
+    wait_for(
+        "AT-SPI caret at the end of committed text",
+        lambda: Atspi.Text.get_caret_offset(field("Filter").get_text_iface()) == 2 or None,
+    )
 
     right = wait_for(
-        "caret rectangle after entering text",
-        lambda: caret_after(lambda rect: rect[0] > start[0], before_commit),
+        "caret rectangle between the start and longer preedit after commit",
+        lambda: caret_after(
+            lambda rect: start[0] < rect[0] < preedit_right[0], before_commit,
+        ),
     )
     count = len(caret_rectangles(sway_log))
     check(Atspi.Text.set_caret_offset(field("Filter").get_text_iface(), 0), "moved caret to offset 0")
