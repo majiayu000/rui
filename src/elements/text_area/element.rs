@@ -22,7 +22,7 @@ impl Element for TextArea {
                 self.state_selection(),
                 self.state.composition_range,
             )
-            .with_caret_bounds(self.caret_bounds)
+            .with_caret_bounds(self.painted_caret.map(|(bounds, _)| bounds))
             .with_geometry(self.native_text_input_geometry())
         })
     }
@@ -98,9 +98,9 @@ impl Element for TextArea {
             });
         }
 
-        self.caret_bounds = self
+        self.painted_caret = self
             .paint_cursor(cx, bounds)
-            .map(|caret| clamp_caret_to_viewport(caret, text_viewport));
+            .map(|caret| (clamp_caret_to_viewport(caret, text_viewport), origin));
         cx.scene.pop_layer();
 
         if self.state.focused {
@@ -153,6 +153,7 @@ impl Element for TextArea {
         {
             self.scroll_x = next_x;
             self.scroll_y = next_y;
+            self.wheel_scrolled = true;
             cx.request_redraw();
             true
         } else {
