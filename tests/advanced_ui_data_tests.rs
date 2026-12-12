@@ -254,6 +254,43 @@ fn tree_reflows_siblings_on_keyboard_collapse_and_expansion() {
 }
 
 #[test]
+fn tree_keyboard_toggle_respects_the_selected_branch_state() {
+    use rui::core::event::{KeyCode, KeyEvent, Modifiers};
+
+    let branch = DataTreeItem::new("root", "Root").child(DataTreeItem::new("leaf", "Leaf"));
+    let arrows = |item: DataTreeItem| {
+        [(KeyCode::ArrowRight, false), (KeyCode::ArrowLeft, true)].map(|(key, expanded)| {
+            let toggled = Rc::new(Cell::new(None));
+            let mut session = rui::testing::mount(Size::new(240.0, 160.0), |_| {
+                let toggled = Rc::clone(&toggled);
+                data_tree([item.clone().expanded(expanded)])
+                    .id(ElementId::named("tree"))
+                    .accessibility_label("Files")
+                    .selected("root")
+                    .on_toggle(move |_, next| toggled.set(Some(next)))
+            })
+            .expect("mount");
+            session.request_focus(Some(ElementId::named("tree")));
+            let handled = session.dispatch_key_event(&KeyEvent::new(key, Modifiers::none()));
+            let visible = text_contents(session.primitives()).contains(&"Leaf");
+            (handled, toggled.get(), visible)
+        })
+    };
+
+    // Both the callback and the painted rows must agree with the item's state.
+    let unchanged = [(false, None, false), (false, None, true)];
+    let toggled = [(true, Some(true), true), (true, Some(false), false)];
+    assert_eq!(
+        [
+            arrows(branch.clone().disabled(true)),
+            arrows(branch.clone().read_only(true)),
+            arrows(branch),
+        ],
+        [unchanged, unchanged, toggled]
+    );
+}
+
+#[test]
 fn tree_with_explicit_height_keeps_children_clipped_on_expansion() {
     let mut session =
         rui::testing::mount(Size::new(240.0, 160.0), |_| expandable_tree(false).h(32.0))
