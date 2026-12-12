@@ -7,6 +7,7 @@ use crate::core::geometry::{Bounds, Point};
 use crate::core::text_editing::TextInputEvent;
 use crate::elements::Input;
 use crate::elements::element::PointerEventKind;
+use crate::renderer::Scene;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use taffy::TaffyTree;
@@ -32,12 +33,10 @@ fn scroll_view_forwards_scroll_events() {
         panic!("layout should compute: {}", err);
     }
 
+    let bounds = Bounds::from_xywh(0.0, 0.0, 100.0, 100.0);
+    scrollable.paint(&mut PaintContext::new(&mut Scene::new(), bounds, &taffy));
     let mut focused = None;
-    let mut event_cx = EventContext::new(
-        Bounds::from_xywh(0.0, 0.0, 100.0, 100.0),
-        &taffy,
-        &mut focused,
-    );
+    let mut event_cx = EventContext::new(bounds, &taffy, &mut focused);
     assert!(scrollable.handle_scroll_event(
         &mut event_cx,
         &ScrollEvent {
@@ -48,6 +47,7 @@ fn scroll_view_forwards_scroll_events() {
         },
     ));
     assert!(did_scroll.get());
+    assert_eq!(scrollable.scroll_offset(), (0.0, 24.0));
 }
 
 #[test]

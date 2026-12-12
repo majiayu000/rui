@@ -539,9 +539,11 @@ impl Element for ScrollView {
 
         let before = (self.state.offset_x, self.state.offset_y);
         self.state.scroll_by(dx, dy);
-        if (self.state.offset_x, self.state.offset_y) != before {
-            cx.request_redraw();
+        if (self.state.offset_x, self.state.offset_y) == before {
+            // Leave a wheel event at the edge for an enclosing scroll view.
+            return false;
         }
+        cx.request_redraw();
         if let Some(handler) = &self.on_scroll {
             handler(self.state.offset_x, self.state.offset_y);
         }
