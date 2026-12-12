@@ -17,16 +17,30 @@ impl ScrollView {
             Color::hex(0x000000).with_alpha(0.2)
         };
 
-        for (geometry, thumb_color) in [
-            (self.vertical_scrollbar_geometry(bounds), vertical_color),
+        for (geometry, thumb_color, vertical) in [
+            (
+                self.vertical_scrollbar_geometry(bounds),
+                vertical_color,
+                true,
+            ),
             (
                 self.horizontal_scrollbar_geometry(bounds),
                 Color::hex(0x000000).with_alpha(0.2),
+                false,
             ),
         ] {
             let Some((track, thumb)) = geometry else {
                 continue;
             };
+            // Claim only interactive tracks above the content, including in a dialog.
+            let has_travel = if vertical {
+                track.height() > thumb.height()
+            } else {
+                track.width() > thumb.width()
+            };
+            if self.can_scroll() && has_travel {
+                cx.register_hit_region(self.id.get(), track);
+            }
             cx.paint(Primitive::Quad {
                 bounds: track,
                 background: Color::hex(0x000000).with_alpha(0.05).to_rgba(),
