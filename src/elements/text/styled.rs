@@ -192,7 +192,8 @@ pub struct StyledText {
     align: TextAlign,
     max_lines: Option<usize>,
     on_link: Option<LinkHandler>,
-    pressed_link: Option<Arc<str>>,
+    // Span index distinguishes two links to the same target on rebuild.
+    pressed_link: Option<usize>,
     /// The style the spans refine, set in layout.
     inherited: TextStyle,
     /// Each span's font family, resolved in layout.
@@ -417,21 +418,38 @@ impl StyledText {
         span.refinement.color.unwrap_or(self.inherited.color)
     }
 
+    fn link_identity(&self, index: usize) -> Option<(&str, &str)> {
+        let span = self.spans.get(index)?;
+        let SpanText::Bytes(bytes) = &span.content else {
+            return None;
+        };
+        Some((span.link.as_deref()?, &self.content[bytes.clone()]))
+    }
+
+    // An interactive paragraph keeps its new handler. Only carry the press
+    // while the same span still has the same target and label.
+    pub(crate) fn reconcile_link_press(&mut self, previous: &mut Self) {
+        self.pressed_link = previous.pressed_link.take().filter(|&index| {
+            self.id == previous.id
+                && self.on_link.is_some()
+                && self.link_identity(index) == previous.link_identity(index)
+        });
+    }
+
     /// The link under `point`, in window coordinates, in a paragraph laid out
     /// at `bounds`.
-    fn link_at(&self, bounds: Bounds, point: Point) -> Option<Arc<str>> {
+    fn link_at(&self, bounds: Bounds, point: Point) -> Option<usize> {
         let lines = self.lines.borrow();
         let wrapped = lines.as_ref()?;
         let mut hit = None;
         self.for_each_piece(wrapped, bounds, |piece, x, y| {
-            let link = self.spans[piece.span].link.as_ref();
-            if let Some(link) = link
+            if self.spans[piece.span].link.is_some()
                 && point.x >= x + piece.x
                 && point.x < x + piece.x + piece.width
                 && point.y >= y + piece.top
                 && point.y < y + piece.top + piece.height
             {
-                hit = Some(Arc::clone(link));
+                hit = Some(piece.span);
             }
         });
         hit
@@ -710,8 +728,11 @@ impl Element for StyledText {
                 }
                 let pressed = self.pressed_link.take();
                 if let Some(pressed) = pressed {
-                    if !cx.is_dragging() && link.as_deref() == Some(pressed.as_ref()) {
-                        handler(&pressed);
+                    if !cx.is_dragging()
+                        && let Some(target) = link.and_then(|i| self.spans[i].link.as_deref())
+                        && self.spans[pressed].link.as_deref() == Some(target)
+                    {
+                        handler(target);
                     }
                     true
                 } else {
