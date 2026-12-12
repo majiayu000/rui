@@ -9,87 +9,47 @@ use crate::renderer::Primitive;
 
 impl ScrollView {
     pub(super) fn paint_scrollbars(&self, cx: &mut PaintContext, bounds: Bounds) {
-        let (show_x, show_y) = self.should_show_scrollbar();
+        let vertical_color = if self.state.scrollbar_dragging {
+            Color::hex(0x000000).with_alpha(0.5)
+        } else if self.state.scrollbar_hovered {
+            Color::hex(0x000000).with_alpha(0.3)
+        } else {
+            Color::hex(0x000000).with_alpha(0.2)
+        };
 
-        if show_y {
-            let (thumb_pos, thumb_size) = self.state.scrollbar_y();
-            let track_height = bounds.height() - if show_x { self.scrollbar_width } else { 0.0 };
-            let track_x = bounds.max_x() - self.scrollbar_width;
-            let track_y = bounds.y();
-
-            // Track
+        for (geometry, thumb_color) in [
+            (self.vertical_scrollbar_geometry(bounds), vertical_color),
+            (
+                self.horizontal_scrollbar_geometry(bounds),
+                Color::hex(0x000000).with_alpha(0.2),
+            ),
+        ] {
+            let Some((track, thumb)) = geometry else {
+                continue;
+            };
             cx.paint(Primitive::Quad {
-                bounds: Bounds::from_xywh(track_x, track_y, self.scrollbar_width, track_height),
+                bounds: track,
                 background: Color::hex(0x000000).with_alpha(0.05).to_rgba(),
                 border_color: crate::core::color::Rgba::TRANSPARENT,
                 border_widths: Edges::ZERO,
                 corner_radii: Corners::all(self.scrollbar_width / 2.0),
             });
-
-            // Thumb
-            let thumb_y = track_y + thumb_pos * track_height;
-            let thumb_height = thumb_size * track_height;
-            let thumb_color = if self.state.scrollbar_dragging {
-                Color::hex(0x000000).with_alpha(0.5)
-            } else if self.state.scrollbar_hovered {
-                Color::hex(0x000000).with_alpha(0.3)
-            } else {
-                Color::hex(0x000000).with_alpha(0.2)
-            };
-
             cx.paint(Primitive::Quad {
-                bounds: Bounds::from_xywh(
-                    track_x + 1.0,
-                    thumb_y,
-                    self.scrollbar_width - 2.0,
-                    thumb_height,
-                ),
+                bounds: thumb,
                 background: thumb_color.to_rgba(),
                 border_color: crate::core::color::Rgba::TRANSPARENT,
                 border_widths: Edges::ZERO,
-                corner_radii: Corners::all((self.scrollbar_width - 2.0) / 2.0),
-            });
-        }
-
-        if show_x {
-            let (thumb_pos, thumb_size) = self.state.scrollbar_x();
-            let track_width = bounds.width() - if show_y { self.scrollbar_width } else { 0.0 };
-            let track_x = bounds.x();
-            let track_y = bounds.max_y() - self.scrollbar_width;
-
-            // Track
-            cx.paint(Primitive::Quad {
-                bounds: Bounds::from_xywh(track_x, track_y, track_width, self.scrollbar_width),
-                background: Color::hex(0x000000).with_alpha(0.05).to_rgba(),
-                border_color: crate::core::color::Rgba::TRANSPARENT,
-                border_widths: Edges::ZERO,
-                corner_radii: Corners::all(self.scrollbar_width / 2.0),
-            });
-
-            // Thumb
-            let thumb_x = track_x + thumb_pos * track_width;
-            let thumb_width = thumb_size * track_width;
-            cx.paint(Primitive::Quad {
-                bounds: Bounds::from_xywh(
-                    thumb_x,
-                    track_y + 1.0,
-                    thumb_width,
-                    self.scrollbar_width - 2.0,
-                ),
-                background: Color::hex(0x000000).with_alpha(0.2).to_rgba(),
-                border_color: crate::core::color::Rgba::TRANSPARENT,
-                border_widths: Edges::ZERO,
-                corner_radii: Corners::all((self.scrollbar_width - 2.0) / 2.0),
+                corner_radii: Corners::all((self.scrollbar_width - 2.0).max(1.0) / 2.0),
             });
         }
     }
 
     pub(super) fn vertical_scrollbar_geometry(&self, bounds: Bounds) -> Option<(Bounds, Bounds)> {
         let (show_x, show_y) = self.should_show_scrollbar();
-        if !show_y || self.state.max_scroll_y() <= 0.0 {
+        if !show_y {
             return None;
         }
-        let (thumb_pos, thumb_size) = self.state.scrollbar_y();
+        let (_, thumb_size) = self.state.scrollbar_y();
         let track_height =
             (bounds.height() - if show_x { self.scrollbar_width } else { 0.0 }).max(0.0);
         if track_height <= 0.0 {
@@ -100,11 +60,11 @@ impl ScrollView {
         let track = Bounds::from_xywh(track_x, track_y, self.scrollbar_width, track_height);
         let thumb_height = (thumb_size * track_height).max(20.0_f32.min(track_height));
         let travel = (track_height - thumb_height).max(0.0);
-        let scroll_ratio = (self.state.offset_y / self.state.max_scroll_y()).clamp(0.0, 1.0);
         let thumb_y = if travel > 0.0 {
-            track_y + scroll_ratio * travel
+            let ratio = (self.state.offset_y / self.state.max_scroll_y()).clamp(0.0, 1.0);
+            track_y + ratio * travel
         } else {
-            track_y + thumb_pos * track_height
+            track_y
         };
         let thumb = Bounds::from_xywh(
             track_x + 1.0,
@@ -117,10 +77,10 @@ impl ScrollView {
 
     pub(super) fn horizontal_scrollbar_geometry(&self, bounds: Bounds) -> Option<(Bounds, Bounds)> {
         let (show_x, show_y) = self.should_show_scrollbar();
-        if !show_x || self.state.max_scroll_x() <= 0.0 {
+        if !show_x {
             return None;
         }
-        let (thumb_pos, thumb_size) = self.state.scrollbar_x();
+        let (_, thumb_size) = self.state.scrollbar_x();
         let track_width =
             (bounds.width() - if show_y { self.scrollbar_width } else { 0.0 }).max(0.0);
         if track_width <= 0.0 {
@@ -131,11 +91,11 @@ impl ScrollView {
         let track = Bounds::from_xywh(track_x, track_y, track_width, self.scrollbar_width);
         let thumb_width = (thumb_size * track_width).max(20.0_f32.min(track_width));
         let travel = (track_width - thumb_width).max(0.0);
-        let scroll_ratio = (self.state.offset_x / self.state.max_scroll_x()).clamp(0.0, 1.0);
         let thumb_x = if travel > 0.0 {
-            track_x + scroll_ratio * travel
+            let ratio = (self.state.offset_x / self.state.max_scroll_x()).clamp(0.0, 1.0);
+            track_x + ratio * travel
         } else {
-            track_x + thumb_pos * track_width
+            track_x
         };
         let thumb = Bounds::from_xywh(
             thumb_x,
@@ -159,8 +119,14 @@ impl ScrollView {
             event.button,
             None | Some(crate::core::event::MouseButton::Left)
         );
-        let v_bar = self.vertical_scrollbar_geometry(bounds);
-        let h_bar = self.horizontal_scrollbar_geometry(bounds);
+        // Always-visible bars and very short tracks can have no thumb travel.
+        // Paint them, but don't start a drag or divide by zero.
+        let v_bar = self
+            .vertical_scrollbar_geometry(bounds)
+            .filter(|(track, thumb)| track.height() > thumb.height());
+        let h_bar = self
+            .horizontal_scrollbar_geometry(bounds)
+            .filter(|(track, thumb)| track.width() > thumb.width());
 
         match event.kind {
             PointerEventKind::Move => {
@@ -170,7 +136,7 @@ impl ScrollView {
                     match self.state.drag_axis {
                         Some(state::ScrollbarDragAxis::Vertical) => {
                             if let Some((track, thumb)) = v_bar {
-                                let travel = (track.height() - thumb.height()).max(1.0);
+                                let travel = track.height() - thumb.height();
                                 let thumb_top = event.position.y - self.state.drag_grab;
                                 let ratio = ((thumb_top - track.y()) / travel).clamp(0.0, 1.0);
                                 self.state.scroll_to(
@@ -181,7 +147,7 @@ impl ScrollView {
                         }
                         Some(state::ScrollbarDragAxis::Horizontal) => {
                             if let Some((track, thumb)) = h_bar {
-                                let travel = (track.width() - thumb.width()).max(1.0);
+                                let travel = track.width() - thumb.width();
                                 let thumb_left = event.position.x - self.state.drag_grab;
                                 let ratio = ((thumb_left - track.x()) / travel).clamp(0.0, 1.0);
                                 self.state.scroll_to(
@@ -219,7 +185,7 @@ impl ScrollView {
                     let grab = if thumb.contains(event.position) {
                         event.position.y - thumb.y()
                     } else {
-                        let travel = (track.height() - thumb.height()).max(1.0);
+                        let travel = track.height() - thumb.height();
                         let target_top = event.position.y - thumb.height() * 0.5;
                         let ratio = ((target_top - track.y()) / travel).clamp(0.0, 1.0);
                         let before = self.state.offset_y;
@@ -245,7 +211,7 @@ impl ScrollView {
                     let grab = if thumb.contains(event.position) {
                         event.position.x - thumb.x()
                     } else {
-                        let travel = (track.width() - thumb.width()).max(1.0);
+                        let travel = track.width() - thumb.width();
                         let target_left = event.position.x - thumb.width() * 0.5;
                         let ratio = ((target_left - track.x()) / travel).clamp(0.0, 1.0);
                         let before = self.state.offset_x;
