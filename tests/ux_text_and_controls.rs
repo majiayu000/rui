@@ -69,6 +69,81 @@ fn textarea_inside_dialog_and_hoverable_focuses_on_click_and_shows_text_cursor()
     assert_eq!(session.focused_element(), Some(area_id));
 }
 
+fn check_selection_drag<E: rui::elements::Element>(
+    build: impl Fn(ElementId) -> E,
+    button: MouseButton,
+) {
+    let id = ElementId::named("drag-selection");
+    let mut session = mount(Size::new(320.0, 100.0), |_| build(id)).expect("mount");
+    let start = Point::new(14.0, 16.0);
+    let middle = Point::new(52.0, 16.0);
+    let end = Point::new(124.0, 16.0);
+    let selection = |tree: &rui::core::accessibility::AccessibilityTree| {
+        find_a11y_node(tree.roots(), id)
+            .and_then(|node| node.a11y_text_selection())
+            .expect("drag selection")
+    };
+
+    assert!(session.pointer_down(start));
+    session.pointer_move(middle);
+    let before = selection(&session.accessibility_tree().expect("a11y"));
+    for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+        session.dispatch_pointer_event(PointerEvent {
+            kind,
+            position: middle,
+            button: Some(button),
+        });
+    }
+
+    session.dispatch_pointer_event(PointerEvent {
+        kind: PointerEventKind::Move,
+        position: end,
+        button: Some(MouseButton::Left),
+    });
+    let after = selection(&session.accessibility_tree().expect("a11y"));
+    assert_eq!(after.start(), before.start());
+    assert!(
+        after.end() > before.end(),
+        "{button:?} interrupted the drag"
+    );
+
+    session.pointer_up(end);
+    session.pointer_move(start);
+    assert_eq!(
+        selection(&session.accessibility_tree().expect("a11y")),
+        after
+    );
+}
+
+#[test]
+fn input_selection_drag_survives_non_primary_release() {
+    check_selection_drag(
+        |id| {
+            Input::new()
+                .id(id)
+                .placeholder("Editor")
+                .value("hello world test")
+                .w(280.0)
+        },
+        MouseButton::Right,
+    );
+}
+
+#[test]
+fn text_area_selection_drag_survives_non_primary_release() {
+    check_selection_drag(
+        |id| {
+            text_area()
+                .id(id)
+                .placeholder("Editor")
+                .value("hello world test")
+                .w(280.0)
+                .h(80.0)
+        },
+        MouseButton::Middle,
+    );
+}
+
 #[test]
 fn input_pointer_drag_double_click_triple_click_and_shift_click_selection() {
     let input_id = ElementId::named("select-input");

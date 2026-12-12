@@ -138,14 +138,15 @@ impl Element for Input {
         }
 
         self.sync_focus_from_context(cx);
+        let is_primary = matches!(
+            event.button,
+            None | Some(crate::core::event::MouseButton::Left)
+        );
 
         match event.kind {
             PointerEventKind::Move => {
                 if self.pointer_selection.is_dragging() {
-                    if matches!(
-                        event.button,
-                        None | Some(crate::core::event::MouseButton::Left)
-                    ) {
+                    if is_primary {
                         cx.set_cursor(self.cursor());
                         match self
                             .extend_selection_from_shaped_point(event.position, cx.layout_bounds())
@@ -169,10 +170,6 @@ impl Element for Input {
             }
             PointerEventKind::Down => {
                 if inside {
-                    let is_primary = matches!(
-                        event.button,
-                        None | Some(crate::core::event::MouseButton::Left)
-                    );
                     if !is_primary {
                         return false;
                     }
@@ -207,6 +204,7 @@ impl Element for Input {
                     false
                 }
             }
+            PointerEventKind::Up if !is_primary => false,
             PointerEventKind::Up => {
                 let was_dragging = self.pointer_selection.is_dragging();
                 self.pointer_selection.end_drag();
