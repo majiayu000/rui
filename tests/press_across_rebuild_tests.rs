@@ -191,3 +191,74 @@ fn a_select_keeps_its_press_across_a_rebuild() {
         "the release still opens the list"
     );
 }
+
+#[test]
+fn styled_link_keeps_only_the_matching_press_across_rebuilds() {
+    use rui::core::event::{Event, FocusEvent};
+    use rui::elements::{span, styled_text};
+
+    for change in [
+        "same", "target", "removed", "label", "handler", "outside", "blur",
+    ] {
+        let hits = Rc::new(Cell::new((0, 0)));
+        let sink = hits.clone();
+        let mut build = 0;
+        let mut session = mount(WINDOW, move |_| {
+            build += 1;
+            let version = build;
+            let link = match (version, change) {
+                (2, "target") => span("Docs").link("other"),
+                (2, "removed") => span("Docs"),
+                (2, "label") => span("News").link("docs"),
+                _ => span("Docs").link("docs"),
+            };
+            // A second occurrence must not keep the first link pressed.
+            let text = styled_text([
+                link,
+                span(format!(" build {version} ")),
+                span("Copy").link("docs"),
+            ]);
+            let hits = sink.clone();
+            div().child(if version == 2 && change == "handler" {
+                text
+            } else {
+                text.on_link(move |target| {
+                    assert_eq!(target, "docs");
+                    hits.set((hits.get().0 + 1, version));
+                })
+            })
+        })
+        .expect("mount");
+        let point = session
+            .primitives()
+            .iter()
+            .find_map(|p| match p {
+                Primitive::Text {
+                    content, bounds, ..
+                } if &**content == "Docs" => Some(At::Middle.point(*bounds)),
+                _ => None,
+            })
+            .expect("link was painted");
+        assert!(session.pointer_down(point));
+        // Restore the original link after an intervening change, so the
+        // release check alone cannot conceal stale press state.
+        for _ in 0..2 {
+            session.app_context_mut().request_rebuild();
+            session.frame().expect("rebuilt");
+        }
+        assert_eq!(hits.get(), (0, 0), "no activation on rebuild");
+        if change == "blur" {
+            session.dispatch_window_event(&Event::Blur(FocusEvent { focused: false }));
+        }
+        let release = if change == "outside" {
+            Point::new(450.0, 300.0)
+        } else {
+            point
+        };
+        session.pointer_up(release);
+        let expected = if change == "same" { (1, 3) } else { (0, 0) };
+        assert_eq!(hits.get(), expected, "{change}");
+        session.pointer_up(point);
+        assert_eq!(hits.get(), expected, "second release: {change}");
+    }
+}
