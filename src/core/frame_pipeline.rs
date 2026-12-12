@@ -270,9 +270,8 @@ pub enum FrameStage {
     /// Dispatch backend-neutral events into the laid-out tree.
     ///
     /// This runs *after* [`FrameStage::Layout`], so handlers see the bounds of
-    /// the frame being drawn, and *before* [`FrameStage::Paint`], so this
-    /// frame's paint reflects layout from before dispatch. Both runners share
-    /// that position; headless simply supplies no events.
+    /// the frame being drawn. If an event changes intrinsic size, run layout
+    /// once more before [`FrameStage::Paint`], without dispatching events again.
     DispatchEvents,
     /// Paint the tree into the presenter's scene.
     Paint,
@@ -466,8 +465,13 @@ impl FramePipeline {
                     if let Some(dispatch) = dispatch_events.take() {
                         dispatch(presenter, context)?;
                     }
-                    context.record_focus(presenter.focused_element());
                     durations.dispatch_ns = started_at.elapsed().as_nanos();
+                    if presenter.layout_requested() {
+                        let started_at = Instant::now();
+                        presenter.layout(viewport_size)?;
+                        durations.layout_ns += started_at.elapsed().as_nanos();
+                    }
+                    context.record_focus(presenter.focused_element());
                 }
                 FrameStage::Paint => {
                     let started_at = Instant::now();

@@ -295,7 +295,11 @@ impl DataTree {
         }
         let state_word = if expanded { "expanded" } else { "collapsed" };
         cx.announce_accessibility_action(self.id.get(), format!("{label} {state_word}"));
-        cx.request_redraw();
+        if self.style.height.is_none() {
+            cx.request_layout();
+        } else {
+            cx.request_redraw();
+        }
         true
     }
 

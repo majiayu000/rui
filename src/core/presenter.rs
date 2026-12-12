@@ -59,6 +59,8 @@ pub struct Presenter<E = ()> {
     scene: Scene,
     /// Painting owns hit regions; layout/event changes invalidate that derived scene.
     scene_dirty: bool,
+    /// An event changed intrinsic size after this frame's layout.
+    layout_requested: bool,
     text_measurer: TextMeasureCache,
     root_bounds: Bounds,
     focused_element: Option<ElementId>,
@@ -96,6 +98,7 @@ impl<E> Presenter<E> {
             layout_nodes: LayoutNodes::new(),
             scene: Scene::new(),
             scene_dirty: true,
+            layout_requested: false,
             text_measurer: TextMeasureCache::new(),
             root_bounds,
             focused_element: None,
@@ -395,6 +398,10 @@ where
         FramePipeline::rebuild_if_needed(context, &mut self.root, build_root);
     }
 
+    pub(crate) fn layout_requested(&self) -> bool {
+        self.layout_requested
+    }
+
     /// Lays the presented tree out and stores the resulting root bounds.
     pub fn layout(&mut self, viewport_size: Size) -> Result<Bounds, FramePipelineError> {
         let root_bounds = FramePipeline::layout_root_retained_with_focus(
@@ -426,6 +433,7 @@ where
         self.scene_dirty = true;
         self.root_bounds = root_bounds;
         self.laid_out_viewport = viewport_size;
+        self.layout_requested = false;
         Ok(root_bounds)
     }
 
@@ -491,6 +499,7 @@ where
         if event_cx.focused_id() != focused_before {
             crate::core::action::sync_focus(&mut self.root, &mut event_cx);
         }
+        self.layout_requested |= event_cx.layout_requested();
         let redraw_requested = event_cx.redraw_requested();
         let announcements = event_cx.take_accessibility_announcements();
         drop(event_cx);
