@@ -146,8 +146,9 @@ impl Element for TextArea {
         } else {
             (event.delta_x, event.delta_y)
         };
-        let next_x = (self.scroll_x - dx).clamp(0.0, max_x);
-        let next_y = (self.scroll_y - dy).clamp(0.0, max_y);
+        // Match ScrollView so a wheel gesture keeps its direction at the edge.
+        let next_x = (self.scroll_x + dx).clamp(0.0, max_x);
+        let next_y = (self.scroll_y + dy).clamp(0.0, max_y);
         if (next_x - self.scroll_x).abs() > f32::EPSILON
             || (next_y - self.scroll_y).abs() > f32::EPSILON
         {
