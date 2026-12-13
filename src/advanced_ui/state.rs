@@ -203,6 +203,11 @@ impl IndexedInteractionState {
         self.pressed_index
     }
 
+    pub(super) fn retain(&mut self, keep: impl Fn(usize) -> bool) {
+        self.hovered_index = self.hovered_index.filter(|&i| keep(i));
+        self.pressed_index = self.pressed_index.filter(|&i| keep(i));
+    }
+
     pub fn clear(&mut self) {
         self.hovered_index = None;
         self.pressed_index = None;

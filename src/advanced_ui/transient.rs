@@ -21,6 +21,12 @@ pub(crate) trait PressState: Any {
         &mut InteractionState,
         Option<&mut IndexedInteractionState>,
     );
+
+    /// Indexed controls can reject a stale hover or press independently
+    /// when another item has taken the same position.
+    fn same_item(&self, _previous: &Self, _index: usize) -> bool {
+        true
+    }
 }
 
 /// Carry hover and press from `previous` to `next` when both are a `T`.
@@ -37,7 +43,10 @@ fn carry<T: PressState>(kind: TypeId, next: &mut dyn Any, previous: &mut dyn Any
         return false;
     };
     let (old_id, old_state, old_items) = previous.press_state();
-    let (old_state, old_items) = (*old_state, old_items.map(|items| *items));
+    let (old_state, mut old_items) = (*old_state, old_items.map(|items| *items));
+    if let Some(items) = &mut old_items {
+        items.retain(|index| next.same_item(previous, index));
+    }
     let (id, state, items) = next.press_state();
     let same = id.is_explicit() == old_id.is_explicit() && (!id.is_explicit() || id == old_id);
     if same && state.can_activate() {

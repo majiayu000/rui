@@ -289,6 +289,13 @@ impl crate::advanced_ui::transient::PressState for Menu {
     ) {
         (self.id, &mut self.state, Some(&mut self.indexed_state))
     }
+
+    fn same_item(&self, previous: &Self, index: usize) -> bool {
+        // Row ids are derived from the position, not from the command.
+        self.items
+            .get(index)
+            .is_some_and(|item| !item.disabled && Some(item) == previous.items.get(index))
+    }
 }
 
 impl Element for Menu {
@@ -618,7 +625,6 @@ where
 {
     Menu::new(label, items)
 }
-
 
 #[cfg(test)]
 #[path = "menu_tests.rs"]
