@@ -176,7 +176,12 @@ fn copying_a_table_joins_cells_with_tabs_and_rows_with_line_breaks() {
     })
     .expect("mount");
     let from = text_bounds(session.primitives(), "Totals");
-    session.pointer_down(Point::new(from.x() + 0.5, from.y() + 4.0));
+    // The leading T can overhang the left edge with some fonts. Start
+    // inside the root but still before the first character's midpoint.
+    let root = session.root_bounds();
+    let start = Point::new(from.x().max(root.x()) + 0.5, from.y() + 4.0);
+    assert!(root.contains(start), "table drag starts outside the root");
+    assert!(session.pointer_down(start), "table drag was not accepted");
     session.pointer_move(Point::new(475.0, 295.0));
     session.pointer_up(Point::new(475.0, 295.0));
     assert_eq!(
