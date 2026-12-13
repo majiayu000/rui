@@ -254,6 +254,135 @@ fn tree_reflows_siblings_on_keyboard_collapse_and_expansion() {
 }
 
 #[test]
+fn tree_rebuild_does_not_transfer_a_press_to_another_visible_row() {
+    for explicit in [false, true] {
+        for start_open in [false, true] {
+            let open = Cell::new(start_open);
+            let picked = Rc::new(Cell::new(None));
+            let mut session = rui::testing::mount(Size::new(240.0, 160.0), |_| {
+                let row = |value: &str| {
+                    let item = DataTreeItem::new(value, "Notes");
+                    if explicit {
+                        item.id(ElementId::named(value))
+                    } else {
+                        item
+                    }
+                };
+                let picked = Rc::clone(&picked);
+                let folder = DataTreeItem::new("folder", "Folder")
+                    .expanded(open.get())
+                    .child(row("child"));
+                let tree = data_tree([DataTreeItem::new("root", "Root")
+                    .child(folder)
+                    .child(row("sibling"))])
+                .accessibility_label("Files")
+                .row_height(32.0)
+                .on_select(move |value| picked.set(Some(value.to_owned())));
+                if explicit {
+                    tree.id(ElementId::named("tree"))
+                } else {
+                    tree
+                }
+            })
+            .expect("mount");
+
+            // The third visible row changes identity, but not its label.
+            let point = rui::Point::new(140.0, 80.0);
+            assert!(session.pointer_down(point));
+            open.set(!start_open);
+            session.app_context_mut().request_rebuild();
+            session.frame().expect("rebuild");
+            session.pointer_up(point);
+            assert_eq!(picked.take(), None);
+            session.pointer_move(point);
+            assert!(session.pointer_down(point));
+            session.pointer_up(point);
+            let expected = if start_open { "sibling" } else { "child" };
+            assert_eq!(picked.take().as_deref(), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn tree_keyboard_toggle_cancels_shifted_presses_but_keeps_earlier_rows() {
+    use rui::core::event::{KeyCode, KeyEvent, Modifiers};
+
+    for (key, expanded) in [(KeyCode::ArrowLeft, true), (KeyCode::ArrowRight, false)] {
+        for (y, expected) in [(16.0, Some("first")), (80.0, None)] {
+            let picked = Rc::new(Cell::new(None));
+            let toggled = Rc::new(Cell::new(None));
+            let mut session = rui::testing::mount(Size::new(240.0, 160.0), |_| {
+                let picked = Rc::clone(&picked);
+                let toggled = Rc::clone(&toggled);
+                data_tree([
+                    DataTreeItem::new("first", "First"),
+                    DataTreeItem::new("folder", "Folder")
+                        .expanded(expanded)
+                        .child(DataTreeItem::new("child", "Child")),
+                    DataTreeItem::new("last", "Last"),
+                ])
+                .accessibility_label("Files")
+                .row_height(32.0)
+                .selected("folder")
+                .on_toggle(move |_, open| toggled.set(Some(open)))
+                .on_select(move |value| picked.set(Some(value.to_owned())))
+            })
+            .expect("mount");
+            let point = rui::Point::new(140.0, y);
+            assert!(session.pointer_down(point));
+            assert!(session.dispatch_key_event(&KeyEvent::new(key, Modifiers::none())));
+            assert_eq!(toggled.take(), Some(!expanded));
+            session.pointer_up(point);
+            assert_eq!(picked.take().as_deref(), expected);
+            assert!(session.dispatch_key_event(&KeyEvent::new(KeyCode::End, Modifiers::none())));
+            assert_eq!(picked.take().as_deref(), Some("last"));
+        }
+    }
+}
+
+#[test]
+fn tree_rebuild_only_keeps_a_press_for_the_same_enabled_item() {
+    for change in ["sibling", "id", "value", "label", "disabled", "read_only"] {
+        let changed = Cell::new(false);
+        let picked = Rc::new(Cell::new(None));
+        let mut session = rui::testing::mount(Size::new(240.0, 128.0), |_| {
+            let edit = |kind| changed.get() && change == kind;
+            let value = if edit("value") { "new" } else { "target" };
+            let label = if edit("label") { "Changed" } else { "Notes" };
+            let id = if edit("id") { "other" } else { "target" };
+            let picked = Rc::clone(&picked);
+            data_tree([
+                DataTreeItem::new("group", "Group")
+                    .child(DataTreeItem::new("hidden", "Hidden"))
+                    .expanded(false),
+                DataTreeItem::new(value, label)
+                    .id(ElementId::named(id))
+                    .disabled(edit("disabled"))
+                    .read_only(edit("read_only")),
+                DataTreeItem::new("next", if edit("sibling") { "Edited" } else { "Next" }),
+            ])
+            .accessibility_label("Files")
+            .row_height(32.0)
+            .on_select(move |value| picked.set(Some(value.to_owned())))
+        })
+        .expect("mount");
+        let point = rui::Point::new(140.0, 48.0);
+        assert!(session.pointer_down(point));
+        for phase in [true, false] {
+            changed.set(phase);
+            session.app_context_mut().request_rebuild();
+            session.frame().expect("rebuild");
+        }
+        session.pointer_up(point);
+        assert_eq!(
+            picked.take().as_deref(),
+            (change == "sibling").then_some("target"),
+            "{change}"
+        );
+    }
+}
+
+#[test]
 fn tree_keyboard_toggle_respects_the_selected_branch_state() {
     use rui::core::event::{KeyCode, KeyEvent, Modifiers};
 
