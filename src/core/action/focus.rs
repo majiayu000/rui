@@ -120,6 +120,8 @@ fn takes_focus(role: AccessibilityRole) -> bool {
         role,
         AccessibilityRole::Button
             | AccessibilityRole::Checkbox
+            | AccessibilityRole::DataList
+            | AccessibilityRole::DataTree
             | AccessibilityRole::TextInput
             | AccessibilityRole::SegmentedControl
             | AccessibilityRole::TabList
