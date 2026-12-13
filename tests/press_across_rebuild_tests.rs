@@ -336,3 +336,90 @@ fn styled_link_keeps_only_the_matching_press_across_rebuilds() {
         assert_eq!(hits.get(), expected, "second release: {change}");
     }
 }
+
+#[test]
+fn menu_rebuild_keeps_a_press_only_for_the_same_enabled_command() {
+    for change in ["other", "value", "label", "disabled", "reorder"] {
+        let phase = Rc::new(Cell::new(0));
+        let current = phase.clone();
+        let picked = Rc::new(Cell::new(None));
+        let sink = picked.clone();
+        let mut session = mount(WINDOW, move |_| {
+            let mut rows = [
+                ui::MenuItem::new("copy", "Copy"),
+                ui::MenuItem::new("paste", "Paste"),
+            ];
+            if current.get() == 1 {
+                match change {
+                    "other" => rows[0] = ui::MenuItem::new("cut", "Cut"),
+                    "value" => rows[1] = ui::MenuItem::new("other", "Paste"),
+                    "label" => rows[1] = ui::MenuItem::new("paste", "Paste plain text"),
+                    "disabled" => rows[1] = ui::MenuItem::new("paste", "Paste").disabled(true),
+                    "reorder" => rows.swap(0, 1),
+                    _ => unreachable!(),
+                }
+            }
+            let sink = sink.clone();
+            div().child(
+                ui::menu("Actions", rows)
+                    .id(CONTROL)
+                    .on_select(move |value| sink.set(Some(value.to_owned()))),
+            )
+        })
+        .expect("mount");
+        let point = At::LastInColumn.point(bounds_of(session.scene(), CONTROL).expect("menu"));
+        assert!(session.pointer_down(point));
+        // A transient replacement must cancel the press even when the
+        // original command is restored before the release.
+        for step in 1..=2 {
+            phase.set(step);
+            session.app_context_mut().request_rebuild();
+            session.frame().expect("rebuilt");
+        }
+        session.pointer_up(point);
+        assert_eq!(
+            picked.take().as_deref(),
+            (change == "other").then_some("paste"),
+            "{change}"
+        );
+        assert!(session.pointer_down(point));
+        session.pointer_up(point);
+        assert_eq!(picked.take().as_deref(), Some("paste"));
+    }
+}
+
+#[test]
+fn menu_rebuild_does_not_activate_a_replacement_at_the_highlighted_index() {
+    use rui::core::event::{KeyCode, KeyEvent, Modifiers};
+
+    let key = |code| KeyEvent::new(code, Modifiers::none());
+    for activate in [KeyCode::Enter, KeyCode::Space] {
+        let picked = Rc::new(Cell::new(None));
+        let sink = picked.clone();
+        let replaced = Rc::new(Cell::new(false));
+        let changed = replaced.clone();
+        let mut session = mount(WINDOW, move |_| {
+            let last = if changed.get() {
+                ("cut", "Cut")
+            } else {
+                ("paste", "Paste")
+            };
+            let sink = sink.clone();
+            ui::menu("Actions", [("copy", "Copy"), last])
+                .id(CONTROL)
+                .on_select(move |value| sink.set(Some(value.to_owned())))
+        })
+        .expect("mount");
+        session.request_focus(Some(CONTROL));
+        assert!(session.dispatch_key_event(&key(KeyCode::End)));
+        session.frame().expect("highlight Paste");
+        replaced.set(true);
+        session.app_context_mut().request_rebuild();
+        session.frame().expect("replace Paste");
+        session.dispatch_key_event(&key(activate));
+        assert_eq!(picked.take(), None);
+        assert!(session.dispatch_key_event(&key(KeyCode::End)));
+        assert!(session.dispatch_key_event(&key(activate)));
+        assert_eq!(picked.take().as_deref(), Some("cut"));
+    }
+}
