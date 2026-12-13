@@ -156,6 +156,15 @@ impl Select {
         let same = self.id.is_explicit() == previous.id.is_explicit()
             && (!self.id.is_explicit() || self.id == previous.id);
         if same && self.state.can_activate() && previous.selected == self.selected {
+            if previous.menu.is_some()
+                && (self.items != previous.items || self.label != previous.label)
+            {
+                // Rows are indexed. Keep the popup open, but never transfer a
+                // press, highlight or type-ahead prefix to a different list.
+                // The next unkeyed select adopts its stable ID at layout.
+                self.menu = Some(self.build_menu(previous.id.get()));
+                return;
+            }
             self.menu = previous.menu.take();
             self.picked = Rc::clone(&previous.picked);
             self.type_ahead = std::mem::take(&mut previous.type_ahead);
@@ -170,18 +179,22 @@ impl Select {
             .unwrap_or(0)
     }
 
-    fn open(&mut self, highlight: Option<usize>, cx: &EventContext) {
-        if !self.state.can_activate() {
-            return;
-        }
+    fn build_menu(&self, parent: ElementId) -> Menu {
         let picked = Rc::clone(&self.picked);
-        let menu_id = ElementId::derived(self.id.get(), 0, TypeId::of::<Menu>());
-        let mut menu = Menu::new(self.label.clone(), self.items.clone())
+        let menu_id = ElementId::derived(parent, 0, TypeId::of::<Menu>());
+        Menu::new(self.label.clone(), self.items.clone())
             .id(menu_id)
             .selected(self.selected.clone())
             .size(self.size)
             .theme(self.theme)
-            .on_select(move |value| *picked.borrow_mut() = Some(value.to_string()));
+            .on_select(move |value| *picked.borrow_mut() = Some(value.to_string()))
+    }
+
+    fn open(&mut self, highlight: Option<usize>, cx: &EventContext) {
+        if !self.state.can_activate() {
+            return;
+        }
+        let mut menu = self.build_menu(self.id.get());
         menu.highlight(highlight, cx);
         self.menu = Some(menu);
         cx.request_redraw();
@@ -322,10 +335,7 @@ impl Select {
     fn menu_bounds(&self, taffy: &TaffyTree<ElementId>, trigger: Bounds, window: Bounds) -> Bounds {
         let gap = self.theme.control_gap() * 0.5;
         let measured = self.slot.size(taffy).unwrap_or_else(|| {
-            let height = self
-                .menu
-                .as_ref()
-                .map_or(0.0, Menu::estimated_height);
+            let height = self.menu.as_ref().map_or(0.0, Menu::estimated_height);
             Size::new(trigger.width().max(160.0), height)
         });
         let size = Size::new(measured.width.max(trigger.width()), measured.height);

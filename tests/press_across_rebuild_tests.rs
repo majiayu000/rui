@@ -193,6 +193,80 @@ fn a_select_keeps_its_press_across_a_rebuild() {
 }
 
 #[test]
+fn select_rebuild_does_not_commit_a_removed_highlight() {
+    use rui::core::event::{KeyCode, KeyEvent, Modifiers};
+
+    let key = |code| KeyEvent::new(code, Modifiers::none());
+    let picked = Rc::new(Cell::new(None));
+    let sink = picked.clone();
+    let replace = Rc::new(Cell::new(false));
+    let updated = replace.clone();
+    let mut session = mount(WINDOW, move |_| {
+        let second = if updated.get() {
+            ("c", "Cherry")
+        } else {
+            ("b", "Banana")
+        };
+        let sink = sink.clone();
+        ui::select("Fruit", [("a", "Apple"), second], "a")
+            .id(CONTROL)
+            .on_change(move |value| sink.set(Some(value.to_owned())))
+    })
+    .expect("mount");
+    session.request_focus(Some(CONTROL));
+    assert!(session.dispatch_key_event(&key(KeyCode::End)));
+    session.frame().expect("highlight Banana");
+    replace.set(true);
+    session.app_context_mut().request_rebuild();
+    session.frame().expect("replace Banana");
+
+    assert!(session.dispatch_key_event(&key(KeyCode::Enter)));
+    assert_eq!(
+        picked.take(),
+        None,
+        "neither the old nor the replacement row"
+    );
+    assert!(session.dispatch_key_event(&key(KeyCode::End)));
+    assert!(session.dispatch_key_event(&key(KeyCode::Enter)));
+    assert_eq!(picked.take().as_deref(), Some("c"));
+}
+
+#[test]
+fn select_rebuild_refreshes_disabled_rows_but_keeps_an_unchanged_press() {
+    for disable in [false, true] {
+        let hits = Rc::new(Cell::new(0));
+        let sink = hits.clone();
+        let disabled = Rc::new(Cell::new(false));
+        let updated = disabled.clone();
+        let mut session = mount(WINDOW, move |_| {
+            let banana = ui::MenuItem::new("b", "Banana").disabled(updated.get());
+            let sink = sink.clone();
+            ui::select("Fruit", [ui::MenuItem::new("a", "Apple"), banana], "a")
+                .id(CONTROL)
+                .on_change(move |_| sink.set(sink.get() + 1))
+        })
+        .expect("mount");
+        let trigger = Point::new(20.0, 18.0);
+        assert!(session.pointer_down(trigger));
+        assert!(session.pointer_up(trigger));
+        session.frame().expect("open list");
+        let second = Point::new(20.0, 100.0);
+        assert!(session.pointer_down(second));
+        disabled.set(disable);
+        session.app_context_mut().request_rebuild();
+        session.frame().expect("rebuild while pressed");
+        let tree = session.accessibility_tree().expect("tree");
+        let menu = &tree.find(CONTROL).expect("select").a11y_children()[0];
+        let row = &menu.a11y_children()[1];
+        assert_eq!(row.a11y_label(), Some("Banana"));
+        assert_eq!(row.a11y_enabled(), !disable);
+        assert_eq!(row.a11y_actions().is_empty(), disable);
+        session.pointer_up(second);
+        assert_eq!(hits.get(), u32::from(!disable));
+    }
+}
+
+#[test]
 fn styled_link_keeps_only_the_matching_press_across_rebuilds() {
     use rui::core::event::{Event, FocusEvent};
     use rui::elements::{span, styled_text};
