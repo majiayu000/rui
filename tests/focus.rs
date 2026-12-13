@@ -502,3 +502,85 @@ fn a_tooltip_is_as_wide_as_its_measured_text() {
     );
     assert!(measured > content.chars().count() as f32 * font_size * 0.58);
 }
+
+#[test]
+fn tab_reaches_each_data_control_once_and_arrows_move_between_its_rows() {
+    use rui::advanced_ui::{DataList, DataTree, DataTreeItem};
+
+    let list = ElementId::named("tasks");
+    let tree = ElementId::named("files");
+    let mut session = mount_or_panic(move |_| {
+        div()
+            .flex_col()
+            .child(Button::new("Start").id(NAME))
+            .child(
+                DataList::new([("open", "Open"), ("done", "Done")])
+                    .id(list)
+                    .accessibility_label("Tasks")
+                    .selected("open"),
+            )
+            .child(
+                DataTree::new([
+                    DataTreeItem::new("root", "Root").child(DataTreeItem::new("leaf", "Leaf"))
+                ])
+                .id(tree)
+                .accessibility_label("Files")
+                .selected("root"),
+            )
+            .child(Button::new("Save").id(SAVE))
+    });
+
+    assert!(session.dispatch_key_event(&tab(false)));
+    assert_eq!(session.focused_element(), Some(NAME));
+    for (id, selected) in [(list, "done"), (tree, "leaf")] {
+        assert!(session.dispatch_key_event(&tab(false)));
+        assert_eq!(session.focused_element(), Some(id));
+        assert!(session.dispatch_key_event(&KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())));
+        assert_eq!(session.focused_element(), Some(id));
+        assert_eq!(value_of(&session, id), selected);
+    }
+    for (shift, id) in [(false, SAVE), (true, tree), (true, list), (true, NAME)] {
+        assert!(session.dispatch_key_event(&tab(shift)));
+        assert_eq!(session.focused_element(), Some(id));
+    }
+}
+
+#[test]
+fn tab_skips_disabled_data_controls_and_stays_inside_the_dialog() {
+    use rui::advanced_ui::{DataList, DataTree, DataTreeItem};
+
+    let list = ElementId::named("available");
+    let tree = ElementId::named("folders");
+    let mut session = mount_or_panic(move |_| {
+        let controls = div()
+            .flex_col()
+            .child(
+                DataList::new([("task", "Task")])
+                    .id(list)
+                    .accessibility_label("Tasks"),
+            )
+            .child(
+                DataTree::new([DataTreeItem::new("blocked", "Blocked")])
+                    .accessibility_label("Locked tree")
+                    .disabled(true),
+            )
+            .child(
+                DataList::new([("locked", "Locked")])
+                    .accessibility_label("Locked list")
+                    .disabled(true),
+            )
+            .child(
+                DataTree::new([DataTreeItem::new("root", "Root")])
+                    .id(tree)
+                    .accessibility_label("Files"),
+            );
+        div()
+            .child(Button::new("Behind").id(SAVE))
+            .child(dialog("Choose", controls).open(true))
+    });
+    assert_eq!(session.focused_element(), Some(list));
+    for (shift, id) in [(false, tree), (false, list), (true, tree)] {
+        assert!(session.dispatch_key_event(&tab(shift)));
+        assert_eq!(session.focused_element(), Some(id));
+    }
+}
