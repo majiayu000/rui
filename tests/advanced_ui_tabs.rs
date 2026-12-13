@@ -375,3 +375,107 @@ fn advanced_ui_tabs_route_activate_to_the_focused_tab() {
     assert!(outcome.is_handled());
     assert_eq!(&*changes.borrow(), &["logs".to_string()]);
 }
+
+#[test]
+fn tabs_do_not_open_a_replacement_panel_on_release() {
+    let changed = Cell::new(false);
+    let picked = Rc::new(Cell::new(None));
+    let mut session = mount(Size::new(240.0, 140.0), |_| {
+        let key = if changed.get() { "new" } else { "old" };
+        let picked = Rc::clone(&picked);
+        Tabs::new([("home", "Home"), (key, "Logs")], "home")
+            .id("sections")
+            .accessibility_label("Sections")
+            .panel(TabPanel::new("home", text("Summary")))
+            .panel(TabPanel::new(key, text("Build logs")))
+            .on_change(move |value| picked.set(Some(value.to_owned())))
+    })
+    .expect("mount");
+    let point = Point::new(110.0, 10.0);
+    assert!(session.pointer_down(point));
+    changed.set(true);
+    session.app_context_mut().request_rebuild();
+    session.frame().expect("rebuild");
+    session.pointer_up(point);
+    assert_eq!(picked.take(), None);
+    session.frame().expect("after release");
+    assert!(tab_texts(session.primitives()).contains(&"Summary"));
+
+    assert!(session.pointer_down(point));
+    assert!(session.pointer_up(point));
+    assert_eq!(picked.take().as_deref(), Some("new"));
+    session.frame().expect("after fresh click");
+    assert!(tab_texts(session.primitives()).contains(&"Build logs"));
+}
+
+#[test]
+fn tab_list_keeps_only_an_uninterrupted_press_on_the_same_tab() {
+    for change in ["sibling", "label", "id", "disabled", "removed", "reorder"] {
+        let phase = Cell::new(0);
+        let picked = Rc::new(Cell::new(None));
+        let mut session = mount(Size::new(320.0, 80.0), |_| {
+            let build = phase.get();
+            let mut tabs = vec![
+                Tab::new("home", "Home"),
+                Tab::new("logs", "Logs").id("target"),
+                Tab::new("help", "Help"),
+            ];
+            if build == 1 {
+                match change {
+                    "sibling" => tabs[0] = Tab::new("home", "Main"),
+                    "label" => tabs[1] = Tab::new("logs", "Output").id("target"),
+                    "id" => tabs[1] = Tab::new("logs", "Logs").id("other"),
+                    "disabled" => tabs[1] = Tab::new("logs", "Logs").id("target").disabled(true),
+                    "removed" => tabs.truncate(1),
+                    "reorder" => tabs.swap(1, 2),
+                    _ => unreachable!(),
+                }
+            }
+            let picked = Rc::clone(&picked);
+            TabList::new(tabs, "home")
+                .id("sections")
+                .accessibility_label("Sections")
+                .on_change(move |value| picked.set(Some((build, value.to_owned()))))
+        })
+        .expect("mount");
+        let point = Point::new(session.root_bounds().width() / 2.0, 10.0);
+        assert!(session.pointer_down(point));
+        // Restoring the original tab before release must not revive the press.
+        for step in 1..=2 {
+            phase.set(step);
+            session.app_context_mut().request_rebuild();
+            session.frame().expect("rebuild");
+        }
+        session.pointer_up(point);
+        assert_eq!(
+            picked.take(),
+            (change == "sibling").then(|| (2, "logs".to_owned())),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn tab_list_filters_hover_and_press_independently() {
+    let viewport = Size::new(320.0, 80.0);
+    let mut presenter =
+        rui::Presenter::with_root(viewport, TabList::new([("a", "A"), ("b", "B")], "a"));
+    let bounds = presenter.layout(viewport).expect("layout");
+    presenter.paint();
+    presenter.dispatch_pointer_event(&pointer(PointerEventKind::Down, bounds.width() * 0.75));
+    presenter.dispatch_pointer_event(&pointer(PointerEventKind::Move, bounds.width() * 0.25));
+    assert_eq!(presenter.root().hovered_index(), Some(0));
+    assert_eq!(presenter.root().pressed_index(), Some(1));
+
+    let mut app = rui::AppContext::new();
+    app.request_rebuild();
+    presenter
+        .build_frame(
+            &mut app,
+            &mut |_| TabList::new([("c", "C"), ("b", "B")], "c"),
+            viewport,
+        )
+        .expect("rebuild");
+    assert_eq!(presenter.root().hovered_index(), None);
+    assert_eq!(presenter.root().pressed_index(), Some(1));
+}
