@@ -584,3 +584,116 @@ fn tab_skips_disabled_data_controls_and_stays_inside_the_dialog() {
         assert_eq!(session.focused_element(), Some(id));
     }
 }
+
+#[test]
+fn removing_a_lower_dialog_preserves_the_survivors_opener_chain() {
+    let controls = [ElementId(9_510), ElementId(9_511), ElementId(9_512)];
+    for disable_opener in [false, true] {
+        let open = Cell::new([false; 3]);
+        let disabled = Cell::new(false);
+        let mut session = mount_or_panic(|_| {
+            let mut page = div().child(Button::new("Open").id(NAME).disabled(disabled.get()));
+            for (index, id) in controls.iter().enumerate() {
+                page = page.child(
+                    dialog("Confirm", Button::new("Continue").id(*id))
+                        .id(ElementId::key(&("modal", index)))
+                        .open(open.get()[index]),
+                );
+            }
+            page
+        });
+
+        assert!(session.dispatch_key_event(&tab(false)));
+        assert_eq!(session.focused_element(), Some(NAME));
+        for (state, focus) in [
+            ([true, false, false], controls[0]),
+            ([true, true, false], controls[1]),
+            ([true, true, true], controls[2]),
+            // Remove the middle dialog, then close the top one.
+            ([true, false, true], controls[2]),
+            ([true, false, false], controls[0]),
+        ] {
+            open.set(state);
+            rebuild(&mut session);
+            assert_eq!(session.focused_element(), Some(focus));
+        }
+
+        // Remove two consecutive dialogs underneath the surviving top one.
+        for state in [
+            [true, true, false],
+            [true, true, true],
+            [false, false, true],
+        ] {
+            open.set(state);
+            rebuild(&mut session);
+        }
+        assert_eq!(session.focused_element(), Some(controls[2]));
+        disabled.set(disable_opener);
+        open.set([false; 3]);
+        rebuild(&mut session);
+        assert_eq!(session.focused_element(), (!disable_opener).then_some(NAME));
+    }
+}
+
+#[test]
+fn replacing_a_dialog_or_opening_two_together_keeps_the_return_chain() {
+    for (initial, second, expected) in [
+        // Replace the lower dialog with the upper one in a single frame.
+        ([true, false], [false, true], SAVE),
+        // Keep the opener even when the replacement selects its last button.
+        ([true, false], [false, true], LOCKED),
+        // Both open at once; the lower one needs a target on return.
+        ([true, true], [true, false], EMAIL),
+        // Inserting a lower dialog must not reset the active upper control.
+        ([false, true], [true, true], LOCKED),
+    ] {
+        let open = Cell::new([false; 2]);
+        let mut session = mount_or_panic(|_| {
+            let [lower, upper] = open.get();
+            div()
+                .child(Button::new("Open").id(NAME))
+                .child(
+                    dialog("Lower", Button::new("Continue").id(EMAIL))
+                        .id(ElementId(9_520))
+                        .open(lower),
+                )
+                .child(
+                    dialog(
+                        "Upper",
+                        div()
+                            .child(Button::new("First").id(SAVE))
+                            .child(Button::new("Last").id(LOCKED)),
+                    )
+                    .id(ElementId(9_521))
+                    .open(upper),
+                )
+        });
+        assert!(session.dispatch_key_event(&tab(false)));
+        open.set(initial);
+        rebuild(&mut session);
+        if initial == [false, true] {
+            assert!(session.dispatch_key_event(&tab(false)));
+            assert_eq!(session.focused_element(), Some(LOCKED));
+        }
+        open.set(second);
+        if second == [false, true] && expected == LOCKED {
+            session.request_focus(Some(LOCKED));
+        }
+        rebuild(&mut session);
+        assert_eq!(session.focused_element(), Some(expected));
+        if second == [true, true] {
+            open.set([true, false]);
+            rebuild(&mut session);
+            assert_eq!(session.focused_element(), Some(EMAIL));
+        }
+        open.set([false, false]);
+        rebuild(&mut session);
+        assert_eq!(session.focused_element(), Some(NAME));
+
+        // Opening both layers must preserve an explicit upper target.
+        open.set([true, true]);
+        session.request_focus(Some(LOCKED));
+        rebuild(&mut session);
+        assert_eq!(session.focused_element(), Some(LOCKED));
+    }
+}
