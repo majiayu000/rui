@@ -94,9 +94,15 @@ const PARAGRAPH: &str = "The quick brown fox jumps over the lazy dog and keeps r
 
 #[test]
 fn a_drag_selects_across_wrapped_lines_and_copies_it() {
-    let mut session = mount(Size::new(400.0, 300.0), |_| {
+    for width in [120.0, 160.0, 180.0] {
+        check_wrapped_drag(width);
+    }
+}
+
+fn check_wrapped_drag(width: f32) {
+    let mut session = mount(Size::new(400.0, 300.0), move |_| {
         div()
-            .w(160.0)
+            .w(width)
             .p(10.0)
             .child(selection_scope(text(PARAGRAPH).wrap()))
     })
@@ -106,24 +112,34 @@ fn a_drag_selects_across_wrapped_lines_and_copies_it() {
     // The start of the line "lazy" is drawn on.
     let to = left_of(&session, "lazy");
     assert!(to.y > from.y, "the paragraph wraps");
-    let line = session
+
+    // Font metrics affect the line breaks. Record the text rows before
+    // dragging: the row containing "lazy" must not be highlighted.
+    let rows: Vec<_> = session
         .primitives()
         .iter()
-        .find_map(|primitive| match primitive {
-            Primitive::Text { content, .. } if content.contains("lazy") => {
-                Some(content.to_string())
-            }
+        .filter_map(|primitive| match primitive {
+            Primitive::Text {
+                content, bounds, ..
+            } => Some((content.clone(), *bounds)),
             _ => None,
         })
+        .collect();
+    let stop = rows
+        .iter()
+        .position(|(text, _)| text.contains("lazy"))
         .expect("the line is drawn");
-    let before_line = &PARAGRAPH[..PARAGRAPH.find(&line).expect("a line of the paragraph")];
+    let line = rows[stop].0.as_str();
+    let before_line = &PARAGRAPH[..PARAGRAPH.find(line).expect("a line of the paragraph")];
     drag(&mut session, from, to);
     assert_eq!(copy(&mut session).as_deref(), Some(before_line));
-    assert_eq!(selection_quads(session.primitives()).len(), 1);
+    let prefix = selection_quads(session.primitives());
+    assert_eq!(prefix.len(), stop, "one highlight per preceding row");
 
     // Dragging back above the start selects backwards from the press.
     drag(&mut session, to, Point::new(from.x, from.y - 40.0));
     assert_eq!(copy(&mut session).as_deref(), Some(before_line));
+    assert_eq!(selection_quads(session.primitives()), prefix);
 
     // Past the end of the last line selects to the end.
     drag(&mut session, from, Point::new(390.0, 290.0));
@@ -131,6 +147,18 @@ fn a_drag_selects_across_wrapped_lines_and_copies_it() {
     let lines = selection_quads(session.primitives());
     assert!(lines.len() >= 3, "one highlight per line: {lines:?}");
     assert!(lines.windows(2).all(|pair| pair[1].y() > pair[0].y()));
+    assert_eq!(lines.len(), rows.len());
+    // Text bounds span the wrapping width. Compare horizontal extents to
+    // the full selection and vertical placement to the original text.
+    assert_eq!(prefix, lines[..stop], "the prefix covers complete rows");
+    for (quad, (_, row)) in lines.iter().zip(rows) {
+        assert!(
+            quad.intersection(&row).is_some()
+                && (quad.y() - row.y()).abs() < 0.01
+                && (quad.height() - row.height()).abs() < 0.01,
+            "highlight {quad:?} should align with text row {row:?}"
+        );
+    }
 }
 
 #[test]
