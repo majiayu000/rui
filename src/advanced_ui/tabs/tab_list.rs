@@ -252,6 +252,18 @@ impl crate::advanced_ui::transient::PressState for TabList {
     ) {
         (self.id, &mut self.state, Some(&mut self.indexed_state))
     }
+
+    fn same_item(&self, previous: &Self, index: usize) -> bool {
+        let (Some(tab), Some(old)) = (self.tabs.get(index), previous.tabs.get(index)) else {
+            return false;
+        };
+        // Automatic ids are assigned during layout, after reconciliation.
+        let explicit_id = |id: StableId| id.is_explicit().then_some(id);
+        !tab.disabled
+            && tab.value == old.value
+            && tab.label == old.label
+            && explicit_id(tab.id) == explicit_id(old.id)
+    }
 }
 
 impl Element for TabList {
