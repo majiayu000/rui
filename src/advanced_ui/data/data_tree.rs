@@ -271,7 +271,13 @@ impl DataTree {
         self
     }
 
-    fn set_item_expanded(&mut self, value: &str, expanded: bool, cx: &EventContext) -> bool {
+    fn set_item_expanded(
+        &mut self,
+        row: usize,
+        value: &str,
+        expanded: bool,
+        cx: &EventContext,
+    ) -> bool {
         fn toggle_in(items: &mut [DataTreeItem], value: &str, expanded: bool) -> Option<String> {
             for item in items {
                 if item.value == value {
@@ -290,6 +296,11 @@ impl DataTree {
         let Some(label) = toggle_in(&mut self.roots, value, expanded) else {
             return false;
         };
+        // Keyboard disclosure also mutates the tree in place, without a rebuild.
+        // Rows below the branch shift, and a pending click must not undo the toggle.
+        let pressed = self.indexed_state.pressed_index();
+        self.indexed_state
+            .retain(|i| i < row || (i == row && pressed != Some(row)));
         if let Some(handler) = &self.on_toggle {
             handler(value, expanded);
         }
@@ -321,18 +332,39 @@ impl DataTree {
         visible
     }
 
+    // Hit testing and transient-state reconciliation need only one visible row.
+    fn visible_item_at(&self, mut index: usize) -> Option<VisibleTreeItem<'_>> {
+        fn find<'a>(
+            items: &'a [DataTreeItem],
+            depth: usize,
+            index: &mut usize,
+        ) -> Option<VisibleTreeItem<'a>> {
+            for item in items {
+                if *index == 0 {
+                    return Some(VisibleTreeItem { item, depth });
+                }
+                *index -= 1;
+                if item.expanded
+                    && let Some(row) = find(&item.children, depth + 1, index)
+                {
+                    return Some(row);
+                }
+            }
+            None
+        }
+        find(&self.roots, 0, &mut index)
+    }
+
     fn index_at(&self, position: Point, bounds: crate::core::geometry::Bounds) -> Option<usize> {
         index_at_row(bounds, position, self.row_height, self.visible_item_count())
     }
 
     fn interactive_index(&self, index: Option<usize>) -> Option<usize> {
-        let visible = self.visible_items();
         index.filter(|&index| {
             self.state.can_activate()
-                && visible
-                    .get(index)
-                    .map(|visible| visible.item.can_activate())
-                    .unwrap_or(false)
+                && self
+                    .visible_item_at(index)
+                    .is_some_and(|row| row.item.can_activate())
         })
     }
 
@@ -369,6 +401,24 @@ impl crate::advanced_ui::transient::PressState for DataTree {
         Option<&mut crate::advanced_ui::state::IndexedInteractionState>,
     ) {
         (self.id, &mut self.state, Some(&mut self.indexed_state))
+    }
+
+    fn same_item(&self, previous: &Self, index: usize) -> bool {
+        let (Some(new), Some(old)) = (self.visible_item_at(index), previous.visible_item_at(index))
+        else {
+            return false;
+        };
+        // Values are unique across the whole tree. Automatic ids are assigned
+        // during layout, so only app-provided ids can be compared here.
+        let explicit_id = |id: StableId| id.is_explicit().then_some(id);
+        let (item, prior) = (new.item, old.item);
+        new.depth == old.depth
+            && item.can_activate()
+            && item.value == prior.value
+            && item.label == prior.label
+            && explicit_id(item.id) == explicit_id(prior.id)
+            && item.children.is_empty() == prior.children.is_empty()
+            && (item.children.is_empty() || item.expanded == prior.expanded)
     }
 }
 
@@ -502,8 +552,7 @@ impl Element for DataTree {
                 }
                 let row_idx = release.released_index.expect("selected tree index");
                 let (id, value, has_children, expanded, depth) = {
-                    let visible = self.visible_items();
-                    let row = &visible[row_idx];
+                    let row = self.visible_item_at(row_idx).expect("released visible row");
                     (
                         row.item.id.get(),
                         row.item.value.clone(),
@@ -518,7 +567,7 @@ impl Element for DataTree {
                     + depth as f32 * self.indent_width
                     + 20.0;
                 if has_children && event.position.x <= marker_right {
-                    self.set_item_expanded(&value, !expanded, cx);
+                    self.set_item_expanded(row_idx, &value, !expanded, cx);
                 }
                 self.select_item_id(id, cx).is_handled()
             }
@@ -621,7 +670,10 @@ impl Element for DataTree {
             ActionId::Standard(StandardAction::MoveRight) => {
                 if let Some(idx) = current {
                     let (_, ref val, has_children, expanded, active) = visible_info[idx];
-                    if active && has_children && !expanded && self.set_item_expanded(val, true, cx)
+                    if active
+                        && has_children
+                        && !expanded
+                        && self.set_item_expanded(idx, val, true, cx)
                     {
                         return ActionOutcome::handled("advanced_ui.data_tree");
                     }
@@ -631,7 +683,10 @@ impl Element for DataTree {
             ActionId::Standard(StandardAction::MoveLeft) => {
                 if let Some(idx) = current {
                     let (_, ref val, has_children, expanded, active) = visible_info[idx];
-                    if active && has_children && expanded && self.set_item_expanded(val, false, cx)
+                    if active
+                        && has_children
+                        && expanded
+                        && self.set_item_expanded(idx, val, false, cx)
                     {
                         return ActionOutcome::handled("advanced_ui.data_tree");
                     }
