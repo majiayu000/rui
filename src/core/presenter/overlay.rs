@@ -80,38 +80,65 @@ where
             closed_modals.push(modal);
             opener = Some(had_focus);
         }
-        // Drop any non-top modal that also closed.
-        self.modal_openers.retain(|(modal, _)| {
-            let keep = modals.contains(modal);
-            if !keep {
+        // A modal removed from below the top cannot restore focus yet. Pass
+        // its opener to the next surviving modal, keeping the earliest opener
+        // (including an explicit lack of focus) across consecutive removals.
+        let mut inherited_opener = None;
+        self.modal_openers.retain_mut(|(modal, had_focus)| {
+            if !modals.contains(modal) {
                 closed_modals.push(*modal);
+                inherited_opener.get_or_insert(*had_focus);
+                return false;
             }
-            keep
+            if let Some(inherited) = inherited_opener.take() {
+                *had_focus = inherited;
+            }
+            true
         });
-        let remaining_modal = modals.last().copied();
+        // A replacement has not taken focus yet. Restore the opener in
+        // the surviving modal scope, not inside the newly opening dialog.
+        let remaining_modal = self.modal_openers.last().map(|&(modal, _)| modal);
         if let Some(opener) = opener
             && next.is_none_or(|focused| {
-                !self.root.contains_id(focused) || closed_modals.contains(&focused)
+                !self.root.contains_id(focused)
+                    || closed_modals.contains(&focused)
+                    // An explicit target inside a replacement is its new focus,
+                    // not the old page control to remember for the return.
+                    || modals.iter().any(|&modal| {
+                        !self.modal_openers.iter().any(|&(open, _)| open == modal)
+                            && scope_contains(&self.root, modal, focused)
+                    })
             })
         {
             next = opener.filter(|opener| can_refocus(&self.root, *opener, remaining_modal));
         }
 
-        // A modal that opened takes focus, unless it already has it.
-        let mut opened = false;
-        for modal in &modals {
-            if !self.modal_openers.iter().any(|(open, _)| open == modal) {
-                self.modal_openers.push((*modal, next));
-                opened = true;
+        // Each new layer gets a focus target, even when a higher one opens
+        // in the same frame. Under a surviving dialog, update its return
+        // target instead of taking focus out of that dialog.
+        for (index, &modal) in modals.iter().enumerate() {
+            if self.modal_openers.iter().any(|&(open, _)| open == modal) {
+                continue;
             }
-        }
-        if opened
-            && let Some(&top) = modals.last()
-            && next.is_none_or(|focused| !scope_contains(&self.root, top, focused))
-        {
-            let first =
-                focus_order(&self.root, next, Some(top)).and_then(|order| order.first().copied());
-            next = Some(first.unwrap_or(top));
+            let index = index.min(self.modal_openers.len());
+            let target = self
+                .modal_openers
+                .get_mut(index)
+                .map(|(_, opener)| opener)
+                .unwrap_or(&mut next);
+            let opener = *target;
+            // Keep an explicit focus request for a later layer; the lower
+            // layers' temporary targets must never overwrite that request.
+            let requested = self
+                .focused_element
+                .filter(|&id| scope_contains(&self.root, modal, id));
+            *target = requested
+                .or_else(|| {
+                    focus_order(&self.root, opener, Some(modal))
+                        .and_then(|order| order.first().copied())
+                })
+                .or(Some(modal));
+            self.modal_openers.insert(index, (modal, opener));
         }
 
         if next == self.focused_element {
