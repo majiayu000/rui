@@ -240,7 +240,7 @@ fn scroll_to_first_line() -> ScrollEvent {
     ScrollEvent {
         position: Point::new(20.0, 20.0),
         delta_x: 0.0,
-        delta_y: 60.0,
+        delta_y: -60.0,
         modifiers: Modifiers::none(),
     }
 }
@@ -387,4 +387,77 @@ fn text_area_pointer_hit_testing_uses_multiline_shaped_geometry() {
 
     assert!(area.handle_pointer_event(&mut cx, &event));
     assert_eq!(area.cursor_position(), 1);
+}
+
+#[test]
+fn text_area_wheel_keeps_its_direction_when_the_parent_takes_over() {
+    use rui::elements::scroll_view;
+    use std::cell::Cell;
+
+    let outer = std::rc::Rc::new(Cell::new(0.0));
+    let mut session = rui::testing::mount(Size::new(120.0, 50.0), |_| {
+        let offset = std::rc::Rc::clone(&outer);
+        scroll_view()
+            .w(120.0)
+            .h(50.0)
+            .on_scroll(move |_, y| offset.set(y))
+            .child(
+                TextArea::new()
+                    .w(120.0)
+                    .h(90.0)
+                    .read_only(true)
+                    .accessibility_label("Notes")
+                    .value("one\ntwo\nthree\nfour\nfive\nsix\nseven\neight"),
+            )
+    })
+    .expect("mount");
+    let bottom = first_line_origin(session.scene()).y;
+    let mut wheel = |delta_y| {
+        let handled = session.dispatch_scroll_event(&ScrollEvent {
+            delta_y,
+            ..scroll_to_first_line()
+        });
+        (handled, first_line_origin(session.scene()).y, outer.get())
+    };
+
+    // Move the inner content away from the caret, then back to its last line.
+    assert_eq!(wheel(-8.0), (true, bottom + 8.0, 0.0));
+    assert_eq!(wheel(8.0), (true, bottom, 0.0));
+    // The next identical event moves the outer view in the same direction.
+    assert_eq!(wheel(8.0), (true, bottom - 8.0, 8.0));
+    assert_eq!(wheel(-8.0), (true, bottom, 8.0));
+    let (handled, top, offset) = wheel(-2000.0);
+    assert!(handled && top > bottom && offset == 8.0);
+    assert_eq!(wheel(-8.0), (true, top + 8.0, 0.0));
+    assert_eq!(wheel(-8.0), (false, top + 8.0, 0.0));
+}
+
+#[test]
+fn text_area_horizontal_and_shift_wheel_move_in_the_same_direction() {
+    for shift in [false, true] {
+        let mut session = rui::testing::mount(Size::new(100.0, 50.0), |_| {
+            TextArea::new()
+                .w(100.0)
+                .h(50.0)
+                .accessibility_label("Notes")
+                .value("A line much longer than the width of the text area")
+        })
+        .expect("mount");
+        let end = first_line_origin(session.scene());
+        for (delta, x) in [(-8.0, end.x + 8.0), (8.0, end.x)] {
+            assert!(session.dispatch_scroll_event(&ScrollEvent {
+                position: Point::new(20.0, 20.0),
+                delta_x: if shift { 0.0 } else { delta },
+                delta_y: if shift { delta } else { 0.0 },
+                modifiers: if shift {
+                    Modifiers::shift()
+                } else {
+                    Modifiers::none()
+                },
+            }));
+            let origin = first_line_origin(session.scene());
+            assert!((origin.x - x).abs() < 0.001);
+            assert_eq!(origin.y, end.y);
+        }
+    }
 }
