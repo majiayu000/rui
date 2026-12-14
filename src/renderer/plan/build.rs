@@ -503,11 +503,18 @@ impl<T: Clone> FramePlanner<T> {
         upload: &impl TextureUpload<Texture = T>,
     ) -> Result<(), RendererError> {
         if let ImageSource::Texture(id) = source {
-            let texture = self
-                .textures
-                .get(*id)
-                .ok_or_else(|| RendererResourceError::missing(RendererResourceKind::Texture, *id))?
-                .clone();
+            let Some(texture) = self.textures.get(*id).cloned() else {
+                log::warn!("missing external texture {id}; rendering broken-image fallback");
+                self.push_broken_image_fallback(
+                    frame,
+                    *bounds,
+                    corner_radii,
+                    opacity,
+                    clip,
+                    scale_factor,
+                );
+                return Ok(());
+            };
             let instance = GpuImage::new(*bounds, corner_radii, [1.0, 1.0, 1.0, 1.0], opacity);
             let rect = bounds_rect(instance.bounds);
             frame.images.push(ImageDraw {
@@ -520,7 +527,22 @@ impl<T: Clone> FramePlanner<T> {
             return Ok(());
         }
 
-        let entry = self.image_cache.resolve(source)?;
+        let entry = match self.image_cache.resolve(source) {
+            Ok(entry) => entry,
+            Err(err) if err.is_pressure() => return Err(err.into()),
+            Err(err) => {
+                log::warn!("failed to resolve image source ({err}); rendering broken-image fallback");
+                self.push_broken_image_fallback(
+                    frame,
+                    *bounds,
+                    corner_radii,
+                    opacity,
+                    clip,
+                    scale_factor,
+                );
+                return Ok(());
+            }
+        };
 
         let texture =
             self.textures
@@ -550,6 +572,26 @@ impl<T: Clone> FramePlanner<T> {
         let kind = ItemKind::Image((frame.images.len() - 1) as u32);
         frame.push_item(kind, image_clip, rect, scale_factor);
         Ok(())
+    }
+
+    fn push_broken_image_fallback(
+        &self,
+        frame: &mut FrameData<T>,
+        bounds: Bounds,
+        corner_radii: crate::core::style::Corners,
+        opacity: f32,
+        clip: u32,
+        scale_factor: f32,
+    ) {
+        let alpha = opacity.clamp(0.0, 1.0);
+        let quad = GpuQuad::solid(
+            bounds,
+            crate::core::color::Rgba::new(0.996, 0.886, 0.886, alpha),
+            crate::core::color::Rgba::new(0.725, 0.110, 0.110, alpha),
+            crate::core::geometry::Edges::all(1.0),
+            corner_radii,
+        );
+        frame.push_quad(quad, clip, scale_factor);
     }
 
     #[allow(clippy::too_many_arguments)]

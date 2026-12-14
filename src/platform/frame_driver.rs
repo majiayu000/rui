@@ -154,6 +154,10 @@ where
     if !should_forward_key_event_to_tree(is_down) {
         return (false, false);
     }
+    if event.key == crate::core::event::KeyCode::Escape && presenter.is_dragging() {
+        let dispatch = presenter.cancel_drag();
+        return (true, dispatch.redraw_requested);
+    }
     presenter.with_event_context(|root, event_cx| route_key_event(root, context, event_cx, event))
 }
 

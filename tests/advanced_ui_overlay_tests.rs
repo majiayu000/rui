@@ -51,12 +51,10 @@ fn popover_and_dialog_forward_scroll_to_open_content() {
     .open(true);
     let viewport = Size::new(220.0, 160.0);
     let taffy = layout_root(&mut popover, viewport);
+    let bounds = Bounds::from_xywh(0.0, 0.0, viewport.width, viewport.height);
+    popover.paint(&mut PaintContext::new(&mut Scene::new(), bounds, &taffy));
     let mut focused = None;
-    let mut cx = overlay_event_context(
-        &taffy,
-        &mut focused,
-        Bounds::from_xywh(0.0, 0.0, viewport.width, viewport.height),
-    );
+    let mut cx = overlay_event_context(&taffy, &mut focused, bounds);
     assert!(popover.handle_scroll_event(
         &mut cx,
         &ScrollEvent {
@@ -78,12 +76,9 @@ fn popover_and_dialog_forward_scroll_to_open_content() {
             .on_scroll(move |_, _| dialog_scrolled_ref.set(true)),
     );
     let taffy = layout_root(&mut dialog, viewport);
+    dialog.paint(&mut PaintContext::new(&mut Scene::new(), bounds, &taffy));
     let mut focused = None;
-    let mut cx = overlay_event_context(
-        &taffy,
-        &mut focused,
-        Bounds::from_xywh(0.0, 0.0, viewport.width, viewport.height),
-    );
+    let mut cx = overlay_event_context(&taffy, &mut focused, bounds);
     assert!(dialog.handle_scroll_event(
         &mut cx,
         &ScrollEvent {

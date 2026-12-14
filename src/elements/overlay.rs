@@ -167,8 +167,17 @@ impl OverlaySlot {
         cx: &mut LayoutContext,
         layout: impl FnOnce(&mut LayoutContext) -> NodeId,
     ) {
+        self.layout_in(cx, cx.available_space, layout);
+    }
+
+    /// Lay out an overlay against its usable area, excluding reserved margins.
+    pub(crate) fn layout_in(
+        &mut self,
+        cx: &mut LayoutContext,
+        window: Size,
+        layout: impl FnOnce(&mut LayoutContext) -> NodeId,
+    ) {
         let node = layout(cx);
-        let window = cx.available_space;
         let space = taffy::Size {
             width: AvailableSpace::Definite(window.width),
             height: AvailableSpace::Definite(window.height),

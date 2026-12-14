@@ -1,4 +1,4 @@
-use crate::advanced_ui::state::{InteractionState, require_non_empty};
+use crate::advanced_ui::state::{InteractionState, is_primary_button, require_non_empty};
 use crate::advanced_ui::tokens::{ControlSize, ControlState, ControlVariant, Theme};
 use crate::core::ElementId;
 use crate::core::accessibility::{
@@ -6,6 +6,7 @@ use crate::core::accessibility::{
     AccessibilityRole,
 };
 use crate::core::action::{ActionId, ActionOutcome, StandardAction};
+use crate::core::event::{KeyCode, KeyEvent, Modifiers};
 use crate::core::geometry::{Bounds, Edges};
 use crate::core::style::{Corners, Style};
 use crate::elements::element::StableId;
@@ -152,7 +153,8 @@ impl Element for Checkbox {
         let bounds = cx.bounds();
         cx.register_hit_region(self.id.get(), bounds);
 
-        let control_state = self.state();
+        let mut control_state = self.state();
+        control_state.focused = cx.is_focused(self.id.get()) && !control_state.disabled;
         let indicator = self.theme.indicator_extent(self.size);
         let indicator_y = bounds.y() + (bounds.height() - indicator) / 2.0;
         let box_bounds = Bounds::from_xywh(bounds.x(), indicator_y, indicator, indicator);
@@ -178,7 +180,7 @@ impl Element for Checkbox {
                 .theme
                 .state_border_color(control_state, default_border)
                 .to_rgba(),
-            border_widths: Edges::all(1.0),
+            border_widths: Edges::all(if control_state.focused { 2.0 } else { 1.0 }),
             corner_radii: Corners::all(self.theme.indicator_radius()),
         });
 
@@ -253,8 +255,20 @@ impl Element for Checkbox {
                 self.state.update_hover_inside(inside, cx);
                 false
             }
-            PointerEventKind::Down => self.state.press_inside(inside, cx),
+            PointerEventKind::Down => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
+                let pressed = self.state.press_inside(inside, cx);
+                if pressed {
+                    cx.request_focus(Some(self.id.get()));
+                }
+                pressed
+            }
             PointerEventKind::Up => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 let release = self.state.release_inside(inside, cx);
                 if release.activated {
                     self.checked = !self.checked;
@@ -274,6 +288,15 @@ impl Element for Checkbox {
                 }
             }
         }
+    }
+
+    fn handle_key_event(&mut self, cx: &mut EventContext, event: &KeyEvent) -> bool {
+        if event.key == KeyCode::Space && event.modifiers == Modifiers::none() && !event.is_repeat {
+            return self
+                .dispatch_action(cx, &StandardAction::Activate.into())
+                .is_handled();
+        }
+        false
     }
 
     fn handle_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {

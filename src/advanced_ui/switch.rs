@@ -1,4 +1,4 @@
-use crate::advanced_ui::state::{InteractionState, require_non_empty};
+use crate::advanced_ui::state::{InteractionState, is_primary_button, require_non_empty};
 use crate::advanced_ui::tokens::{ControlSize, ControlState, ControlVariant, Theme};
 use crate::core::ElementId;
 use crate::core::accessibility::{
@@ -58,6 +58,10 @@ impl Switch {
         self
     }
 
+    pub fn checked(self, checked: bool) -> Self {
+        self.on(checked)
+    }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.state.set_disabled(disabled);
         self
@@ -65,6 +69,11 @@ impl Switch {
 
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.state.set_read_only(read_only);
+        self
+    }
+
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.state.set_invalid(invalid);
         self
     }
 
@@ -228,6 +237,7 @@ impl Element for Switch {
         .with_checked(self.on)
         .with_enabled(!self.state.disabled())
         .with_read_only(self.state.read_only())
+        .with_invalid(self.state.invalid())
         .with_focused(cx.a11y_has_focus(self.id.get()));
         if self.state.can_activate() {
             node = node.with_action(AccessibilityAction::Activate);
@@ -243,6 +253,9 @@ impl Element for Switch {
                 false
             }
             PointerEventKind::Down => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 let pressed = self.state.press_inside(inside, cx);
                 if pressed {
                     cx.request_focus(Some(self.id.get()));
@@ -250,6 +263,9 @@ impl Element for Switch {
                 pressed
             }
             PointerEventKind::Up => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 if self.state.release_inside(inside, cx).activated {
                     self.toggle(cx);
                     true

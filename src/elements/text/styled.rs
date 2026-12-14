@@ -5,7 +5,7 @@ use crate::core::accessibility::{
     AccessibilityContext, AccessibilityError, AccessibilityNode, AccessibilityRole,
 };
 use crate::core::color::Color;
-use crate::core::event::Cursor;
+use crate::core::event::{Cursor, MouseButton};
 use crate::core::geometry::{Bounds, Edges, Point};
 use crate::core::style::{Corners, Style};
 use crate::core::{ElementId, SharedStr};
@@ -192,6 +192,8 @@ pub struct StyledText {
     align: TextAlign,
     max_lines: Option<usize>,
     on_link: Option<LinkHandler>,
+    // Span index distinguishes two links to the same target on rebuild.
+    pressed_link: Option<usize>,
     /// The style the spans refine, set in layout.
     inherited: TextStyle,
     /// Each span's font family, resolved in layout.
@@ -278,6 +280,7 @@ impl StyledText {
             align: TextAlign::Left,
             max_lines: None,
             on_link: None,
+            pressed_link: None,
             inherited: TextStyle::default(),
             families: Vec::new(),
             lines: RichLines::default(),
@@ -415,21 +418,38 @@ impl StyledText {
         span.refinement.color.unwrap_or(self.inherited.color)
     }
 
+    fn link_identity(&self, index: usize) -> Option<(&str, &str)> {
+        let span = self.spans.get(index)?;
+        let SpanText::Bytes(bytes) = &span.content else {
+            return None;
+        };
+        Some((span.link.as_deref()?, &self.content[bytes.clone()]))
+    }
+
+    // An interactive paragraph keeps its new handler. Only carry the press
+    // while the same span still has the same target and label.
+    pub(crate) fn reconcile_link_press(&mut self, previous: &mut Self) {
+        self.pressed_link = previous.pressed_link.take().filter(|&index| {
+            self.id == previous.id
+                && self.on_link.is_some()
+                && self.link_identity(index) == previous.link_identity(index)
+        });
+    }
+
     /// The link under `point`, in window coordinates, in a paragraph laid out
     /// at `bounds`.
-    fn link_at(&self, bounds: Bounds, point: Point) -> Option<Arc<str>> {
+    fn link_at(&self, bounds: Bounds, point: Point) -> Option<usize> {
         let lines = self.lines.borrow();
         let wrapped = lines.as_ref()?;
         let mut hit = None;
         self.for_each_piece(wrapped, bounds, |piece, x, y| {
-            let link = self.spans[piece.span].link.as_ref();
-            if let Some(link) = link
+            if self.spans[piece.span].link.is_some()
                 && point.x >= x + piece.x
                 && point.x < x + piece.x + piece.width
                 && point.y >= y + piece.top
                 && point.y < y + piece.top + piece.height
             {
-                hit = Some(Arc::clone(link));
+                hit = Some(piece.span);
             }
         });
         hit
@@ -484,9 +504,16 @@ impl Element for StyledText {
 
     fn capabilities(&self) -> Capabilities {
         Capabilities {
-            pure: true,
+            pure: self.on_link.is_none(),
             pointer_inert: self.on_link.is_none(),
         }
+    }
+
+    fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
+        if matches!(event, crate::core::event::Event::Blur(_)) {
+            self.pressed_link = None;
+        }
+        false
     }
 
     /// Kept when every span sets the same text and style properties. What
@@ -672,21 +699,45 @@ impl Element for StyledText {
         let Some(handler) = self.on_link.clone() else {
             return false;
         };
-        if !cx.contains_pointer(event.position) {
-            return false;
-        }
-        let Some(link) = self.link_at(cx.bounds(), event.position) else {
-            return false;
-        };
+        let inside = cx.contains_pointer(event.position);
+        let link = inside
+            .then(|| self.link_at(cx.bounds(), event.position))
+            .flatten();
         match event.kind {
             PointerEventKind::Move => {
-                cx.set_cursor(Cursor::Pointer);
+                if link.is_some() {
+                    cx.set_cursor(Cursor::Pointer);
+                }
                 false
             }
-            PointerEventKind::Down => true,
+            PointerEventKind::Down => {
+                if !matches!(event.button, None | Some(MouseButton::Left)) {
+                    return false;
+                }
+                if let Some(link) = link {
+                    self.pressed_link = Some(link);
+                    true
+                } else {
+                    self.pressed_link = None;
+                    false
+                }
+            }
             PointerEventKind::Up => {
-                handler(&link);
-                true
+                if !matches!(event.button, None | Some(MouseButton::Left)) {
+                    return false;
+                }
+                let pressed = self.pressed_link.take();
+                if let Some(pressed) = pressed {
+                    if !cx.is_dragging()
+                        && let Some(target) = link.and_then(|i| self.spans[i].link.as_deref())
+                        && self.spans[pressed].link.as_deref() == Some(target)
+                    {
+                        handler(target);
+                    }
+                    true
+                } else {
+                    false
+                }
             }
         }
     }

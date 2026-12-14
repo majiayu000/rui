@@ -547,11 +547,11 @@ define_class!(
             actual_range: NSRangePointer,
         ) -> NSRect {
             let geometry = self.ivars().ime.borrow().range_geometry(range);
-            let fallback = (range.length == 0).then(|| {
-                let (range, bounds) = self.ivars().ime.borrow().caret_geometry();
-                bounds.map(|bounds| (range, bounds))
-            });
-            let Some((actual, bounds)) = geometry.or_else(|| fallback.flatten()) else {
+            let fallback = || {
+                let (caret_range, bounds) = self.ivars().ime.borrow().caret_geometry();
+                bounds.map(|bounds| (caret_range, bounds))
+            };
+            let Some((actual, bounds)) = geometry.or_else(fallback) else {
                 if let Some(actual_range) = unsafe { actual_range.as_mut() } {
                     *actual_range = not_found_range();
                 }
@@ -566,7 +566,7 @@ define_class!(
             if let Some(actual_range) = unsafe { actual_range.as_mut() } {
                 *actual_range = actual;
             }
-            let bounds = if range.length == 0 {
+            let bounds = if actual.length == 0 {
                 appkit_view_caret_rect(bounds, self.bounds().size.height)
             } else {
                 appkit_view_rect(bounds, self.bounds().size.height)

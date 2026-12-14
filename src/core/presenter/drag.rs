@@ -22,10 +22,12 @@ impl<E> Presenter<E> {
             .is_some_and(|drag| drag.move_to(event.position))
     }
 
-    /// After `event` reached the tree. A release ends the drag; returns whether
-    /// a preview was showing, so it has to go.
+    /// After `event` reached the tree. A primary-button release ends the drag;
+    /// returns whether a preview was showing, so it has to go.
     pub(super) fn drag_end_on_release(&self, event: &PointerEvent) -> bool {
-        if !matches!(event.kind, PointerEventKind::Up) {
+        if !matches!(event.kind, PointerEventKind::Up)
+            || !matches!(event.button, None | Some(MouseButton::Left))
+        {
             return false;
         }
         self.drag
@@ -47,7 +49,8 @@ impl<E> Presenter<E> {
     /// under the pointer.
     pub(super) fn paint_drag_preview(&mut self) {
         let mut drag = self.drag.borrow_mut();
-        let Some((preview, origin)) = drag.as_mut().and_then(ActiveDrag::preview_mut) else {
+        let pointer_pos = drag.as_ref().map(ActiveDrag::position);
+        let Some((preview, mut origin)) = drag.as_mut().and_then(ActiveDrag::preview_mut) else {
             return;
         };
         let mut taffy = TaffyTree::new();
@@ -74,6 +77,13 @@ impl<E> Presenter<E> {
                 return;
             }
         };
+        // Keep compact previews anchored to the pointer instead of detaching
+        // when the user grabbed the far edge of a wider source element.
+        if let Some(pos) = pointer_pos {
+            let grab_x = (pos.x - origin.x).clamp(0.0, size.width);
+            let grab_y = (pos.y - origin.y).clamp(0.0, size.height);
+            origin = Point::new(pos.x - grab_x, pos.y - grab_y);
+        }
         preview.refresh_text_geometry(&mut self.text_measurer);
         let bounds = Bounds::from_xywh(origin.x, origin.y, size.width, size.height);
         let mut preview_scene = Scene::new();

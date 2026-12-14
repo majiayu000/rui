@@ -16,12 +16,21 @@ where
     /// let the elements that gain or lose focus react. Returns whether the
     /// focus changed.
     pub(crate) fn apply_focus_request(&mut self, context: &mut AppContext) -> bool {
+        let modal = self
+            .scene
+            .overlays()
+            .iter()
+            .rev()
+            .find(|overlay| overlay.modal)
+            .map(|overlay| overlay.owner);
         let next = match context.take_focus_request() {
             None => return false,
             Some(FocusRequest::Blur) => None,
-            Some(FocusRequest::Focus(id)) if self.root().contains_id(id) => Some(id),
+            Some(FocusRequest::Focus(id)) if can_refocus(self.root(), id, modal) => Some(id),
             Some(FocusRequest::Focus(id)) => {
-                log::error!("focus asked for element {id:?}, which is not in this window");
+                log::error!(
+                    "focus asked for element {id:?}, which is not focusable in this window"
+                );
                 return false;
             }
         };
@@ -54,6 +63,12 @@ where
     /// [`Self::handle_window_event`] does.
     pub(crate) fn handle_window_focus(&mut self, focused: bool) -> bool {
         if !focused {
+            if self.drag.borrow().is_some() {
+                self.cancel_drag();
+            }
+            self.pointer_capture_target = None;
+            self.last_pointer_hit_target = None;
+            self.cursor = crate::core::event::Cursor::Default;
             if let Some(id) = self.focused_element() {
                 self.focus_before_blur = Some(id);
                 self.set_focused_element(None);

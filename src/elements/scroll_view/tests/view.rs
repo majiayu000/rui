@@ -589,3 +589,63 @@ fn test_scrollbar_position_workflow() {
     // At bottom, pos + size should equal 1.0
     assert!((pos + size - 1.0).abs() < 0.001);
 }
+
+fn painted_scrollbars(sv: &ScrollView, bounds: Bounds) -> Vec<Bounds> {
+    let taffy = TaffyTree::<ElementId>::new();
+    let mut scene = crate::renderer::Scene::new();
+    sv.paint_scrollbars(&mut PaintContext::new(&mut scene, bounds, &taffy), bounds);
+    scene
+        .primitives()
+        .iter()
+        .map(|primitive| match primitive {
+            Primitive::Quad { bounds, .. } => *bounds,
+            _ => panic!("expected a scrollbar quad"),
+        })
+        .collect()
+}
+
+#[test]
+fn scrollbar_paint_matches_hit_geometry_on_both_axes() {
+    // Both bars reserve 8 pixels, leaving 100-pixel tracks. Ten percent
+    // coverage would paint 10 pixels without the shared 20-pixel minimum.
+    let bounds = Bounds::from_xywh(7.0, 11.0, 108.0, 108.0);
+    let mut sv = ScrollView::new().both();
+    sv.state.viewport_size = bounds.size;
+    sv.state.content_size = Size::new(1080.0, 1080.0);
+    for (offset, travel) in [(0.0, 0.0), (486.0, 40.0), (972.0, 80.0)] {
+        sv.state.scroll_to(offset, offset);
+        let (vt, v) = sv.vertical_scrollbar_geometry(bounds).unwrap();
+        let (ht, h) = sv.horizontal_scrollbar_geometry(bounds).unwrap();
+        assert_eq!(v, Bounds::from_xywh(108.0, 11.0 + travel, 6.0, 20.0));
+        assert_eq!(h, Bounds::from_xywh(7.0 + travel, 112.0, 20.0, 6.0));
+        assert_eq!(painted_scrollbars(&sv, bounds), [vt, v, ht, h]);
+    }
+}
+
+#[test]
+fn scrollbar_paint_keeps_full_track_thumbs_in_bounds_and_inert() {
+    use crate::core::event::MouseButton;
+    use crate::core::geometry::Point;
+
+    let taffy = TaffyTree::<ElementId>::new();
+    let bounds = Bounds::from_xywh(0.0, 0.0, 20.0, 20.0);
+    let mut sv = ScrollView::new().both().scrollbar_always();
+    sv.state.viewport_size = bounds.size;
+    for content in [20.0, 200.0] {
+        sv.state.content_size = Size::new(content, content);
+        sv.state.scroll_to(180.0, 180.0);
+        let quads = painted_scrollbars(&sv, bounds);
+        assert_eq!(quads[1], Bounds::from_xywh(13.0, 0.0, 6.0, 12.0));
+        assert_eq!(quads[3], Bounds::from_xywh(0.0, 13.0, 12.0, 6.0));
+        let mut focused = None;
+        let mut cx = EventContext::new(bounds, &taffy, &mut focused);
+        for position in [Point::new(16.0, 4.0), Point::new(4.0, 16.0)] {
+            let down = PointerEvent {
+                kind: PointerEventKind::Down,
+                position,
+                button: Some(MouseButton::Left),
+            };
+            assert!(!sv.handle_scrollbar_pointer(&mut cx, &down, bounds));
+        }
+    }
+}

@@ -1,8 +1,12 @@
 use crate::advanced_ui::tokens::ControlState;
 use crate::core::color::Color;
-use crate::core::event::Cursor;
+use crate::core::event::{Cursor, MouseButton};
 use crate::core::geometry::{Bounds, Point};
 use crate::elements::element::EventContext;
+
+pub(crate) fn is_primary_button(button: Option<MouseButton>) -> bool {
+    matches!(button, None | Some(MouseButton::Left))
+}
 
 pub const INVALID_BORDER_COLOR: Color = Color::Rgba(crate::core::color::Rgba::new(
     0.8627451, 0.14901961, 0.14901961, 1.0,
@@ -127,6 +131,9 @@ impl InteractionState {
     /// ScrollView `hit_clip` is honored, not raw layout bounds).
     pub fn update_hover_inside(&mut self, inside: bool, cx: &EventContext) -> bool {
         if !self.can_activate() {
+            if inside {
+                cx.set_cursor(self.cursor());
+            }
             let changed = self.hovered || self.pressed;
             self.clear_transient();
             if changed {
@@ -196,6 +203,11 @@ impl IndexedInteractionState {
         self.pressed_index
     }
 
+    pub(super) fn retain(&mut self, keep: impl Fn(usize) -> bool) {
+        self.hovered_index = self.hovered_index.filter(|&i| keep(i));
+        self.pressed_index = self.pressed_index.filter(|&i| keep(i));
+    }
+
     pub fn clear(&mut self) {
         self.hovered_index = None;
         self.pressed_index = None;
@@ -208,6 +220,9 @@ impl IndexedInteractionState {
         state: InteractionState,
     ) {
         if !state.can_activate() {
+            if index.is_some() {
+                cx.set_cursor(state.cursor());
+            }
             if self.hovered_index.is_some() || self.pressed_index.is_some() {
                 self.clear();
                 cx.request_redraw();

@@ -431,8 +431,20 @@ impl Element for DataList {
                 self.indexed_state.update_hover(index, cx, self.state);
                 false
             }
-            PointerEventKind::Down => self.indexed_state.press(index, cx, self.state),
+            PointerEventKind::Down => {
+                if !crate::advanced_ui::state::is_primary_button(event.button) {
+                    return false;
+                }
+                let pressed = self.indexed_state.press(index, cx, self.state);
+                if pressed {
+                    cx.request_focus(Some(self.id.get()));
+                }
+                pressed
+            }
             PointerEventKind::Up => {
+                if !crate::advanced_ui::state::is_primary_button(event.button) {
+                    return false;
+                }
                 let release = self.indexed_state.release(index, cx, self.state);
                 if !release.activated {
                     return false;
@@ -443,17 +455,73 @@ impl Element for DataList {
         }
     }
 
+    fn handle_key_event(
+        &mut self,
+        cx: &mut EventContext,
+        event: &crate::core::event::KeyEvent,
+    ) -> bool {
+        if !self.state.can_activate()
+            || event.modifiers != crate::core::event::Modifiers::none()
+            || !cx.focused_id().is_some_and(|id| self.contains_id(id))
+        {
+            return false;
+        }
+        let current = self
+            .selected_value
+            .as_deref()
+            .and_then(|val| self.items.iter().position(|item| item.value() == val));
+        let target = match event.key {
+            crate::core::event::KeyCode::ArrowDown => {
+                let start = current.map_or(0, |i| i + 1);
+                (start..self.items.len()).find(|&i| self.items[i].can_activate())
+            }
+            crate::core::event::KeyCode::ArrowUp => {
+                let end = current.unwrap_or(self.items.len());
+                (0..end).rev().find(|&i| self.items[i].can_activate())
+            }
+            crate::core::event::KeyCode::Home => {
+                (0..self.items.len()).find(|&i| self.items[i].can_activate())
+            }
+            crate::core::event::KeyCode::End => {
+                (0..self.items.len()).rev().find(|&i| self.items[i].can_activate())
+            }
+            _ => None,
+        };
+        target.is_some_and(|index| self.select_index(index, cx).is_handled())
+    }
+
     fn handle_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
-        if !matches!(action, ActionId::Standard(StandardAction::Activate)) {
+        if !self.state.can_activate() {
             return ActionOutcome::Ignored;
         }
-        let Some(index) = cx
-            .focused_id()
-            .and_then(|focused| self.items.iter().position(|item| item.id.get() == focused))
-        else {
+        if matches!(action, ActionId::Standard(StandardAction::Activate))
+            && let Some(index) = cx
+                .focused_id()
+                .and_then(|focused| self.items.iter().position(|item| item.id.get() == focused))
+        {
+            return self.select_index(index, cx);
+        }
+        if !cx.focused_id().is_some_and(|id| self.contains_id(id)) {
             return ActionOutcome::Ignored;
+        }
+        let current = self
+            .selected_value
+            .as_deref()
+            .and_then(|val| self.items.iter().position(|item| item.value() == val));
+        let target = match action {
+            ActionId::Standard(StandardAction::MoveDown) => {
+                let start = current.map_or(0, |i| i + 1);
+                (start..self.items.len()).find(|&i| self.items[i].can_activate())
+            }
+            ActionId::Standard(StandardAction::MoveUp) => {
+                let end = current.unwrap_or(self.items.len());
+                (0..end).rev().find(|&i| self.items[i].can_activate())
+            }
+            _ => None,
         };
-        self.select_index(index, cx)
+        target
+            .map(|index| self.select_index(index, cx))
+            .unwrap_or(ActionOutcome::Ignored)
     }
 
     fn contains_id(&self, id: ElementId) -> bool {

@@ -24,7 +24,7 @@ use objc2::MainThreadOnly;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSWindow,
+    NSApplication, NSColor, NSEvent, NSEventMask, NSEventModifierFlags, NSEventType, NSWindow,
     NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSPoint, NSRect, NSSize, NSString};
@@ -633,8 +633,11 @@ pub unsafe fn create_window(
     );
 
     // Window style
-    let mut style =
-        NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable;
+    let mut style = if options.decorations {
+        NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable
+    } else {
+        NSWindowStyleMask::Borderless
+    };
     if options.resizable {
         style |= NSWindowStyleMask::Resizable;
     }
@@ -651,6 +654,18 @@ pub unsafe fn create_window(
     };
     unsafe {
         window.setReleasedWhenClosed(false);
+    }
+
+    if let Some(min_size) = options.min_size {
+        window.setContentMinSize(NSSize::new(min_size.width as f64, min_size.height as f64));
+    }
+    if let Some(max_size) = options.max_size {
+        window.setContentMaxSize(NSSize::new(max_size.width as f64, max_size.height as f64));
+    }
+    if options.transparent {
+        window.setOpaque(false);
+        let clear = NSColor::clearColor();
+        window.setBackgroundColor(Some(&clear));
     }
 
     // Set title

@@ -1,6 +1,8 @@
 use rui::core::color::{Color, Rgba};
 use rui::core::drag::{ExternalPaths, FileDragEvent};
+use rui::core::event::MouseButton;
 use rui::core::{AppContext, Bounds, Point, Size, View, ViewContext};
+use rui::elements::element::{PointerEvent, PointerEventKind};
 use rui::elements::{Div, Element, div};
 use rui::renderer::Primitive;
 use rui::testing::{HeadlessSession, mount, mount_view};
@@ -181,6 +183,67 @@ fn files_dragged_in_from_another_app_drop_on_the_target_under_them() {
     assert_eq!(log.files.borrow().as_slice(), [paths]);
     assert_eq!(log.over.borrow().as_slice(), [true, false]);
     assert_eq!(*log.clicks.borrow(), 0);
+    assert!(!session.is_dragging());
+}
+
+fn assert_non_primary_releases_ignored<F, E>(session: &mut HeadlessSession<F, E>, log: &Log)
+where
+    F: FnMut(&mut AppContext) -> E,
+    E: Element,
+{
+    for button in [
+        MouseButton::Middle,
+        MouseButton::Other(4),
+        MouseButton::Right,
+    ] {
+        session.dispatch_pointer_event(PointerEvent {
+            kind: PointerEventKind::Up,
+            position: TARGET,
+            button: Some(button),
+        });
+        assert!(log.dropped.borrow().is_empty(), "{button:?} dropped a card");
+        assert!(log.files.borrow().is_empty(), "{button:?} dropped files");
+        assert!(session.is_dragging(), "{button:?} ended the drag");
+        assert_eq!(
+            log.over.borrow().as_slice(),
+            [true],
+            "{button:?} changed hover"
+        );
+    }
+}
+
+#[test]
+fn non_primary_releases_keep_a_card_drag_until_primary_release() {
+    let log = Rc::new(Log::default());
+    let tree_log = Rc::clone(&log);
+    let mut session = mount_or_panic(move |_| board(&tree_log, card_target));
+
+    session.pointer_down(SOURCE);
+    session.pointer_move(TARGET);
+    assert_non_primary_releases_ignored(&mut session, &log);
+    session.pointer_up(TARGET);
+
+    assert_eq!(log.dropped.borrow().as_slice(), ["card-1".to_owned()]);
+    assert_eq!(log.over.borrow().as_slice(), [true, false]);
+    assert!(!session.is_dragging());
+}
+
+#[test]
+fn non_primary_releases_keep_a_file_drag_until_the_external_drop() {
+    let log = Rc::new(Log::default());
+    let tree_log = Rc::clone(&log);
+    let mut session = mount_or_panic(move |_| board(&tree_log, file_target));
+    let paths = vec![PathBuf::from("/tmp/a.txt")];
+
+    session.dispatch_file_drag(&FileDragEvent::Entered {
+        position: TARGET,
+        paths: paths.clone(),
+    });
+    assert_non_primary_releases_ignored(&mut session, &log);
+    session.dispatch_file_drag(&FileDragEvent::Dropped { position: TARGET });
+
+    assert_eq!(log.files.borrow().as_slice(), [paths]);
+    assert_eq!(log.over.borrow().as_slice(), [true, false]);
     assert!(!session.is_dragging());
 }
 

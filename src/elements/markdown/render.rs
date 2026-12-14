@@ -231,11 +231,40 @@ impl Look {
                     .children(rows.iter().map(|cells| row(cells, self.surface, false)))
                     .into()
             }
-            Block::Image { url, .. } => {
-                let picture = image(url.to_string()).placeholder(self.code_background);
+            Block::Image { url, alt } => {
+                let alt_text = alt.trim();
+                let path = url.strip_prefix("file://").unwrap_or(url);
+                if path.contains("://") {
+                    let mut failed = crate::elements::Image::failed(
+                        format!("Remote image unavailable: {url}").into(),
+                    )
+                    .placeholder(self.code_background)
+                    .h(self.size * IMAGE_HEIGHT);
+                    if !alt_text.is_empty() {
+                        failed = failed.alt(alt_text);
+                    }
+                    return failed.into();
+                }
                 match image_size(url) {
-                    Some(size) => picture.natural_size(size).into(),
-                    None => picture.h(self.size * IMAGE_HEIGHT).contain().into(),
+                    Some(size) => {
+                        let mut picture =
+                            image(path.to_string()).placeholder(self.code_background);
+                        if !alt_text.is_empty() {
+                            picture = picture.alt(alt_text);
+                        }
+                        picture.natural_size(size).into()
+                    }
+                    None => {
+                        let mut failed = crate::elements::Image::failed(
+                            format!("Image unavailable: {url}").into(),
+                        )
+                        .placeholder(self.code_background)
+                        .h(self.size * IMAGE_HEIGHT);
+                        if !alt_text.is_empty() {
+                            failed = failed.alt(alt_text);
+                        }
+                        failed.into()
+                    }
                 }
             }
         }

@@ -1,4 +1,6 @@
-use crate::advanced_ui::state::{InteractionState, require_finite, require_non_empty};
+use crate::advanced_ui::state::{
+    InteractionState, is_primary_button, require_finite, require_non_empty,
+};
 use crate::advanced_ui::tokens::{ControlSize, ControlState, ControlVariant, Theme};
 use crate::core::ElementId;
 use crate::core::accessibility::{
@@ -10,7 +12,7 @@ use crate::core::action::{
     StandardAction, accessibility_set_value,
 };
 use crate::core::color::Color;
-use crate::core::event::{KeyCode, KeyEvent, Modifiers, MouseButton};
+use crate::core::event::{KeyCode, KeyEvent, Modifiers};
 use crate::core::geometry::{Bounds, Edges};
 use crate::core::style::{Corners, Style};
 use crate::elements::element::StableId;
@@ -27,6 +29,7 @@ const TRACK_HEIGHT: f32 = 4.0;
 type SliderChangeHandler = Box<dyn Fn(f32)>;
 
 /// A horizontal slider picking a number in `min..=max`, snapped to `step`.
+/// Both endpoints are selectable even when the last step is shorter.
 pub struct Slider {
     id: StableId,
     label: String,
@@ -102,6 +105,10 @@ impl Slider {
         self
     }
 
+    pub fn w(self, width: f32) -> Self {
+        self.width(width)
+    }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.state.set_disabled(disabled);
         if disabled {
@@ -115,6 +122,11 @@ impl Slider {
         if read_only {
             self.dragging = false;
         }
+        self
+    }
+
+    pub fn invalid(mut self, invalid: bool) -> Self {
+        self.state.set_invalid(invalid);
         self
     }
 
@@ -148,16 +160,48 @@ impl Slider {
     /// Keep the drag and hover of the slider this one replaces, so a drag
     /// survives the render its own `on_change` causes.
     pub(crate) fn reconcile_transient_state(&mut self, previous: &Self) {
-        if self.state.can_activate() {
+        let same = self.id.is_explicit() == previous.id.is_explicit()
+            && (!self.id.is_explicit() || self.id == previous.id);
+        if same && self.state.can_activate() {
             self.dragging = previous.dragging;
             self.state.set_hovered(previous.state.hovered());
             self.state.set_pressed(previous.state.pressed());
         }
     }
 
+    // The inclusive maximum is a stop even if the final interval is shorter
+    // than a step. Do not count roundoff on an aligned range as another stop.
+    fn last_tick_before_max(&self) -> f32 {
+        let span = self.max - self.min;
+        let steps = (span / self.step).floor();
+        let tick = self.min + steps * self.step;
+        let tolerance = 2.0 * f32::EPSILON * span.max(self.min.abs()).max(self.max.abs());
+        // A large offset must not turn that tolerance into a sizeable part of a step.
+        if self.max - tick <= tolerance.min(self.step * f32::EPSILON.sqrt()) {
+            self.min + (steps - 1.0).max(0.0) * self.step
+        } else {
+            tick
+        }
+    }
+
     fn snap(&self, value: f32) -> f32 {
-        let steps = ((value.clamp(self.min, self.max) - self.min) / self.step).round();
-        (self.min + steps * self.step).clamp(self.min, self.max)
+        let value = value.clamp(self.min, self.max);
+        let steps = ((value - self.min) / self.step).round();
+        let tick = (self.min + steps * self.step).min(self.last_tick_before_max());
+        if self.max - value <= (value - tick).abs() {
+            self.max
+        } else {
+            tick
+        }
+    }
+
+    fn step_down(&self, amount: f32) -> f32 {
+        let value = self.current_value();
+        if value == self.max && amount == self.step {
+            self.last_tick_before_max()
+        } else {
+            value - amount
+        }
     }
 
     fn fraction(&self) -> f32 {
@@ -275,6 +319,7 @@ impl Element for Slider {
         ))
         .with_enabled(!self.state.disabled())
         .with_read_only(self.state.read_only())
+        .with_invalid(self.state.invalid())
         .with_focused(cx.a11y_has_focus(self.id.get()));
         if self.state.can_activate() {
             node = node.with_actions([
@@ -286,29 +331,43 @@ impl Element for Slider {
         Ok(Some(node))
     }
 
+    fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
+        if matches!(event, crate::core::event::Event::Blur(_)) {
+            self.dragging = false;
+            self.state.clear_transient();
+        }
+        false
+    }
+
     fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
         let inside = cx.contains_pointer(event.position);
+        let bounds = cx.layout_bounds();
         match event.kind {
             PointerEventKind::Move => {
                 // A drag lasts from the press to the release. Only AppKit
-                // names the held button on the moves between them.
-                if self.dragging {
-                    let value = self.value_at(cx.bounds(), event.position.x);
+                // names the held button on the moves between them (`None` is primary).
+                if self.dragging && is_primary_button(event.button) {
+                    cx.set_cursor(crate::core::event::Cursor::Grabbing);
+                    let value = self.value_at(bounds, event.position.x);
                     return self.set_value(value, cx);
                 }
                 self.state.update_hover_inside(inside, cx);
                 false
             }
             PointerEventKind::Down => {
-                if event.button != Some(MouseButton::Left) || !self.state.press_inside(inside, cx) {
+                if !is_primary_button(event.button) || !self.state.press_inside(inside, cx) {
                     return false;
                 }
                 cx.request_focus(Some(self.id.get()));
+                cx.set_cursor(crate::core::event::Cursor::Grabbing);
                 self.dragging = true;
-                let value = self.value_at(cx.bounds(), event.position.x);
+                let value = self.value_at(bounds, event.position.x);
                 self.set_value(value, cx)
             }
             PointerEventKind::Up => {
+                if !is_primary_button(event.button) {
+                    return false;
+                }
                 let was_dragging = std::mem::take(&mut self.dragging);
                 self.state.release_inside(inside, cx);
                 was_dragging
@@ -322,7 +381,7 @@ impl Element for Slider {
         }
         let value = match event.key {
             KeyCode::PageUp => self.current_value() + self.page_step(),
-            KeyCode::PageDown => self.current_value() - self.page_step(),
+            KeyCode::PageDown => self.step_down(self.page_step()),
             KeyCode::Home => self.min,
             KeyCode::End => self.max,
             _ => return false,
@@ -339,13 +398,13 @@ impl Element for Slider {
                 self.handled(self.current_value() + self.step, cx)
             }
             ActionId::Standard(StandardAction::MoveLeft | StandardAction::MoveDown) => {
-                self.handled(self.current_value() - self.step, cx)
+                self.handled(self.step_down(self.step), cx)
             }
             ActionId::Custom(name) if name == ACCESSIBILITY_INCREMENT_ACTION => {
                 self.handled(self.current_value() + self.step, cx)
             }
             ActionId::Custom(name) if name == ACCESSIBILITY_DECREMENT_ACTION => {
-                self.handled(self.current_value() - self.step, cx)
+                self.handled(self.step_down(self.step), cx)
             }
             action => match accessibility_set_value(action) {
                 Some(value) => self.handled(value as f32, cx),
@@ -378,6 +437,7 @@ pub fn slider(label: impl Into<String>, value: f32) -> Slider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::event::MouseButton;
     use crate::core::geometry::Point;
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -454,6 +514,72 @@ mod tests {
     }
 
     #[test]
+    fn advanced_ui_slider_end_and_pointer_reach_a_partial_last_step() {
+        let id = ElementId::new();
+        let (changes, handler) = recording();
+        let mut slider = Slider::new("Volume", 9.0)
+            .id(id)
+            .range(0.0, 10.0)
+            .step(3.0)
+            .on_change(handler);
+        let taffy = TaffyTree::<ElementId>::new();
+        let mut focused = Some(id);
+        let mut cx = EventContext::new(
+            Bounds::from_xywh(0.0, 0.0, 216.0, 32.0),
+            &taffy,
+            &mut focused,
+        );
+
+        assert!(slider.handle_key_event(&mut cx, &KeyEvent::new(KeyCode::End, Modifiers::none())));
+        assert_eq!(slider.current_value(), 10.0);
+        let left = ActionId::Standard(StandardAction::MoveLeft);
+        assert!(slider.handle_action(&mut cx, &left).is_handled());
+        assert_eq!(slider.current_value(), 9.0);
+        assert!(slider.handle_pointer_event(&mut cx, &pointer(PointerEventKind::Down, 208.0)));
+        assert!(slider.handle_pointer_event(&mut cx, &pointer(PointerEventKind::Up, 208.0)));
+        assert_eq!(slider.current_value(), 10.0);
+        assert_eq!(&*changes.borrow(), &[10.0, 9.0, 10.0]);
+        let page_down = KeyEvent::new(KeyCode::PageDown, Modifiers::none());
+        assert!(slider.handle_key_event(&mut cx, &page_down));
+        assert_eq!(slider.current_value(), 9.0);
+    }
+
+    #[test]
+    fn advanced_ui_slider_accessibility_steps_to_the_advertised_max_and_back() {
+        let id = ElementId::new();
+        let (changes, handler) = recording();
+        let mut slider = Slider::new("Volume", 9.0)
+            .id(id)
+            .range(0.0, 10.0)
+            .step(3.0)
+            .on_change(handler);
+        let taffy = TaffyTree::<ElementId>::new();
+        let mut focused = Some(id);
+        let mut cx = EventContext::new(
+            Bounds::from_xywh(0.0, 0.0, 216.0, 32.0),
+            &taffy,
+            &mut focused,
+        );
+
+        let increment = ActionId::custom(ACCESSIBILITY_INCREMENT_ACTION);
+        let decrement = ActionId::custom(ACCESSIBILITY_DECREMENT_ACTION);
+        assert!(slider.handle_action(&mut cx, &increment).is_handled());
+        let range = slider
+            .accessibility(&AccessibilityContext::default())
+            .expect("slider node")
+            .expect("slider exposes a node")
+            .a11y_numeric_value()
+            .expect("numeric value");
+        assert_eq!((range.now(), range.max()), (10.0, 10.0));
+        assert!(slider.handle_action(&mut cx, &increment).is_handled());
+        assert!(slider.handle_action(&mut cx, &decrement).is_handled());
+        assert_eq!(slider.current_value(), 9.0);
+        let set = crate::core::action::accessibility_set_value_action(10.0);
+        assert!(slider.handle_action(&mut cx, &set).is_handled());
+        assert_eq!(&*changes.borrow(), &[10.0, 9.0, 10.0]);
+    }
+
+    #[test]
     fn advanced_ui_slider_disabled_ignores_pointer_and_keys() {
         let id = ElementId::new();
         let (changes, handler) = recording();
@@ -504,5 +630,16 @@ mod tests {
         assert_eq!(Slider::new("Volume", 42.4).current_value(), 42.0);
         assert_eq!(Slider::new("Volume", 420.0).current_value(), 100.0);
         assert_eq!(Slider::new("Volume", 7.0).step(5.0).current_value(), 5.0);
+
+        let partial = Slider::new("Volume", 0.0).range(0.0, 10.0).step(3.0);
+        assert_eq!(partial.snap(9.49), 9.0);
+        assert_eq!(partial.snap(9.5), 10.0);
+        let wide = Slider::new("Volume", 10.0).range(0.0, 10.0).step(30.0);
+        assert_eq!(wide.current_value(), 10.0);
+        assert_eq!(wide.step_down(30.0), 0.0);
+        let decimal = Slider::new("Volume", 0.6).range(0.5, 0.6).step(0.1);
+        assert_eq!(decimal.step_down(0.1), 0.5);
+        let offset = Slider::new("Volume", 1_000_001.0).range(1_000_000.0, 1_000_001.1);
+        assert_eq!(offset.current_value(), 1_000_001.0);
     }
 }

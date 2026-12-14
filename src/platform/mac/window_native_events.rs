@@ -39,15 +39,28 @@ pub(super) fn mouse_event_from_native_event(
     viewport_size: Size,
 ) -> Option<PlatformMouseEvent> {
     let position = event_position(event, viewport_size);
+    let inside_content = position.x >= 0.0
+        && position.y >= 0.0
+        && position.x < viewport_size.width
+        && position.y < viewport_size.height;
     let (kind, button) = if event_type == NSEventType::LeftMouseDown {
+        if !inside_content {
+            return None;
+        }
         (PlatformMouseEventKind::Down, Some(MouseButton::Left))
     } else if event_type == NSEventType::LeftMouseUp {
         (PlatformMouseEventKind::Up, Some(MouseButton::Left))
     } else if event_type == NSEventType::RightMouseDown {
+        if !inside_content {
+            return None;
+        }
         (PlatformMouseEventKind::Down, Some(MouseButton::Right))
     } else if event_type == NSEventType::RightMouseUp {
         (PlatformMouseEventKind::Up, Some(MouseButton::Right))
     } else if event_type == NSEventType::OtherMouseDown {
+        if !inside_content {
+            return None;
+        }
         (
             PlatformMouseEventKind::Down,
             Some(other_mouse_button(event)),
@@ -64,6 +77,9 @@ pub(super) fn mouse_event_from_native_event(
             Some(other_mouse_button(event)),
         )
     } else if event_type == NSEventType::MouseMoved {
+        if !inside_content {
+            return None;
+        }
         (PlatformMouseEventKind::Move, None)
     } else {
         return None;
@@ -177,6 +193,17 @@ pub(super) fn keycode_from_char(ch: char) -> KeyCode {
         'x' | 'X' => KeyCode::X,
         'y' | 'Y' => KeyCode::Y,
         'z' | 'Z' => KeyCode::Z,
+        '-' | '_' => KeyCode::Minus,
+        '=' | '+' => KeyCode::Equal,
+        '[' | '{' => KeyCode::BracketLeft,
+        ']' | '}' => KeyCode::BracketRight,
+        '\\' | '|' => KeyCode::Backslash,
+        ';' | ':' => KeyCode::Semicolon,
+        '\'' | '"' => KeyCode::Quote,
+        ',' | '<' => KeyCode::Comma,
+        '.' | '>' => KeyCode::Period,
+        '/' | '?' => KeyCode::Slash,
+        '`' | '~' => KeyCode::Backquote,
         _ => {
             let code = ch as u32;
             match code {
@@ -184,6 +211,26 @@ pub(super) fn keycode_from_char(ch: char) -> KeyCode {
                 0xF701 => KeyCode::ArrowDown,
                 0xF702 => KeyCode::ArrowLeft,
                 0xF703 => KeyCode::ArrowRight,
+                0xF704 => KeyCode::F1,
+                0xF705 => KeyCode::F2,
+                0xF706 => KeyCode::F3,
+                0xF707 => KeyCode::F4,
+                0xF708 => KeyCode::F5,
+                0xF709 => KeyCode::F6,
+                0xF70A => KeyCode::F7,
+                0xF70B => KeyCode::F8,
+                0xF70C => KeyCode::F9,
+                0xF70D => KeyCode::F10,
+                0xF70E => KeyCode::F11,
+                0xF70F => KeyCode::F12,
+                0xF710 => KeyCode::F13,
+                0xF711 => KeyCode::F14,
+                0xF712 => KeyCode::F15,
+                0xF713 => KeyCode::F16,
+                0xF714 => KeyCode::F17,
+                0xF715 => KeyCode::F18,
+                0xF716 => KeyCode::F19,
+                0xF717 => KeyCode::F20,
                 0xF729 => KeyCode::Home,
                 0xF72B => KeyCode::End,
                 0xF72C => KeyCode::PageUp,

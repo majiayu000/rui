@@ -251,6 +251,7 @@ impl Element for Popover {
                 AccessibilityRole::Popover,
                 &self.label,
             )?
+            .with_expanded(self.open)
             .with_enabled(!self.state.disabled())
             .with_read_only(self.state.read_only())
             .with_invalid(self.state.invalid())

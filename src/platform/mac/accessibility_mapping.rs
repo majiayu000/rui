@@ -38,8 +38,15 @@ fn step_action(actions: &[AccessibilityAction], forward: bool) -> AccessibilityA
     }
 }
 
-/// The AXSwitch subrole for switches, AXDialog for dialogs, and AXTabButton
-/// for tabs, which are radio buttons VoiceOver announces as tabs.
+/// The AXSwitch subrole for switches, AXDialog for dialogs, AXTabButton for
+/// tabs, and AXSecureTextField for password fields.
+fn native_node_subrole(node: &AccessibilityNode) -> Option<&'static NSAccessibilitySubrole> {
+    if node.a11y_role() == AccessibilityRole::TextInput && node.a11y_password() {
+        return unsafe { Some(NSAccessibilitySecureTextFieldSubrole) };
+    }
+    native_subrole(node.a11y_role())
+}
+
 fn native_subrole(role: AccessibilityRole) -> Option<&'static NSAccessibilitySubrole> {
     unsafe {
         match role {

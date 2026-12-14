@@ -3,6 +3,7 @@
 mod presentation;
 mod state;
 
+mod element;
 pub use state::{InputState, InputType};
 
 use crate::advanced_ui::{ControlSize, ControlState, Theme};
@@ -17,8 +18,8 @@ use crate::core::event::{KeyCode, KeyEvent};
 use crate::core::geometry::{Bounds, Edges};
 use crate::core::style::{Corners, Style};
 use crate::core::text_editing::{
-    Clipboard, TextEditBuffer, TextEditError, TextEditOutcome, TextInputCommand, TextInputEvent,
-    TextInputSnapshot, TextRange, TextSelection, VisualCaret,
+    Clipboard, PointerSelectionState, TextEditBuffer, TextEditError, TextEditOutcome,
+    TextInputCommand, TextInputEvent, TextInputSnapshot, TextRange, TextSelection, VisualCaret,
 };
 use crate::elements::element::{
     Element, EventContext, LayoutContext, PaintContext, PointerEvent, PointerEventKind, StableId,
@@ -73,6 +74,8 @@ pub struct Input {
     /// last-good layouts whose metrics no longer match the live Input.
     text_layout_shape: Option<(f32, f32)>,
     visual_caret: Option<VisualCaret>,
+    scroll_x: f32,
+    pointer_selection: PointerSelectionState,
 }
 
 impl Input {
@@ -104,6 +107,8 @@ impl Input {
             text_layout: None,
             text_layout_shape: None,
             visual_caret: None,
+            scroll_x: 0.0,
+            pointer_selection: PointerSelectionState::default(),
         }
     }
 
@@ -160,6 +165,7 @@ impl Input {
         if disabled {
             self.state.focused = false;
             self.state.hovered = false;
+            self.pointer_selection.end_drag();
         }
         self
     }
@@ -318,7 +324,7 @@ impl Input {
         &mut self,
         clipboard: &mut C,
     ) -> Result<bool, TextEditError> {
-        if self.state.disabled {
+        if self.state.disabled || self.input_type == InputType::Password {
             return Ok(false);
         }
         self.sync_editor_from_public_state_if_needed()?;
@@ -329,7 +335,7 @@ impl Input {
         &mut self,
         clipboard: &mut C,
     ) -> Result<TextEditOutcome, TextEditError> {
-        if !self.can_edit() {
+        if !self.can_edit() || self.input_type == InputType::Password {
             return Ok(TextEditOutcome::default());
         }
         self.sync_editor_from_public_state_if_needed()?;
@@ -349,7 +355,11 @@ impl Input {
         }
         self.sync_editor_from_public_state_if_needed()?;
         self.visual_caret = None;
-        let outcome = self.editor.paste_from(clipboard)?;
+        let Some(raw) = clipboard.read_text()? else {
+            return Ok(TextEditOutcome::default());
+        };
+        let normalized = normalize_single_line_paste(&raw);
+        let outcome = self.editor.insert_text(&normalized)?;
         self.sync_state_from_editor();
         self.emit_change_if_needed(outcome.changed);
         Ok(outcome)
@@ -521,264 +531,42 @@ impl Default for Input {
     }
 }
 
-impl Element for Input {
-    fn id(&self) -> Option<ElementId> {
-        Some(self.id.get())
-    }
-
-    fn stable_id_mut(&mut self) -> Option<&mut StableId> {
-        Some(&mut self.id)
-    }
-
-    fn style(&self) -> &Style {
-        &self.style
-    }
-
-    fn text_input_snapshot(&self, focused: ElementId) -> Option<TextInputSnapshot> {
-        self.native_text_input_snapshot(focused)
-    }
-
-    fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
-        let height = self.height();
-        self.update_text_layout(cx.text_measurer(), height);
-        let mut style = style_to_taffy(&self.style);
-        style.size.height = Dimension::Length(height);
-        if let Some(w) = self.width {
-            style.size.width = Dimension::Length(w);
-        } else {
-            style.flex_grow = 1.0;
-        }
-        style.padding = taffy::Rect {
-            top: LengthPercentage::Length(8.0),
-            right: LengthPercentage::Length(12.0),
-            bottom: LengthPercentage::Length(8.0),
-            left: LengthPercentage::Length(12.0),
-        };
-
-        cx.new_leaf(style)
-            .expect("Failed to create input layout node")
-    }
-
-    fn refresh_text_geometry(&mut self, text_measurer: &mut TextMeasureCache) {
-        self.refresh_text_layout_if_stale(text_measurer);
-    }
-
-    fn paint(&mut self, cx: &mut PaintContext) {
-        let bounds = cx.bounds();
-        cx.register_hit_region(self.id.get(), bounds);
-        let (bg, text_color, border_color) = self.colors();
-        cx.paint(Primitive::Quad {
-            bounds,
-            background: bg.to_rgba(),
-            border_color: border_color.to_rgba(),
-            border_widths: Edges::all(1.0),
-            corner_radii: self.style.border.radius,
-        });
-
-        if self.state.focused {
-            let ring_bounds = Bounds::from_xywh(
-                bounds.x() - 2.0,
-                bounds.y() - 2.0,
-                bounds.width() + 4.0,
-                bounds.height() + 4.0,
-            );
-            cx.paint(Primitive::Quad {
-                bounds: ring_bounds,
-                background: crate::core::color::Rgba::TRANSPARENT,
-                border_color: self
-                    .paint_tokens()
-                    .map(|tokens| tokens.focus_ring.with_alpha(0.3))
-                    .unwrap_or_else(|| Color::hex(0x6366f1).with_alpha(0.3))
-                    .to_rgba(),
-                border_widths: Edges::all(2.0),
-                corner_radii: Corners::all(8.0),
-            });
-        }
-
-        cx.scene.push_layer(bounds);
-        self.paint_selection_and_marked_text(cx, bounds);
-
-        // Paint text or placeholder
-        let display = if self.state.value.is_empty() {
-            &self.placeholder
-        } else {
-            &self.display_text()
-        };
-
-        if !display.is_empty() {
-            let text_x = bounds.x() + INPUT_HORIZONTAL_PADDING;
-            let font_size = self.font_size(bounds);
-            let text_y = bounds.y() + (bounds.height() - font_size).max(0.0) / 2.0;
-            let text_width = self.text_width(bounds);
-
-            cx.paint(Primitive::Text {
-                bounds: Bounds::from_xywh(text_x, text_y, text_width, font_size),
-                content: display.to_string().into(),
-                color: text_color.to_rgba(),
-                font_size,
-                font_weight: 400,
-                font_family: None,
-                font_features: Default::default(),
-                line_height: 1.0,
-                align: crate::elements::text::TextAlign::Left,
-                direction: BaseDirection::Auto,
-            });
-        }
-
-        self.caret_bounds = self.paint_cursor(cx, bounds);
-        cx.scene.pop_layer();
-    }
-
-    fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
-        if self.state.disabled {
-            self.state.hovered = false;
-            return false;
-        }
-
-        self.sync_focus_from_context(cx);
-
-        let inside = cx.contains_pointer(event.position);
-        match event.kind {
-            PointerEventKind::Move => {
-                if self.state.hovered != inside {
-                    self.state.hovered = inside;
-                    cx.request_redraw();
-                }
-                if inside {
-                    cx.set_cursor(self.cursor());
-                }
-                false
-            }
-            PointerEventKind::Down => {
-                if inside {
-                    if matches!(
-                        event.button,
-                        None | Some(crate::core::event::MouseButton::Left)
-                    ) {
-                        match self.set_cursor_from_shaped_point(event.position, cx.bounds()) {
-                            Ok(true) => cx.request_redraw(),
-                            Ok(false) => {}
-                            Err(err) => log::error!("input pointer text positioning failed: {err}"),
-                        }
-                    }
-                    if !self.state.focused {
-                        self.state.focused = true;
-                        if let Some(handler) = &self.on_focus {
-                            handler();
-                        }
-                    }
-                    cx.request_focus(Some(self.id.get()));
-                    true
-                } else if self.state.focused {
-                    self.state.focused = false;
-                    if let Some(handler) = &self.on_blur {
-                        handler();
-                    }
-                    cx.clear_focus();
-                    false
-                } else {
-                    false
-                }
-            }
-            PointerEventKind::Up => inside,
-        }
-    }
-
-    fn handle_text_input_event(&mut self, cx: &mut EventContext, event: &TextInputEvent) -> bool {
-        self.handle_text_input_command_impl(cx, &event.clone().into())
-    }
-
-    fn handle_text_input_command(
-        &mut self,
-        cx: &mut EventContext,
-        command: &TextInputCommand,
-    ) -> bool {
-        self.handle_text_input_command_impl(cx, command)
-    }
-
-    fn handle_key_event(
-        &mut self,
-        cx: &mut EventContext,
-        event: &crate::core::event::KeyEvent,
-    ) -> bool {
-        if !cx.is_focused(Some(self.id.get())) && !self.state.focused {
-            return false;
-        }
-
-        if !Self::key_event_is_text_editing(event) {
-            return false;
-        }
-
-        let result = self
-            .apply_shaped_navigation(event)
-            .unwrap_or_else(|| self.apply_key_event(event));
-        match result {
-            Ok(_) => {
-                cx.request_redraw();
-                true
-            }
-            Err(err) => {
-                log::error!("input key event failed: {err}");
-                false
-            }
-        }
-    }
-
-    fn handle_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
-        self.handle_action_impl(cx, action)
-    }
-
-    fn accessibility(
-        &self,
-        cx: &AccessibilityContext,
-    ) -> Result<Option<AccessibilityNode>, AccessibilityError> {
-        let id = self.id.get();
-        let label = self
-            .accessibility_label
-            .as_deref()
-            .or_else(|| (!self.placeholder.trim().is_empty()).then_some(self.placeholder.as_str()))
-            .ok_or(AccessibilityError::MissingLabel {
-                role: AccessibilityRole::TextInput,
-            })?;
-
-        let mut node = AccessibilityNode::label_required(id, AccessibilityRole::TextInput, label)?
-            .with_value(self.display_text())
-            .with_enabled(!self.state.disabled)
-            .with_read_only(self.state.read_only)
-            .with_invalid(self.state.invalid)
-            .with_focused(cx.a11y_has_focus(id));
-        if let Some(caret) = self.display_offset_for_value_offset(self.normalize_cursor_position())
-        {
-            node = node.with_text_caret(caret);
-        }
-        if !self.state.disabled && !self.state.read_only {
-            node = node.with_action(AccessibilityAction::SetValue);
-        }
-
-        if let (Some(start), Some(end)) = (self.state.selection_start, self.state.selection_end) {
-            let range =
-                TextRange::new(start, end).map_err(|_| AccessibilityError::BridgeFailure {
-                    message: "input accessibility selection is not a valid text range".to_string(),
-                })?;
-            if let Some(range) = self.display_range_for_value_range(range) {
-                node = node
-                    .with_text_selection(AccessibilityTextRange::new(range.start(), range.end()));
-            }
-        }
-        if let Some(range) = self.state.composition_range
-            && let Some(range) = self.display_range_for_value_range(range)
-        {
-            node =
-                node.with_text_composition(AccessibilityTextRange::new(range.start(), range.end()));
-        }
-
-        Ok(Some(node))
-    }
-}
 
 /// Create a new Input
 pub fn input() -> Input {
     Input::new()
+}
+
+/// Normalize clipboard text for single-line inputs: strip trailing line breaks
+/// and collapse internal `\r\n`, `\r`, or `\n` sequences into a single space.
+fn normalize_single_line_paste(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    let mut out = String::with_capacity(trimmed.len());
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' || ch == '\n' {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub(super) fn clamp_caret_to_viewport(caret: Bounds, viewport: Bounds) -> Bounds {
+    let min_x = viewport.x();
+    let max_x = (viewport.max_x() - caret.width()).max(min_x);
+    let min_y = viewport.y();
+    let max_y = (viewport.max_y() - caret.height()).max(min_y);
+    Bounds::from_xywh(
+        caret.x().clamp(min_x, max_x),
+        caret.y().clamp(min_y, max_y),
+        caret.width(),
+        caret.height(),
+    )
 }
 
 #[cfg(test)]
