@@ -519,6 +519,17 @@ impl Input {
         requested.min((height - 4.0).max(1.0))
     }
 
+    fn text_edit_paint_style(&self) -> TextEditPaintStyle {
+        let (caret, selection) = match self.theme.as_ref() {
+            Some(theme) => (theme.state.focus_ring, theme.state.selection),
+            None => {
+                let accent = Color::hex(0x6366f1);
+                (accent, accent.with_alpha(0.22))
+            }
+        };
+        TextEditPaintStyle::new(INPUT_CARET_WIDTH, caret.to_rgba(), selection.to_rgba())
+    }
+
     pub(super) fn paint_selection_and_marked_text(&self, cx: &mut PaintContext, bounds: Bounds) {
         if !self.state.focused {
             return;
@@ -527,18 +538,7 @@ impl Input {
         let Some(layout) = self.current_text_layout() else {
             return;
         };
-        let style = TextEditPaintStyle::new(
-            INPUT_CARET_WIDTH,
-            self.paint_tokens()
-                .map(|tokens| tokens.focus_ring)
-                .unwrap_or_else(|| Color::hex(0x6366f1))
-                .to_rgba(),
-            self.paint_tokens()
-                .map(|tokens| tokens.focus_ring)
-                .unwrap_or_else(|| Color::hex(0x6366f1))
-                .with_alpha(0.22)
-                .to_rgba(),
-        );
+        let style = self.text_edit_paint_style();
         let paint_origin = self.text_origin(bounds);
 
         if let (Some(start), Some(end)) = (self.state.selection_start, self.state.selection_end)
@@ -600,18 +600,7 @@ impl Input {
         };
 
         let layout = self.current_text_layout()?;
-        let style = TextEditPaintStyle::new(
-            INPUT_CARET_WIDTH,
-            self.paint_tokens()
-                .map(|tokens| tokens.focus_ring)
-                .unwrap_or_else(|| Color::hex(0x6366f1))
-                .to_rgba(),
-            self.paint_tokens()
-                .map(|tokens| tokens.focus_ring)
-                .unwrap_or_else(|| Color::hex(0x6366f1))
-                .with_alpha(0.22)
-                .to_rgba(),
-        );
+        let style = self.text_edit_paint_style();
         match layout.caret_primitive_for_visual_caret(
             cursor,
             self.visual_caret,
