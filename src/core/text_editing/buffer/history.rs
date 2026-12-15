@@ -1,5 +1,6 @@
 use super::*;
 use std::sync::Arc;
+use unicode_segmentation::GraphemeCursor;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct EditSnapshot {
@@ -51,6 +52,21 @@ impl TextEditBuffer {
             self.composition_before = None;
             let before = before.unwrap();
             if before.text.as_ref() != self.text {
+                // An edit can join text on both sides of the caret into a single
+                // cluster (e.g. inserting ZWJ between two emoji). Keep the caret
+                // on a usable boundary, including in the snapshot used by redo.
+                let index = self.cursor();
+                if self.selection.is_collapsed()
+                    && index > 0
+                    && index < self.text.len()
+                    && matches!(
+                        GraphemeCursor::new(index, self.text.len(), true)
+                            .is_boundary(&self.text, 0),
+                        Ok(false)
+                    )
+                {
+                    self.selection = TextSelection::collapsed(self.next_boundary(index));
+                }
                 self.redo.clear();
                 self.undo.push((before, self.snapshot()));
                 if self.undo.len() > 100 {
