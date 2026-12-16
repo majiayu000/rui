@@ -201,6 +201,9 @@ impl Select {
     }
 
     fn close(&mut self, cx: &EventContext) {
+        // A later opening starts its own type-ahead search.
+        self.type_ahead.clear();
+        self.typed_at = None;
         if self.menu.take().is_some() {
             cx.request_redraw();
         }
