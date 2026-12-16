@@ -1,6 +1,10 @@
 use crate::advanced_ui::state::{InteractionState, require_non_empty};
 use crate::advanced_ui::tokens::{ControlSize, Theme};
 use crate::core::ElementId;
+use crate::core::accessibility::{AccessibilityContext, AccessibilityError, AccessibilityNode};
+use crate::core::action::{
+    ActionId, ActionOutcome, SYNC_ACCESSIBILITY_FOCUS_ACTION, StandardAction,
+};
 use crate::core::geometry::{Bounds, Edges, Size};
 use crate::core::style::{Corners, Style};
 use crate::core::text_editing::{TextInputCommand, TextInputEvent, TextInputSnapshot};
@@ -158,6 +162,20 @@ impl Element for Tooltip {
         };
     }
 
+    fn accessibility_nodes(
+        &self,
+        cx: &AccessibilityContext,
+    ) -> Result<Vec<AccessibilityNode>, AccessibilityError> {
+        let nodes = self.child.accessibility_nodes(cx)?;
+        if self.state.can_activate() {
+            return Ok(nodes);
+        }
+        Ok(nodes
+            .into_iter()
+            .map(|node| node.with_inherited_inactive(self.state.read_only()))
+            .collect())
+    }
+
     fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
         match event.kind {
             PointerEventKind::Move => {
@@ -214,6 +232,9 @@ impl Element for Tooltip {
         cx: &mut EventContext,
         event: &crate::core::event::KeyEvent,
     ) -> bool {
+        if !self.state.can_activate() {
+            return false;
+        }
         if event.key == crate::core::event::KeyCode::Escape && self.state.hovered() {
             self.state.set_hovered(false);
             cx.request_redraw();
@@ -221,16 +242,14 @@ impl Element for Tooltip {
         self.child.handle_key_event(cx, event)
     }
 
-    fn dispatch_action(
-        &mut self,
-        cx: &mut EventContext,
-        action: &crate::core::action::ActionId,
-    ) -> crate::core::action::ActionOutcome {
-        if matches!(
-            action,
-            crate::core::action::ActionId::Standard(crate::core::action::StandardAction::Cancel)
-        ) && self.state.hovered()
+    fn dispatch_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
+        // Focus synchronization is lifecycle cleanup, not an input action.
+        if !self.state.can_activate()
+            && !matches!(action, ActionId::Custom(name) if name == SYNC_ACCESSIBILITY_FOCUS_ACTION)
         {
+            return ActionOutcome::Ignored;
+        }
+        if matches!(action, ActionId::Standard(StandardAction::Cancel)) && self.state.hovered() {
             self.state.set_hovered(false);
             cx.request_redraw();
         }
@@ -238,7 +257,7 @@ impl Element for Tooltip {
     }
 
     fn handle_text_input_event(&mut self, cx: &mut EventContext, event: &TextInputEvent) -> bool {
-        self.child.handle_text_input_event(cx, event)
+        self.state.can_activate() && self.child.handle_text_input_event(cx, event)
     }
 
     fn handle_text_input_command(
@@ -246,11 +265,14 @@ impl Element for Tooltip {
         cx: &mut EventContext,
         command: &TextInputCommand,
     ) -> bool {
-        self.child.handle_text_input_command(cx, command)
+        self.state.can_activate() && self.child.handle_text_input_command(cx, command)
     }
 
     fn text_input_snapshot(&self, focused: ElementId) -> Option<TextInputSnapshot> {
-        self.child.text_input_snapshot(focused)
+        self.state
+            .can_activate()
+            .then(|| self.child.text_input_snapshot(focused))
+            .flatten()
     }
 
     fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {
