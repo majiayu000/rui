@@ -1,4 +1,6 @@
 mod layout;
+#[cfg(test)]
+mod replay_tests;
 
 use crate::core::ElementId;
 use crate::core::app::AppContext;
@@ -10,8 +12,8 @@ use crate::elements::element::{
     LayoutContext, LayoutNodes, PaintContext, reconcile, refresh_views,
 };
 use crate::renderer::RendererDiagnostics;
-use crate::renderer::Scene;
 use crate::renderer::text::TextMeasureCache;
+use crate::renderer::{Primitive, Scene};
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
@@ -225,12 +227,24 @@ impl FramePipeline {
                 .with_window(viewport.unwrap_or(bounds)),
         );
         repainted.finish();
-        let seen = |primitives: &[crate::renderer::Primitive]| {
-            primitives
-                .iter()
-                .filter(|primitive| viewport.is_none_or(|viewport| primitive.may_touch(&viewport)))
-                .cloned()
-                .collect::<Vec<_>>()
+        // Painting leaves out what cannot be seen in the viewport inside its clips.
+        let seen = |primitives: &[Primitive]| {
+            let mut clips = vec![viewport];
+            let seen = |primitive: &&Primitive| {
+                let visible = *clips.last().unwrap_or(&viewport);
+                match primitive {
+                    Primitive::PushClip { bounds, .. } => {
+                        clips.push(visible.and_then(|visible| visible.intersection(bounds)))
+                    }
+                    Primitive::PopClip => {
+                        clips.pop();
+                    }
+                    _ if viewport.is_none() => return true,
+                    _ => return visible.is_some_and(|v| primitive.may_touch(&v)),
+                }
+                true
+            };
+            primitives.iter().filter(seen).cloned().collect::<Vec<_>>()
         };
         let (replayed, repainted) = (seen(scene.primitives()), seen(repainted.primitives()));
         let differs = |index: usize| {
