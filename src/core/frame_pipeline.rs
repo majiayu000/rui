@@ -1,4 +1,6 @@
 mod layout;
+#[cfg(test)]
+mod replay_tests;
 
 use crate::core::ElementId;
 use crate::core::app::AppContext;
@@ -228,22 +230,21 @@ impl FramePipeline {
         // Painting leaves out what cannot be seen in the viewport inside its clips.
         let seen = |primitives: &[Primitive]| {
             let mut clips = vec![viewport];
-            let mut seen = |primitive: &&Primitive| {
+            let seen = |primitive: &&Primitive| {
                 let visible = *clips.last().unwrap_or(&viewport);
                 match primitive {
                     Primitive::PushClip { bounds, .. } => {
                         clips.push(visible.and_then(|visible| visible.intersection(bounds)))
                     }
-                    Primitive::PopClip => drop(clips.pop()),
-                    _ => return visible.is_none_or(|v| primitive.may_touch(&v)),
+                    Primitive::PopClip => {
+                        clips.pop();
+                    }
+                    _ if viewport.is_none() => return true,
+                    _ => return visible.is_some_and(|v| primitive.may_touch(&v)),
                 }
                 true
             };
-            primitives
-                .iter()
-                .filter(|p| seen(p))
-                .cloned()
-                .collect::<Vec<_>>()
+            primitives.iter().filter(seen).cloned().collect::<Vec<_>>()
         };
         let (replayed, repainted) = (seen(scene.primitives()), seen(repainted.primitives()));
         let differs = |index: usize| {
