@@ -135,9 +135,11 @@ jobs:
         # The prototype of docs/cpu-renderer-evaluation.md, in a build with no GPU API.
         env:
           RUI_COMPARE_BACKEND: cpu
+          COMPARE_SAMPLES: "20"
         run: |
-          cargo bench --locked --no-default-features --bench compare_frame -- \
-            cpu_pixels list_full text_paragraphs quad_grid
+          for case in cpu_pixels list_full text_paragraphs quad_grid; do
+            cargo bench --locked --no-default-features --bench compare_frame -- "$case"
+          done
 
       - name: Library tests without Metal
         run: cargo test --locked --no-default-features --features winit --lib
