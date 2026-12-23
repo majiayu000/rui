@@ -30,6 +30,8 @@ All notable project changes should be recorded here.
   - Helvetica Neue Bold kerns `ff` as HarfBuzz does.
   - A glyph with an empty embedded bitmap, such as Geneva's space, is drawn as
     nothing instead of failing as an unsupported bitmap.
+- The wgpu backend gives back a path buffer over 1 MiB once 60 frames in a row
+  need at most a quarter of it. It kept the largest one a scene had needed (#413).
 
 ## 0.3.0-rc.1
 

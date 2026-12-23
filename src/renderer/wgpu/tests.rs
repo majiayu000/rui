@@ -556,3 +556,73 @@ fn kept_paths_drawn_from_the_kept_path_buffer_match_a_fresh_renderer() {
         assert!(pixels == expected, "frame {index} differs from a fresh one");
     }
 }
+
+#[test]
+fn a_path_buffer_left_idle_by_lighter_frames_is_given_back() {
+    use std::sync::Arc;
+    let new_renderer = || match WgpuRenderer::new() {
+        Ok(renderer) => Some(renderer),
+        Err(RendererError::BackendUnavailable(_)) => None,
+        Err(err) => panic!("wgpu renderer should initialize: {err}"),
+    };
+    let Some(mut renderer) = new_renderer() else {
+        return;
+    };
+    // Stars too large for the atlas, so they are drawn as tiles.
+    let star = |center: f32, radius: f32| -> Primitive {
+        let vertices: Arc<[PathVertex]> = (0..10)
+            .map(|point| {
+                let angle = point as f32 * std::f32::consts::PI / 5.0;
+                let radius = if point % 2 == 0 { radius } else { radius * 0.4 };
+                PathVertex::new(center + angle.sin() * radius, center - angle.cos() * radius)
+            })
+            .collect();
+        Primitive::Path {
+            vertices,
+            offset: Default::default(),
+            color: Rgba::new(1.0, 0.2, 0.1, 0.1),
+            stroke_width: None,
+        }
+    };
+    let scene = |paths: &[Primitive]| {
+        let mut scene = Scene::new();
+        for path in paths {
+            scene.insert(path.clone());
+        }
+        scene
+    };
+    let paths: Vec<_> = (0..120)
+        .map(|index| star(150.0, 100.0 + index as f32 * 0.4))
+        .collect();
+    let (heavy, light, empty) = (scene(&paths), scene(&paths[..1]), Scene::new());
+    let viewport = Size::new(300.0, 300.0);
+    let draw = |renderer: &mut WgpuRenderer, scene: &Scene, frames: usize| {
+        let mut pixels = Vec::new();
+        for _ in 0..frames {
+            pixels = renderer
+                .capture_frame_pixels_at_scale(scene, viewport, 1.0)
+                .expect("capture");
+        }
+        (pixels, renderer.paths.as_ref().expect("drawn").size())
+    };
+    let fresh = |scene: &Scene| draw(&mut new_renderer().expect("available"), scene, 1).0;
+
+    let (_, full) = draw(&mut renderer, &heavy, 5);
+    assert!(full > 1024 * 1024, "{full} bytes are always kept");
+    for lighter in [&light, &empty] {
+        let (_, held) = draw(&mut renderer, &heavy, 5);
+        // A heavy frame in between starts the count again.
+        assert_eq!(draw(&mut renderer, lighter, 40).1, held);
+        assert_eq!(draw(&mut renderer, &heavy, 1).1, held);
+        assert_eq!(draw(&mut renderer, lighter, 40).1, held);
+        let (pixels, idle) = draw(&mut renderer, lighter, 40);
+        assert!(idle <= full / 4, "{idle} of {full} bytes kept");
+        assert!(
+            pixels == fresh(lighter),
+            "the smaller buffer draws the same"
+        );
+        let (pixels, again) = draw(&mut renderer, &heavy, 1);
+        assert!(again > idle, "the heavy frame needs a larger buffer");
+        assert!(pixels == fresh(&heavy), "the heavy frame draws the same");
+    }
+}
