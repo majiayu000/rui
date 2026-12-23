@@ -1,19 +1,71 @@
-//! Pixel check of the CPU prototype on the three fixtures it was evaluated with.
+//! Pixel check of the CPU prototype on the three fixtures it was evaluated with, and on
+//! nested clips, which those do not use.
 
 use super::compare_renderer::{BenchRenderer, cpu::CpuRenderer};
 use super::{Harness, SCALE_FACTOR, VIEWPORT, list, paragraph, paragraphs, quad_grid};
-use rui::Size;
+use rui::renderer::{Primitive, Scene};
+use rui::{Bounds, Rgba, Size};
 
 const TURNS: usize = 4;
 /// The largest difference per channel from Metal's pixels accepted, of 255.
 #[cfg(all(target_os = "macos", feature = "metal"))]
 const TOLERANCE: u8 = 2;
 
+/// Quads and text cut by nested clips whose edges fall between device pixels, one of
+/// them past the window's left and top. One quad moves each turn.
+fn clipped(turn: usize) -> Scene {
+    let quad = |x, y, width, height, background| Primitive::Quad {
+        bounds: Bounds::from_xywh(x, y, width, height),
+        background,
+        border_color: Rgba::TRANSPARENT,
+        border_widths: Default::default(),
+        corner_radii: Default::default(),
+    };
+    let clip = |x, y, width, height| Primitive::PushClip {
+        bounds: Bounds::from_xywh(x, y, width, height),
+        corner_radii: Default::default(),
+    };
+    let text = |x, y| Primitive::Text {
+        bounds: Bounds::from_xywh(x, y, 400.0, 40.0),
+        content: "Clipped on every side".into(),
+        color: Rgba::new(0.9, 0.8, 0.3, 0.8),
+        font_size: 32.0,
+        font_weight: 400,
+        font_family: None,
+        font_features: Default::default(),
+        line_height: 1.25,
+        align: Default::default(),
+        direction: Default::default(),
+    };
+    let blue = Rgba::new(0.2, 0.4, 0.9, 1.0);
+    let veil = Rgba::new(0.9, 0.2, 0.4, 0.5);
+    let mut scene = Scene::new();
+    for primitive in [
+        clip(-10.3, -5.2, 90.6, 60.4),
+        quad(0.0, 0.0, 200.0, 200.0, blue),
+        text(-20.0, 30.0),
+        Primitive::PopClip,
+        clip(100.3, 100.3, 220.4, 90.4),
+        quad(90.0, 90.0, 400.0, 400.0, blue),
+        clip(120.7, 80.0, 400.0, 45.3),
+        text(110.0, 95.0),
+        quad(130.0 + 7.0 * turn as f32, 90.0, 60.5, 60.0, veil),
+        Primitive::PopClip,
+        text(110.0, 160.0),
+        Primitive::PopClip,
+        quad(300.0, 150.0, 100.0, 20.0, veil),
+    ] {
+        scene.insert(primitive);
+    }
+    scene.finish();
+    scene
+}
+
 /// Draws several frames of each fixture incrementally, then checks the last against
 /// the same scene drawn from nothing and, where Metal is built in, drawn by Metal.
 pub(super) fn check_pixels() -> Result<(), Box<dyn std::error::Error>> {
     let viewport = Size::new(VIEWPORT.0, VIEWPORT.1);
-    for case in ["list_full", "text_paragraphs", "quad_grid"] {
+    for case in ["list_full", "text_paragraphs", "quad_grid", "clips"] {
         let mut harness = Harness {
             renderer: BenchRenderer::Cpu(CpuRenderer::new()),
             ..Harness::new()?
@@ -22,7 +74,13 @@ pub(super) fn check_pixels() -> Result<(), Box<dyn std::error::Error>> {
             match case {
                 "list_full" => harness.frame(list(turn), viewport)?,
                 "text_paragraphs" => harness.frame(paragraphs(turn, paragraph), viewport)?,
-                _ => harness.frame(quad_grid(turn), viewport)?,
+                "quad_grid" => harness.frame(quad_grid(turn), viewport)?,
+                _ => {
+                    harness.scene = clipped(turn);
+                    harness
+                        .renderer
+                        .render_offscreen(&harness.scene, viewport, SCALE_FACTOR)?;
+                }
             }
         }
         let redrawn = harness.renderer.redrawn_percent().unwrap_or(100.0);

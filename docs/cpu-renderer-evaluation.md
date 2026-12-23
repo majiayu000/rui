@@ -5,11 +5,11 @@ the list, paragraph and grid fixtures, with Slint's software renderer as the tar
 
 **Decision: feasible, not adopted.** A CPU renderer over RUI's existing scene and
 glyph cache uses less memory than Slint's on all three fixtures, and fewer
-instructions when it redraws only what changed. It stays a benchmark prototype. RUI keeps its two GPU backends, because the
-prototype draws only a small part of what the elements paint and nobody has yet needed
-a window on a machine without a GPU or a software driver. Reopen this when such a
-target exists; the work would then be the unsupported list below, plus presenting the
-buffer in a window.
+instructions when it redraws only what changed. It stays a benchmark prototype. RUI
+keeps its two GPU backends, because the prototype draws only a small part of what the
+elements paint and nobody has yet needed a window on a machine without a GPU or a
+software driver. Reopen this when such a target exists; the work would then be the
+unsupported list below, plus presenting the buffer in a window.
 
 ## The prototype
 
@@ -33,15 +33,17 @@ the whole buffer every frame.
 
 ## Pixels
 
-`cpu_pixels` draws four frames of each fixture incrementally. The last must equal the
-same scene drawn from nothing, byte for byte; where Metal is built in, it is compared
-with Metal's pixels too. On an M3 Max:
+`cpu_pixels` draws four frames of each fixture incrementally, and of a scene of nested
+clips, which the fixtures do not use. The last must equal the same scene drawn from
+nothing, byte for byte; where Metal is built in, it is compared with Metal's pixels
+too. On an M3 Max:
 
 | Fixture | Largest difference from Metal, of 255 | Channels that differ |
 |---|---|---|
 | `list_full` | 1 | 0.04% |
 | `text_paragraphs` | 1 | 0.95% |
 | `quad_grid` | 0 | 0% |
+| `clips` | 1 | 0.45% |
 
 ## Cost
 
@@ -75,8 +77,8 @@ the rounds; instructions, allocations and memory hardly moved. MB are 1 048 576 
 - **Metal's footprint cannot be compared here.** This machine charges the process
   280–443 MB for the same Metal cases that took 57–68 MB on the M2 Max of
   [the Slint comparison](slint-comparison.md). Slint's FemtoVG renderer rises with it,
-  from 137–471 MB there to 600–907 MB here (one run per fixture). Against the M2 Max figures, the CPU list
-  would save about 23 MB.
+  from 137–471 MB there to 600–907 MB here (one run per fixture). Against the M2 Max
+  figures, the CPU list would save about 23 MB.
 
 ### On a machine without a GPU
 

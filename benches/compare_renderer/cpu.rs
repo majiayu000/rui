@@ -169,8 +169,8 @@ fn on_pixels(bounds: Bounds, scale: f32) -> Option<Rect> {
 
 /// A clip in device pixels, rounded as the GPU backends round their scissors.
 fn clip_rect(bounds: Bounds, scale: f32) -> Rect {
-    let x = (bounds.x() * scale).round().max(0.0) as i32;
-    let y = (bounds.y() * scale).round().max(0.0) as i32;
+    let x = (bounds.x() * scale).round() as i32;
+    let y = (bounds.y() * scale).round() as i32;
     [
         x,
         y,
@@ -258,7 +258,8 @@ impl CpuRenderer {
         scale: f32,
     ) -> Result<(), RendererError> {
         let window = Bounds::from_xywh(0.0, 0.0, viewport.width, viewport.height);
-        let mut clips = vec![(window, [0, 0, self.size[0], self.size[1]])];
+        let buffer = [0, 0, self.size[0], self.size[1]];
+        let mut clips = vec![(window, buffer)];
         for primitive in scene.primitives() {
             let (visible, clip) = clips[clips.len() - 1];
             match primitive {
@@ -266,7 +267,7 @@ impl CpuRenderer {
                     let inner = visible
                         .intersection(bounds)
                         .unwrap_or(Bounds::from_xywh(0.0, 0.0, 0.0, 0.0));
-                    clips.push((inner, intersect(clip, clip_rect(inner, scale))));
+                    clips.push((inner, intersect(buffer, clip_rect(inner, scale))));
                 }
                 Primitive::PopClip => {
                     if clips.len() > 1 {
