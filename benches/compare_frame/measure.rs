@@ -7,7 +7,7 @@ use process_counters::thread_instructions_m;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(feature = "metal", feature = "wgpu")))]
 const GPU_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 
 fn percentile(values: &mut [f64], fraction: f64) -> f64 {
@@ -30,7 +30,7 @@ pub(super) fn measure(
     if serial && redraws > 0 {
         return Err("COMPARE_WGPU_SERIAL and COMPARE_GPU_REDRAWS cannot be combined".into());
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", any(feature = "metal", feature = "wgpu")))]
     {
         gpu_time::install();
         gpu_time::take();
@@ -50,7 +50,7 @@ pub(super) fn measure(
             harness.redraw(turn, redraws)?;
         }
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", any(feature = "metal", feature = "wgpu")))]
     if serial {
         gpu_time::take();
     }
@@ -59,6 +59,7 @@ pub(super) fn measure(
     let mut thread_instructions = Vec::with_capacity(samples);
     let (mut draw_calls, mut instances) = (Vec::new(), Vec::new());
     let mut completion_ms = Vec::new();
+    let mut redrawn = Vec::new();
     // One process-wide CPU/wall interval around steady sampling, not a timer
     // per frame. Serial mode includes its fence waits in this wall time.
     #[cfg(target_os = "linux")]
@@ -80,6 +81,7 @@ pub(super) fn measure(
             completion_ms.push(t0.elapsed().as_secs_f64() * 1e3);
         }
         let (calls, drawn) = harness.renderer.last_frame_stats();
+        redrawn.extend(harness.renderer.redrawn_percent());
         draw_calls.push(f64::from(calls));
         instances.push(f64::from(drawn));
         if redraws > 0 {
@@ -104,8 +106,8 @@ pub(super) fn measure(
     gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
     let memory = process_counters::memory_mb();
     let memory_label = process_counters::MEMORY_LABEL;
-    #[cfg(target_os = "macos")]
-    let gpu = {
+    #[cfg(all(target_os = "macos", any(feature = "metal", feature = "wgpu")))]
+    let gpu = if redrawn.is_empty() {
         std::thread::sleep(GPU_SETTLE);
         let tagged = gpu_time::take_tagged();
         let mut gpu_ms = if harness.renderer.one_buffer_per_frame() {
@@ -144,9 +146,16 @@ pub(super) fn measure(
             percentile(&mut gpu_ms, 0.5),
             percentile(&mut gpu_ms, 0.95),
         )
+    } else {
+        String::new()
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(all(target_os = "macos", any(feature = "metal", feature = "wgpu"))))]
     let gpu = String::new();
+    let redrawn = if redrawn.is_empty() {
+        String::new()
+    } else {
+        format!(" redrawn_pct={:.2}", percentile(&mut redrawn, 0.5))
+    };
     let queue = if serial {
         format!(
             " gpu_queue=single completion_ms_p50={:.3} completion_ms_p95={:.3}",
@@ -168,7 +177,7 @@ pub(super) fn measure(
     #[cfg(not(target_os = "linux"))]
     let thread = "";
     println!(
-        "rui {case} cold_instructions_m={:.2} cold_ms={:.3} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} {memory_label}={memory:.1} draw_calls={:.0} instances={:.0}{thread}{gpu}{queue}{cpu}",
+        "rui {case} cold_instructions_m={:.2} cold_ms={:.3} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} {memory_label}={memory:.1} draw_calls={:.0} instances={:.0}{redrawn}{thread}{gpu}{queue}{cpu}",
         cold.0,
         cold.1,
         percentile(&mut instructions, 0.5),
@@ -183,7 +192,7 @@ pub(super) fn measure(
 
 /// GPU busy time for each tag in `tags`, summed over the command buffers tagged
 /// with it; `None` when a tag has none.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(feature = "metal", feature = "wgpu")))]
 fn summed_per_tag(
     tagged: &[(usize, f64)],
     tags: impl IntoIterator<Item = usize>,

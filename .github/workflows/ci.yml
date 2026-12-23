@@ -131,6 +131,14 @@ jobs:
             tee "$RUNNER_TEMP/rui-linux-cpu.txt"
           grep -Eq '^rui list_virtual_100k .* process_cpu_percent=[0-9]+[.][0-9]+( |$)' "$RUNNER_TEMP/rui-linux-cpu.txt"
 
+      - name: Draw three fixtures without a GPU
+        # The prototype of docs/cpu-renderer-evaluation.md, in a build with no GPU API.
+        env:
+          RUI_COMPARE_BACKEND: cpu
+        run: |
+          cargo bench --locked --no-default-features --bench compare_frame -- \
+            cpu_pixels list_full text_paragraphs quad_grid
+
       - name: Library tests without Metal
         run: cargo test --locked --no-default-features --features winit --lib
 

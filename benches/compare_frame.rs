@@ -20,7 +20,11 @@
 //! RUI's wgpu backend (on Metal underneath) instead, to measure what that backend
 //! costs against the Metal one on the same fixtures.
 //!
-//! On Linux only the wgpu backend exists, and there is no GPU time (it is read from
+//! `RUI_COMPARE_BACKEND=cpu` draws the plain fixtures with the CPU prototype instead,
+//! in any build, `--no-default-features` included; `cpu_pixels` checks its pixels. See
+//! `docs/cpu-renderer-evaluation.md`.
+//!
+//! On Linux only the wgpu and CPU ones exist, and there is no GPU time (it is read from
 //! Metal command buffers). Instructions and memory come from `process_counters`, which
 //! says how they differ from macOS's; `thread_instructions_m` is the main thread's
 //! share, without the threads a software Vulkan driver renders on.
@@ -59,6 +63,7 @@ const CASES: [&str; 20] = [
     "workbench_pane",
     "workbench_full",
 ];
+mod compare_cpu;
 mod compare_editor;
 mod compare_grid;
 #[path = "compare_frame/measure.rs"]
@@ -77,17 +82,14 @@ use compare_editor::{
 use compare_grid::{CELL, ChangedCell, GRID, changed_cell, quad_grid, static_grid};
 #[path = "../benchmarks/complex_text.rs"]
 mod complex_text;
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", any(feature = "metal", feature = "wgpu")))]
 #[path = "../benchmarks/gpui_compare/gpu_time.rs"]
 mod gpu_time;
 #[path = "compare_frame/process_counters.rs"]
 mod process_counters;
 
-#[cfg(not(any(all(target_os = "macos", feature = "metal"), feature = "wgpu")))]
-compile_error!("compare_frame draws with Metal (macOS) or needs `--features wgpu`");
-
 /// The parts of `gpu_time` the frames call, without its Metal timing.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(all(target_os = "macos", any(feature = "metal", feature = "wgpu"))))]
 mod gpu_time {
     pub const WARMUP_FRAMES: usize = 10;
     pub const OUTSIDE_SAMPLE: usize = usize::MAX;
@@ -477,6 +479,8 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
                 harness.app_frame(&mut context, &mut root, &mut build, viewport)
             })?;
         }
+        // Named only: a check of the CPU prototype, not a measurement.
+        "cpu_pixels" => compare_cpu::check_pixels()?,
         "list_virtual_1k" | "list_virtual_100k" => {
             let count = if case == "list_virtual_1k" {
                 1_000
@@ -509,6 +513,7 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(quad_grid(turn % (GRID.0 * GRID.1)), viewport)
             })?;
+            harness.save_png_if_asked(case, viewport)?;
         }
         // `quad_grid` as a static grid in a view that is never notified, so its
         // paint is replayed, under the changed cell in a view of its own.

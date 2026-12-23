@@ -106,7 +106,8 @@ Six earlier startup runs at a load of about 130 gave 214–354 ms for software a
 
 - **Slint's software renderer has the smallest footprint**: 28–47 MB against RUI's
   56–68 MB, pixel buffer included, with no GPU device at all. It runs where there is
-  no GPU.
+  no GPU. What that would take in RUI is in
+  [the CPU renderer evaluation](cpu-renderer-evaluation.md).
 - **Slint's software renderer redraws only what changed** when the change is
   local: 11% of the window for the paragraph edit, 0.02% for the grid. RUI redraws
   the whole window every frame; its GPU does that in about 0.15 ms here.
