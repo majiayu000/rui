@@ -279,7 +279,9 @@ impl PathGeometry {
         let bottom = top + size;
         let column = |x: f32| (x / size).floor() as i64;
         // Tiles are cut to the visible area; columns are whole tiles.
-        let (first, last) = (column(band.area[0]), column(band.area[2] - 1e-3));
+        // An area narrower than the tolerance still has the column it starts in.
+        let first = column(band.area[0]);
+        let last = column(band.area[2] - 1e-3).max(first);
         let count = (last - first + 1) as usize;
         // One more than the columns, for edges wholly right of them.
         columns.resize(columns.len().max(count + 1), ColumnEdges::default());

@@ -342,3 +342,18 @@ fn scratch_used_again_gives_the_same_tiles() {
         }
     }
 }
+
+/// A visible area starting at a tile's side and narrower than the tolerance
+/// for its right side still has a column for the edges passing over it.
+#[test]
+fn a_sliver_at_a_tile_side_is_tiled() {
+    let path = geometry(&[(0.0, 0.0), (100.0, 0.0), (0.0, 100.0)], None);
+    let (tiles, edges) = tiled(&path, [16.0, 0.0, 16.0005, 90.0]);
+    assert!(!tiles.is_empty());
+    for tile in &tiles {
+        assert_eq!(tile.bounds[0], 16.0);
+        assert!(tile.bounds[2] > 0.0);
+        let [first, count] = tile.edges;
+        assert!((first + count) as usize <= edges.len());
+    }
+}
