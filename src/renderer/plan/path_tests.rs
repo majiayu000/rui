@@ -65,15 +65,16 @@ fn stroke_covers_segments_once_with_butt_ends() {
 }
 
 fn tiled(geometry: &PathGeometry, visible: [f32; 4]) -> (Vec<GpuPathTile>, Vec<[f32; 4]>) {
+    tiled_with(geometry, visible, &mut TileScratch::default())
+}
+
+fn tiled_with(
+    geometry: &PathGeometry,
+    visible: [f32; 4],
+    scratch: &mut TileScratch,
+) -> (Vec<GpuPathTile>, Vec<[f32; 4]>) {
     let (mut tiles, mut edges) = (Vec::new(), Vec::new());
-    geometry.push_tiles(
-        Rgba::WHITE,
-        1.0,
-        visible,
-        &mut TileScratch::default(),
-        &mut tiles,
-        &mut edges,
-    );
+    geometry.push_tiles(Rgba::WHITE, 1.0, visible, scratch, &mut tiles, &mut edges);
     (tiles, edges)
 }
 
@@ -286,5 +287,73 @@ fn tiles_cut_by_the_visible_area_keep_what_is_inside() {
                 );
             }
         }
+    }
+}
+
+/// Tiling leaves nothing behind in its scratch: any path after any other, cut
+/// on any side, gets the tiles it gets alone, and they cover what it covers.
+#[test]
+fn scratch_used_again_gives_the_same_tiles() {
+    let mut state = 0x5eed_0388_u64;
+    let mut random = |low: f32, high: f32| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        low + (state >> 40) as f32 / (1u64 << 24) as f32 * (high - low)
+    };
+    let mut scratch = TileScratch::default();
+    for case in 0..300 {
+        // Few edges over many bands, and many over a few.
+        let count = if case % 2 == 0 { 3 } else { 40 };
+        let (width, height) = (random(1.0, 260.0), random(1.0, 260.0));
+        let snap = case % 3 == 0;
+        let points: Vec<(f32, f32)> = (0..count)
+            .map(|_| (random(-60.0, width), random(-60.0, height)))
+            // On tile corners, where edges cross no column or row.
+            .map(|(x, y)| match snap {
+                true => ((x / 16.0).round() * 16.0, (y / 16.0).round() * 16.0),
+                false => (x, y),
+            })
+            .collect();
+        let path = geometry(&points, None);
+        if path.edges.is_empty() {
+            continue;
+        }
+        let (x, y) = (random(-40.0, 60.0), random(-40.0, 60.0));
+        let visible = [x, y, x + random(70.0, 200.0), y + random(1.0, 200.0)].map(f32::round);
+        let (fresh, fresh_edges) = tiled(&path, visible);
+        let (tiles, edges) = tiled_with(&path, visible, &mut scratch);
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&tiles),
+            bytemuck::cast_slice::<_, u8>(&fresh),
+            "case {case}"
+        );
+        assert_eq!(edges, fresh_edges, "case {case}");
+        for row in (visible[1] as i32..visible[3] as i32).step_by(3) {
+            for column in (visible[0] as i32..visible[2] as i32).step_by(3) {
+                let point = [column as f32 + 0.5, row as f32 + 0.5];
+                let whole = coverage(&path.edges, point);
+                let tiled = tile_coverage(&tiles, &edges, point);
+                assert!(
+                    (whole - tiled).abs() < 2e-3,
+                    "case {case} at {point:?}: {whole} vs {tiled}"
+                );
+            }
+        }
+    }
+}
+
+/// A visible area starting at a tile's side and narrower than the tolerance
+/// for its right side still has a column for the edges passing over it.
+#[test]
+fn a_sliver_at_a_tile_side_is_tiled() {
+    let path = geometry(&[(0.0, 0.0), (100.0, 0.0), (0.0, 100.0)], None);
+    let (tiles, edges) = tiled(&path, [16.0, 0.0, 16.0005, 90.0]);
+    assert!(!tiles.is_empty());
+    for tile in &tiles {
+        assert_eq!(tile.bounds[0], 16.0);
+        assert!(tile.bounds[2] > 0.0);
+        let [first, count] = tile.edges;
+        assert!((first + count) as usize <= edges.len());
     }
 }
