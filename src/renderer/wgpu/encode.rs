@@ -17,6 +17,13 @@ const OFFSET_ALIGNMENT: usize = 256;
 /// Smallest frame buffer allocated, so small frames reuse one buffer.
 const MIN_FRAME_BUFFER_BYTES: usize = 64 * 1024;
 
+/// A path buffer over this size is given back once frames stop needing it.
+const MAX_IDLE_PATH_BUFFER_BYTES: u64 = 1024 * 1024;
+
+/// Frames in a row that must fit a quarter of the path buffer before it is
+/// replaced by a smaller one, so a scene that comes and goes keeps its buffer.
+const PATH_BUFFER_IDLE_FRAMES: u32 = 60;
+
 /// Uniform data passed to shaders
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -35,6 +42,43 @@ pub(super) struct PathBuffer {
     edges: usize,
     /// The arena this buffer holds.
     kept: ArenaMark,
+    /// Frames in a row that needed at most a quarter of the buffer.
+    idle_frames: u32,
+}
+
+impl PathBuffer {
+    const TILE: usize = std::mem::size_of::<GpuPathTile>();
+    const EDGE: usize = std::mem::size_of::<[f32; 4]>();
+
+    /// Capacities for at least `tiles` and `edges`, where the edges start, and
+    /// the buffer's size in bytes.
+    fn layout(tiles: usize, edges: usize) -> (usize, usize, u64, u64) {
+        let (tiles, edges) = (tiles.next_power_of_two(), edges.next_power_of_two());
+        let edges_at = (tiles * Self::TILE).next_multiple_of(OFFSET_ALIGNMENT);
+        let size = edges_at + edges * Self::EDGE;
+        (tiles, edges, edges_at as u64, size as u64)
+    }
+
+    /// Whether the buffer holds a frame of `tiles` and `edges` and is not to be
+    /// given back for a smaller one.
+    fn keep_for(&mut self, tiles: usize, edges: usize) -> bool {
+        if self.tiles < tiles || self.edges < edges {
+            return false;
+        }
+        let (_, _, _, needed) = Self::layout(tiles, edges);
+        let size = self.buffer.size();
+        if size <= MAX_IDLE_PATH_BUFFER_BYTES || needed > size / 4 {
+            self.idle_frames = 0;
+        } else {
+            self.idle_frames += 1;
+        }
+        self.idle_frames < PATH_BUFFER_IDLE_FRAMES
+    }
+
+    #[cfg(test)]
+    pub(super) fn size(&self) -> u64 {
+        self.buffer.size()
+    }
 }
 
 /// A frame drawn into a kept texture and copied to `copy_to`.
@@ -414,29 +458,30 @@ impl WgpuRenderer {
     /// Writes the frame's path tiles and edges into the path buffer, all but
     /// the arena it already holds, and returns it with their bindings.
     fn write_paths(&mut self, frame: &FrameData<ImageTexture>) -> (wgpu::Buffer, [(u64, u64); 2]) {
-        const TILE: usize = std::mem::size_of::<GpuPathTile>();
-        const EDGE: usize = std::mem::size_of::<[f32; 4]>();
+        const TILE: usize = PathBuffer::TILE;
+        const EDGE: usize = PathBuffer::EDGE;
         // A binding may not be empty.
         let (tiles, edges) = (frame.path_tiles.len().max(1), frame.path_edges.len().max(1));
-        let paths = match self.paths.take() {
-            Some(paths) if paths.tiles >= tiles && paths.edges >= edges => paths,
-            _ => {
-                let (tiles, edges) = (tiles.next_power_of_two(), edges.next_power_of_two());
-                let edges_at = (tiles * TILE).next_multiple_of(OFFSET_ALIGNMENT);
-                PathBuffer {
-                    buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("rui paths"),
-                        size: (edges_at + edges * EDGE) as u64,
-                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                        mapped_at_creation: false,
-                    }),
-                    tiles,
-                    edges_at: edges_at as u64,
-                    edges,
-                    kept: ArenaMark::default(),
-                }
+        let kept = self
+            .paths
+            .take()
+            .and_then(|mut paths| paths.keep_for(tiles, edges).then_some(paths));
+        let paths = kept.unwrap_or_else(|| {
+            let (tiles, edges, edges_at, size) = PathBuffer::layout(tiles, edges);
+            PathBuffer {
+                buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("rui paths"),
+                    size,
+                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                tiles,
+                edges_at,
+                edges,
+                kept: ArenaMark::default(),
+                idle_frames: 0,
             }
-        };
+        });
         let mark = frame.kept_paths();
         let kept = paths.kept;
         let (from_tiles, from_edges) =
