@@ -41,7 +41,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use taffy::prelude::TaffyTree;
 
-const CASES: [&str; 20] = [
+const CASES: [&str; 22] = [
     "startup",
     "list_full",
     "list_full_rows",
@@ -62,6 +62,8 @@ const CASES: [&str; 20] = [
     "terminal_rows",
     "workbench_pane",
     "workbench_full",
+    "stream_full",
+    "stream_rows",
 ];
 mod compare_cpu;
 mod compare_editor;
@@ -71,6 +73,8 @@ mod compare_measure;
 use compare_measure::measure;
 mod compare_paths;
 mod compare_renderer;
+#[cfg(feature = "markdown")]
+mod compare_stream;
 mod compare_terminal;
 mod compare_workbench;
 #[path = "../benchmarks/gpui_compare/workbench_data.rs"]
@@ -617,6 +621,10 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
         }
         "workbench_pane" => compare_workbench::run(case, false)?,
         "workbench_full" => compare_workbench::run(case, true)?,
+        #[cfg(feature = "markdown")]
+        "stream_full" | "stream_rows" => compare_stream::run(case)?,
+        #[cfg(not(feature = "markdown"))]
+        "stream_full" | "stream_rows" => eprintln!("{case} skipped: needs `--features markdown`"),
         _ => return Err(format!("unknown case {case}; cases: {}", CASES.join(" ")).into()),
     }
     Ok(())

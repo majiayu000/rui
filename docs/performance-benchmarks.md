@@ -105,3 +105,33 @@ STRESS_ROWS=500 cargo bench --bench stress_frame
 ```
 
 It prints JSON with the cost of each frame stage on 2000 rows (a background and two texts each), by default: milliseconds and retired instructions for the whole process. Compare instructions across runs, since milliseconds move with machine load. `pixel_checksum` hashes one rendered frame, so a renderer optimisation should leave it unchanged. `footprint_mb` is the process's physical footprint after start, after the first layout and at the end. It reports only: it has no baseline and fails nothing yet.
+
+## Streaming conversation
+
+`compare_frame` draws the conversation of `examples/streaming_reply.rs`: 32 settled
+Markdown replies above one that grows by a chunk per frame. `stream_full` builds every
+reply again each frame. `stream_rows` keeps each reply in an entity, as the example
+does, and notifies only the growing one.
+
+```sh
+COMPARE_SAMPLES=54 cargo bench --bench compare_frame -- stream_full stream_rows
+```
+
+54 samples after 10 warm-up frames are 64 chunks. Each case prints a hash of its last
+frame's text and of its pixels, read back from the renderer.
+
+Apple M3 Max, macOS 26.5.1, on db78e2d plus these cases, a 656x480 window at
+scale 2 drawn offscreen by Metal. Five rounds, the two cases alternating, each in its
+own process; the load average was 11 on 16 cores. CPU milliseconds per frame:
+
+| Round | Full p50 | Rows p50 | Full p95 | Rows p95 | Full instr. (M) | Rows instr. (M) |
+|---|---|---|---|---|---|---|
+| 1 | 0.226 | 0.151 | 0.253 | 0.190 | 3.31 | 2.04 |
+| 2 | 0.247 | 0.151 | 0.572 | 0.181 | 3.33 | 2.06 |
+| 3 | 0.226 | 0.163 | 0.253 | 0.204 | 3.31 | 2.05 |
+| 4 | 0.245 | 0.166 | 0.304 | 0.197 | 3.34 | 2.03 |
+| 5 | 0.233 | 0.149 | 0.252 | 0.176 | 3.30 | 2.05 |
+
+Kept rows take 38% fewer instructions and 318 allocations a frame against 1 104. In
+every round both cases ended with the same text (`4caab8138d04a226`) and the same
+pixels (`33f8e699c46e231d`).
