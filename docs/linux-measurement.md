@@ -85,28 +85,35 @@ for. Run them from a clean checkout on an otherwise idle machine.
    usually in `/usr/share/vulkan/icd.d`, and check again.
 
 4. Measure. Each case gets its own process, so memory and CPU use belong to that
-   case, and the queue modes alternate:
+   case, and the queue modes alternate. `runs.txt` gets each run's start and end
+   time and exit status, to match the GPU samples to a case:
 
    ```bash
    export COMPARE_SAMPLES=5000
    for repeat in 1 2 3; do
      for case in list_full list_virtual_100k text_paragraphs paths_deformed quad_grid_cached; do
        for serial in 0 1; do
-         COMPARE_WGPU_SERIAL=$serial "$bin" "$case" >"$out/$case.serial$serial.$repeat.txt" 2>&1
+         run=$case.serial$serial.$repeat
+         start=$(date '+%F %T.%3N')
+         COMPARE_WGPU_SERIAL=$serial "$bin" "$case" >"$out/$run.txt" 2>&1
+         status=$?
+         echo "$run start=$start end=$(date '+%F %T.%3N') exit=$status"
        done
      done
-   done
+   done | tee "$out/runs.txt"
    ```
 
-   Sample the GPU in another terminal meanwhile, with timestamps, and keep the raw
-   log: `nvidia-smi --query-gpu=timestamp,utilization.gpu,clocks.gr --format=csv -lms 100`
+   Every line must end in `exit=0`. Sample the GPU in another terminal meanwhile
+   and keep the raw log:
+   `nvidia-smi --query-gpu=timestamp,utilization.gpu,clocks.gr --format=csv -lms 100`
    on NVIDIA, `gpu_busy_percent` under `/sys/class/drm/card*/device/` on AMD, or
-   `intel_gpu_top` on Intel. The default 60 samples can finish between two readings.
-   Raise `COMPARE_SAMPLES` if a case still runs for only a few seconds, and use one
-   value for both modes.
+   `intel_gpu_top` on Intel. Add the time to each reading if the tool doesn't print
+   it. The default 60 samples can finish between two readings. Raise
+   `COMPARE_SAMPLES` if a case still runs for only a few seconds, and use one value
+   for both modes.
 
-5. Compare the pixels of the two modes. The path cases read their output directory
-   from `COMPARE_PNG` and the others from `RUI_COMPARE_PNG`, so set both:
+5. Compare the pixels of the two modes. `paths_deformed` reads its output
+   directory from `COMPARE_PNG` and `list_full` from `RUI_COMPARE_PNG`, so set both:
 
    ```bash
    export COMPARE_SAMPLES=2
