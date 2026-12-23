@@ -94,7 +94,7 @@ that cannot touch it, so a backend only has to:
 
 Feature `wgpu` (off by default) adds two dependencies:
 
-- `wgpu` 29 (MSRV 1.87), default features off; `std`, `parking_lot`, `wgsl`,
+- `wgpu` 30 (29 at first; MSRV 1.87), default features off; `std`, `parking_lot`, `wgsl`,
   `metal`, `vulkan`, `dx12`. GLES and WebGPU are left out: the sprite pipeline
   reads six storage buffers in the vertex stage, which downlevel GL does not
   offer. `raw-window-handle` comes with it and is not used directly yet.
