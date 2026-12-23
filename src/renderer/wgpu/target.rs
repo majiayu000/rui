@@ -233,7 +233,9 @@ impl WgpuRenderer {
             .recv()
             .map_err(|_| RendererError::render_failed("wgpu readback was dropped"))?
             .map_err(|err| RendererError::render_failed(format!("wgpu readback failed: {err}")))?;
-        let mapped = buffer.get_mapped_range(..);
+        let mapped = buffer
+            .get_mapped_range(..)
+            .map_err(|err| RendererError::render_failed(format!("wgpu readback failed: {err}")))?;
         let mut pixels = Vec::with_capacity((row * height) as usize);
         for padded in mapped.chunks_exact(padded_row as usize) {
             pixels.extend_from_slice(&padded[..row as usize]);

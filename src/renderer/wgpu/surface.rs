@@ -112,7 +112,7 @@ impl WindowSurface {
             ..Default::default()
         });
         renderer.render_retained_to(scene, target, &view, self.size(), viewport_size)?;
-        frame.present();
+        renderer.queue().present(frame);
         if suboptimal {
             self.surface.configure(renderer.device(), &self.config);
         }

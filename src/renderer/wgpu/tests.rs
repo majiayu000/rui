@@ -9,7 +9,7 @@
 //! every channel of every pixel is within [`MAX_LEVELS`] and at most
 //! [`MAX_EDGE_SHARE`] of its pixels differ by more than [`EDGE_LEVELS`].
 //!
-//! Measured on an M-series Mac (wgpu 29 over Metal): the fixture and the
+//! Measured on an M-series Mac (wgpu 29 and 30 over Metal): the fixture and the
 //! retained frames are identical; of the 48 random scenes 44 are identical,
 //! three differ by 1 level and one by 4 levels on 0.17% of its pixels. The
 //! limits leave room for other GPUs, not for a missing or misordered draw,

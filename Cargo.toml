@@ -94,7 +94,7 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std", "blo
 
 # wgpu rendering. The sprite pipeline needs vertex-stage storage buffers,
 # so the wasm target uses WebGPU. Native entry points block with pollster.
-wgpu = { version = "29", default-features = false, features = ["std", "parking_lot", "wgsl", "metal", "vulkan", "dx12"], optional = true }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "metal", "vulkan", "dx12"], optional = true }
 pollster = { version = "0.4", optional = true }
 winit = { version = "0.30", optional = true }
 # Plain text only, so arboard's image support stays off. On Wayland it uses the
@@ -140,7 +140,7 @@ serde_json = { version = "1", optional = true }
 libc = "0.2"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { version = "29", default-features = false, features = ["webgpu"], optional = true }
+wgpu = { version = "30.0.2", default-features = false, features = ["webgpu"], optional = true }
 web-time = "1"
 
 # winit 0.30 file-drop events include paths but omit the drop position.
