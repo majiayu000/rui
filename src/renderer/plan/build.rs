@@ -146,10 +146,13 @@ fn scissor_rect(clip: Option<Bounds>, scale_factor: f32, drawable_size: Size) ->
         };
     }
 
-    let x = (bounds.x() * scale_factor).round().max(0.0) as u64;
-    let y = (bounds.y() * scale_factor).round().max(0.0) as u64;
-    let mut width = (bounds.width() * scale_factor).round().max(0.0) as u64;
-    let mut height = (bounds.height() * scale_factor).round().max(0.0) as u64;
+    // What lies left of or above the drawable is cut off, not moved into it.
+    let cut = |start: f32, length: f32| (start.max(0.0), length + start.min(0.0));
+    let device = |value: f32| (value * scale_factor).round().max(0.0) as u64;
+    let (left, visible_width) = cut(bounds.x(), bounds.width());
+    let (top, visible_height) = cut(bounds.y(), bounds.height());
+    let (x, y) = (device(left), device(top));
+    let (mut width, mut height) = (device(visible_width), device(visible_height));
 
     let max_w = drawable_size.width as u64;
     let max_h = drawable_size.height as u64;
@@ -694,5 +697,24 @@ impl<T: Clone> FramePlanner<T> {
         }
         flush(frame, run, extent);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edges(clip: Bounds) -> [u64; 4] {
+        let rect = scissor_rect(Some(clip), 2.0, Size::new(200.0, 100.0));
+        [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]
+    }
+
+    #[test]
+    fn a_clip_past_the_left_or_top_ends_where_its_bounds_do() {
+        let clip = Bounds::from_xywh;
+        assert_eq!(edges(clip(-10.0, -5.0, 30.0, 25.0)), [0, 0, 40, 40]);
+        assert_eq!(edges(clip(-30.0, 5.0, 20.0, 10.0))[2], 0, "all of it past");
+        assert_eq!(edges(clip(10.0, 5.0, 30.0, 25.0)), [20, 10, 80, 60]);
+        assert_eq!(edges(clip(90.0, 40.0, 30.0, 25.0)), [180, 80, 200, 100]);
     }
 }

@@ -36,6 +36,10 @@ All notable project changes should be recorded here.
     nothing instead of failing as an unsupported bitmap.
 - The wgpu backend gives back a path buffer over 1 MiB once 60 frames in a row
   need at most a quarter of it. It kept the largest one a scene had needed (#413).
+- A clip that starts left of or above the window ends where its bounds do. It kept
+  its full width and height from the window's edge, so its content showed past its
+  right or bottom side by as much as was cut off. Images fitted to their bounds
+  are clipped the same way.
 
 ## 0.3.0-rc.1
 
