@@ -40,6 +40,88 @@ The CPU percentage is not system or GPU utilization. On lavapipe it includes CPU
 
 Where the counter cannot be opened, the bench prints `NaN` and says why on stderr.
 
+## Running on a physical GPU
+
+These steps collect what [#414](https://github.com/majiayu000/rui/issues/414) asks
+for. Run them from a clean checkout on an otherwise idle machine.
+
+1. Record the machine. `vulkaninfo` is in `vulkan-tools`:
+
+   ```bash
+   out=target/linux-gpu
+   mkdir -p "$out/png-default" "$out/png-serial"
+   {
+     git rev-parse HEAD
+     uname -srm
+     lscpu
+     vulkaninfo --summary
+     cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
+     powerprofilesctl get
+   } >"$out/machine.txt" 2>&1
+   ```
+
+   The last two lines may be missing on some systems; write down the power profile
+   by hand then. The target is always 2880x1800, whatever the display is.
+
+2. Allow the instruction counter. It needs `kernel.perf_event_paranoid` at 2 or
+   below, and some distributions ship 4. This lasts until the next reboot:
+
+   ```bash
+   sudo sysctl kernel.perf_event_paranoid=2
+   ```
+
+3. Build, then check the adapter and the counter with a short run:
+
+   ```bash
+   cargo bench --locked --no-run --bench compare_frame --no-default-features --features wgpu
+   bin=target/release/deps/compare_frame-...   # the path cargo printed
+   export RUI_COMPARE_BACKEND=wgpu
+   COMPARE_SAMPLES=2 "$bin" quad_grid_cached
+   ```
+
+   The `compare_frame backend=... device=...` line must name the Vulkan backend and
+   the physical GPU. The bench takes wgpu's default adapter. If that is the wrong
+   one, export `VK_DRIVER_FILES` with the path of the right driver's JSON file,
+   usually in `/usr/share/vulkan/icd.d`, and check again.
+
+4. Measure. Each case gets its own process, so memory and CPU use belong to that
+   case, and the queue modes alternate:
+
+   ```bash
+   export COMPARE_SAMPLES=5000
+   for repeat in 1 2 3; do
+     for case in list_full list_virtual_100k text_paragraphs paths_deformed quad_grid_cached; do
+       for serial in 0 1; do
+         COMPARE_WGPU_SERIAL=$serial "$bin" "$case" >"$out/$case.serial$serial.$repeat.txt" 2>&1
+       done
+     done
+   done
+   ```
+
+   Sample the GPU in another terminal meanwhile, with timestamps, and keep the raw
+   log: `nvidia-smi --query-gpu=timestamp,utilization.gpu,clocks.gr --format=csv -lms 100`
+   on NVIDIA, `gpu_busy_percent` under `/sys/class/drm/card*/device/` on AMD, or
+   `intel_gpu_top` on Intel. The default 60 samples can finish between two readings.
+   Raise `COMPARE_SAMPLES` if a case still runs for only a few seconds, and use one
+   value for both modes.
+
+5. Compare the pixels of the two modes. The path cases read their output directory
+   from `COMPARE_PNG` and the others from `RUI_COMPARE_PNG`, so set both:
+
+   ```bash
+   export COMPARE_SAMPLES=2
+   RUI_COMPARE_PNG="$out/png-default" COMPARE_PNG="$out/png-default" "$bin" list_full paths_deformed
+   COMPARE_WGPU_SERIAL=1 RUI_COMPARE_PNG="$out/png-serial" COMPARE_PNG="$out/png-serial" "$bin" list_full paths_deformed
+   for case in list_full paths_deformed; do
+     cmp "$out/png-default/rui_$case.png" "$out/png-serial/rui_$case.png" && echo "$case: same pixels"
+   done
+   ```
+
+Report `ms_p50`/`ms_p95` (CPU-side frame time, which in the default queue includes
+waiting for the oldest of three frames) apart from `completion_ms_p50`/`completion_ms_p95`
+(serial runs only). `instructions_m` is the whole process and `thread_instructions_m`
+the main thread.
+
 ## Hardware counters were not available
 
 Neither Linux machine available exposes the CPU's instruction counter:
