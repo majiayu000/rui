@@ -78,6 +78,22 @@ the rounds; instructions, allocations and memory hardly moved. MB are 1 048 576 
   from 137–471 MB there to 600–907 MB here (one run per fixture). Against the M2 Max figures, the CPU list
   would save about 23 MB.
 
+### On a machine without a GPU
+
+GitHub's `ubuntu-24.04` runner, the same build with no GPU API, 20 frames after 10
+warm-up frames, one run, each case in its own process
+([log](https://github.com/majiayu000/rui/actions/runs/51248998847)). The fonts are
+DejaVu there. Instructions are not available on that runner, and memory is private
+dirty pages rather than a footprint.
+
+| Fixture | Redrawn | ms p50 | ms p95 | Private dirty MB |
+|---|---|---|---|---|
+| `list_full` | 6.2% | 1.81 | 1.88 | 35.7 |
+| `text_paragraphs` | 1.1% | 0.48 | 0.50 | 28.6 |
+| `quad_grid` | 0.02% | 0.62 | 0.62 | 27.4 |
+
+CI keeps the pixel check from there, without Metal's half.
+
 ## Not supported
 
 Each of these is an `UnsupportedPrimitive` error, not a wrong pixel:
