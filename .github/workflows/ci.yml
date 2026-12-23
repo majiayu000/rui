@@ -131,6 +131,12 @@ jobs:
             tee "$RUNNER_TEMP/rui-linux-cpu.txt"
           grep -Eq '^rui list_virtual_100k .* process_cpu_percent=[0-9]+[.][0-9]+( |$)' "$RUNNER_TEMP/rui-linux-cpu.txt"
 
+      - name: Draw three fixtures on the CPU
+        # The prototype of docs/cpu-renderer-evaluation.md; creates no GPU device.
+        env:
+          RUI_COMPARE_BACKEND: cpu
+        run: cargo test --locked --no-default-features --features winit --bench compare_frame -- cpu_pixels
+
       - name: Library tests without Metal
         run: cargo test --locked --no-default-features --features winit --lib
 

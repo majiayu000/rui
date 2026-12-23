@@ -1,6 +1,10 @@
 //! The renderer the comparison cases draw with: Metal, or with the `wgpu` feature and
 //! `RUI_COMPARE_BACKEND=wgpu`, RUI's wgpu backend (on Metal underneath on macOS, on
-//! Vulkan on Linux).
+//! Vulkan on Linux). `RUI_COMPARE_BACKEND=cpu` draws with the prototype in `cpu`,
+//! which needs no GPU, nor any renderer feature.
+pub mod cpu;
+
+use cpu::CpuRenderer;
 use rui::Size;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 use rui::renderer::RendererResourceLimits;
@@ -17,9 +21,8 @@ use std::collections::VecDeque;
 #[cfg(feature = "wgpu")]
 const MAX_FRAMES_IN_FLIGHT: usize = 3;
 
-/// Without Metal, the wgpu backend is the only one.
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
-const NO_METAL: &str = "Metal is macOS only: set RUI_COMPARE_BACKEND=wgpu";
+const NO_METAL: &str = "this build has no Metal: set RUI_COMPARE_BACKEND to wgpu or cpu";
 
 /// The renderer every case draws with, picked by `RUI_COMPARE_BACKEND`.
 #[allow(clippy::large_enum_variant)] // one per process
@@ -37,6 +40,7 @@ pub enum BenchRenderer {
         in_flight: VecDeque<wgpu::SubmissionIndex>,
         serial: bool,
     },
+    Cpu(CpuRenderer),
 }
 
 /// A renderer being created on another thread.
@@ -45,6 +49,7 @@ pub enum PendingBenchRenderer {
     Metal(PendingMetalRenderer),
     #[cfg(feature = "wgpu")]
     Wgpu(std::thread::JoinHandle<Result<WgpuRenderer, RendererError>>),
+    Cpu,
 }
 
 impl PendingBenchRenderer {
@@ -58,16 +63,27 @@ impl PendingBenchRenderer {
                     .join()
                     .map_err(|_| "wgpu renderer thread panicked")??,
             ),
+            Self::Cpu => BenchRenderer::Cpu(CpuRenderer::new()),
         })
     }
 }
 
-fn wgpu_requested() -> Result<bool, Box<dyn std::error::Error>> {
+#[derive(PartialEq)]
+enum Backend {
+    Metal,
+    Wgpu,
+    Cpu,
+}
+
+fn requested() -> Result<Backend, Box<dyn std::error::Error>> {
     match std::env::var("RUI_COMPARE_BACKEND").as_deref() {
-        Err(_) | Ok("metal") => Ok(false),
-        Ok("wgpu") if cfg!(feature = "wgpu") => Ok(true),
+        Err(_) | Ok("metal") => Ok(Backend::Metal),
+        Ok("wgpu") if cfg!(feature = "wgpu") => Ok(Backend::Wgpu),
         Ok("wgpu") => Err("RUI_COMPARE_BACKEND=wgpu needs `--features wgpu`".into()),
-        Ok(other) => Err(format!("RUI_COMPARE_BACKEND must be metal or wgpu, not {other}").into()),
+        Ok("cpu") => Ok(Backend::Cpu),
+        Ok(other) => {
+            Err(format!("RUI_COMPARE_BACKEND must be metal, wgpu or cpu, not {other}").into())
+        }
     }
 }
 
@@ -88,12 +104,12 @@ impl Drop for BenchRenderer {
 
 impl BenchRenderer {
     pub fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        #[cfg(feature = "wgpu")]
-        if wgpu_requested()? {
-            return Ok(Self::wgpu(WgpuRenderer::new()?));
+        match requested()? {
+            #[cfg(feature = "wgpu")]
+            Backend::Wgpu => Ok(Self::wgpu(WgpuRenderer::new()?)),
+            Backend::Cpu => Ok(Self::Cpu(CpuRenderer::new())),
+            _ => Self::metal(),
         }
-        wgpu_requested()?;
-        Self::metal()
     }
 
     #[cfg(feature = "wgpu")]
@@ -115,14 +131,16 @@ impl BenchRenderer {
     }
 
     pub fn spawn() -> Result<PendingBenchRenderer, Box<dyn std::error::Error>> {
-        let wgpu = wgpu_requested()?;
+        let backend = requested()?;
+        if backend == Backend::Cpu {
+            return Ok(PendingBenchRenderer::Cpu);
+        }
         #[cfg(feature = "wgpu")]
-        if wgpu {
+        if backend == Backend::Wgpu {
             return Ok(PendingBenchRenderer::Wgpu(std::thread::spawn(
                 WgpuRenderer::new,
             )));
         }
-        debug_assert!(!wgpu, "wgpu_requested refuses wgpu without the feature");
         #[cfg(all(target_os = "macos", feature = "metal"))]
         return Ok(PendingBenchRenderer::Metal(MetalRenderer::spawn(
             RendererResourceLimits::default(),
@@ -131,7 +149,7 @@ impl BenchRenderer {
         Err(NO_METAL.into())
     }
 
-    fn metal() -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn metal() -> Result<Self, Box<dyn std::error::Error>> {
         #[cfg(all(target_os = "macos", feature = "metal"))]
         return Ok(Self::Metal(MetalRenderer::new()?));
         #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -147,6 +165,7 @@ impl BenchRenderer {
         match self {
             #[cfg(all(target_os = "macos", feature = "metal"))]
             Self::Metal(renderer) => renderer.render_offscreen(scene, viewport, scale_factor),
+            Self::Cpu(renderer) => renderer.render(scene, viewport, scale_factor),
             #[cfg(feature = "wgpu")]
             Self::Wgpu {
                 renderer,
@@ -212,6 +231,16 @@ impl BenchRenderer {
             Self::Metal(_) => false,
             #[cfg(feature = "wgpu")]
             Self::Wgpu { serial, .. } => *serial,
+            Self::Cpu(_) => false,
+        }
+    }
+
+    /// The share of its buffer the CPU prototype redrew last; `None` on a GPU.
+    pub fn redrawn_percent(&self) -> Option<f64> {
+        match self {
+            Self::Cpu(renderer) => Some(renderer.redrawn_percent()),
+            #[allow(unreachable_patterns)] // without a GPU backend
+            _ => None,
         }
     }
 
@@ -247,11 +276,15 @@ impl BenchRenderer {
             Self::Wgpu { renderer, .. } => {
                 renderer.capture_frame_pixels_at_scale(scene, viewport, scale_factor)
             }
+            Self::Cpu(renderer) => {
+                renderer.render(scene, viewport, scale_factor)?;
+                Ok(renderer.pixels().to_vec())
+            }
         }
     }
 
     /// Whether each frame commits exactly one command buffer, as Metal's does.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", any(feature = "metal", feature = "wgpu")))]
     pub fn one_buffer_per_frame(&self) -> bool {
         #[cfg(feature = "metal")]
         return matches!(self, Self::Metal(_));
@@ -272,6 +305,7 @@ impl BenchRenderer {
                 let stats = renderer.last_frame_stats();
                 (stats.draw_calls, stats.instances)
             }
+            Self::Cpu(renderer) => renderer.last_frame_stats(),
         }
     }
 }
