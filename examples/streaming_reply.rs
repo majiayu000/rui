@@ -155,7 +155,7 @@ mod tests {
     use rui::core::event::{Cursor, KeyCode, KeyEvent, Modifiers, ScrollEvent};
     use rui::core::text_editing::ClipboardItem;
     use rui::renderer::Primitive;
-    use rui::testing::mount;
+    use rui::testing::{HeadlessSession, mount};
     use std::cell::{Cell, RefCell};
 
     fn text_y(primitives: &[Primitive], needle: &str) -> Option<f32> {
@@ -176,19 +176,29 @@ mod tests {
         }
     }
 
-    #[test]
-    fn history_selection_scroll_and_final_text_survive_the_stream() {
-        let clicked = Rc::new(RefCell::new(Vec::new()));
-        let active = Cell::new(None);
+    const WINDOW: Size = Size::new(656.0, 480.0);
+
+    type Clicked = Rc<RefCell<Vec<String>>>;
+
+    /// The conversation in a headless window, its active reply, and the links opened.
+    fn mounted() -> (
+        HeadlessSession<impl FnMut(&mut AppContext) -> Div, Div>,
+        Entity<Reply>,
+        Clicked,
+    ) {
+        let clicked = Clicked::default();
+        let sink = Rc::clone(&clicked);
+        let active = Rc::new(Cell::new(None));
+        let created = Rc::clone(&active);
         let view = Cell::new(None);
-        let mut session = mount(Size::new(656.0, 480.0), |cx| {
+        let session = mount(WINDOW, move |cx| {
             let view = view.get().unwrap_or_else(|| {
                 let replies = conversation_replies(cx);
-                active.set(Some(replies[HISTORY_COUNT]));
-                let clicked = Rc::clone(&clicked);
+                created.set(Some(replies[HISTORY_COUNT]));
+                let sink = Rc::clone(&sink);
                 let entity = cx.new_view(StreamingReply {
                     replies,
-                    on_link: Rc::new(move |url| clicked.borrow_mut().push(url.to_owned())),
+                    on_link: Rc::new(move |url| sink.borrow_mut().push(url.to_owned())),
                 });
                 view.set(Some(entity));
                 entity
@@ -196,7 +206,13 @@ mod tests {
             div().w_full().h_full().child(rui::elements::view(view))
         })
         .expect("mount");
-        let handle = active.get().expect("active reply entity");
+        let active = active.get().expect("active reply entity");
+        (session, active, clicked)
+    }
+
+    #[test]
+    fn history_selection_scroll_and_final_text_survive_the_stream() {
+        let (mut session, handle, clicked) = mounted();
         let updates = session.app_context().app_handle();
         // Same requested wheel offset as the foreground probe in #415. Fonts
         // can differ by backend, so identify the visible heading from the frame.
@@ -210,14 +226,14 @@ mod tests {
             .expect("settled heading in the viewport");
         let from = Point::new(29.0, initial_y + 5.0);
         let to = Point::new(260.0, initial_y + 5.0);
-        let select_heading = |session: &mut rui::testing::HeadlessSession<_, _>| {
+        let select_heading = |session: &mut HeadlessSession<_, _>| {
             session.pointer_down(from);
             session.pointer_move(to);
             session.pointer_up(to);
         };
         select_heading(&mut session);
 
-        let copy = |session: &mut rui::testing::HeadlessSession<_, _>| {
+        let copy = |session: &mut HeadlessSession<_, _>| {
             session
                 .app_context()
                 .write_to_clipboard(ClipboardItem::new_string(""))
@@ -288,5 +304,95 @@ mod tests {
 
         assert!(session.dispatch_scroll_event(&wheel(20_000.0)));
         assert!(text_y(session.primitives(), "Reply complete.").is_some());
+    }
+
+    /// A click takes longer than the 30 ms between chunks, so its press and
+    /// release straddle frames in which the reply it lands on has grown.
+    #[test]
+    fn links_open_when_chunks_arrive_between_press_and_release() {
+        let (mut session, handle, clicked) = mounted();
+        let updates = session.app_context().app_handle();
+        let push = |session: &mut HeadlessSession<_, _>, text: &'static str| {
+            updates
+                .update(move |cx| {
+                    cx.get_mut(handle).expect("reply").text.push_str(text);
+                    cx.notify(handle.id());
+                })
+                .expect("queue chunk");
+            session.frame().expect("streamed frame");
+        };
+        push(
+            &mut session,
+            "Read [the guide](https://example.com/guide) and",
+        );
+        assert!(session.dispatch_scroll_event(&wheel(20_000.0)));
+        let guide = |primitives: &[Primitive]| {
+            primitives.iter().find_map(|primitive| match primitive {
+                Primitive::Text {
+                    content, bounds, ..
+                } if content.contains("guide") => Some(Point::new(
+                    bounds.x() + 20.0,
+                    bounds.y() + bounds.height() / 2.0,
+                )),
+                _ => None,
+            })
+        };
+        let link = guide(session.primitives()).expect("visible link in the active reply");
+
+        session.pointer_down(link);
+        // The link's paragraph grows, then a block is added below it.
+        for chunk in [
+            " keep **reading** ",
+            "the reply.\n\n",
+            "- next\n",
+            "- point\n",
+        ] {
+            push(&mut session, chunk);
+        }
+        assert_eq!(guide(session.primitives()), Some(link), "the link moved");
+        session.pointer_up(link);
+        assert_eq!(*clicked.borrow(), ["https://example.com/guide"]);
+    }
+
+    /// Rows kept through 64 updates draw what a conversation built with the
+    /// finished reply does, seen from the end of the history and from the end.
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    #[test]
+    fn the_streamed_conversation_ends_with_the_pixels_of_a_fresh_one() {
+        use rui::renderer::RendererError;
+        use rui::renderer::metal::MetalRenderer;
+
+        let mut renderer = match MetalRenderer::new() {
+            Ok(renderer) => renderer,
+            Err(RendererError::BackendUnavailable(_)) => return,
+            Err(err) => panic!("metal renderer: {err}"),
+        };
+        let (mut streamed, active, _) = mounted();
+        let updates = streamed.app_context().app_handle();
+        for index in 0..CHUNKS {
+            updates
+                .update(move |cx| append_chunk(cx, active, index))
+                .expect("queue chunk");
+            streamed.frame().expect("streamed frame");
+        }
+        let (mut fresh, active, _) = mounted();
+        for index in 0..CHUNKS {
+            append_chunk(fresh.app_context_mut(), active, index);
+        }
+        fresh.frame().expect("finished frame");
+
+        let mut captures = Vec::new();
+        for scroll in [3860.0, 20_000.0] {
+            let [streamed, fresh] = [&mut streamed, &mut fresh].map(|session| {
+                assert!(session.dispatch_scroll_event(&wheel(scroll)));
+                session.frame().expect("scrolled frame");
+                renderer
+                    .capture_frame_pixels_at_scale(session.scene(), WINDOW, 2.0)
+                    .expect("capture")
+            });
+            assert!(streamed == fresh, "pixels differ after scrolling {scroll}");
+            captures.push(streamed);
+        }
+        assert!(captures[0] != captures[1], "both scrolls show the same");
     }
 }
