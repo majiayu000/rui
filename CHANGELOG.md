@@ -20,7 +20,8 @@ All notable project changes should be recorded here.
   `objc2-quartz-core`). Frames draw the same pixels.
 - The `wgpu` feature uses wgpu 30 instead of 29. Code that passes its own device,
   queue or textures to `WgpuRenderer` needs wgpu 30 too. On macOS, waiting for a
-  frame no longer sleeps in steps of about a millisecond (#389).
+  frame no longer sleeps in steps of about a millisecond (#389), and wgpu windows
+  are tagged as sRGB, so their colors are less saturated on wide-gamut displays.
 - Text is shaped with HarfRust and its glyphs are read through Skrifa, from
   one parsed font per face, instead of rustybuzz, rusttype and two ttf-parser
   versions, which are no longer maintained (#369). Glyph ids match, and
