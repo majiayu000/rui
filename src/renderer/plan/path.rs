@@ -220,67 +220,25 @@ impl PathGeometry {
         let size = TILE as f32;
         let first_band = (area[1] / size).floor();
         let band_count = ((area[3] / size).ceil() - first_band) as usize;
-        let mut top = first_band * size;
-        let path_edges = &self.edges;
-        let top_of = |index: u32| {
-            let [_, ay, _, by] = path_edges[index as usize];
-            ay.min(by)
-        };
-        let by_top = &mut scratch.by_top;
-        scratch.reaching.clear();
-        if band_count > 1 && band_count <= path_edges.len() {
-            // Winding is a sum. When the first affected band is known,
-            // it can take its edges directly without sorting their y values.
-            bucket(
-                path_edges,
-                band_count,
-                |&[_, ay, _, by]| {
-                    if ay == by || ay.max(by) <= top {
-                        return -1;
-                    }
-                    ((ay.min(by) / size).floor() - first_band).max(0.0) as i64
-                },
-                by_top,
-            );
-            for row in 0..band_count {
-                scratch.reaching.retain(|&index| {
-                    let [_, ay, _, by] = path_edges[index as usize];
-                    ay.max(by) > top
-                });
-                scratch
-                    .reaching
-                    .extend_from_slice(scratch.by_top.column(row));
-                self.push_band(&band, top, scratch, tiles, edges);
-                top += size;
-            }
-        } else {
-            // A sparse path can span many bands with only a few edges.
-            by_top.items.clear();
-            by_top
-                .items
-                .extend((0..path_edges.len() as u32).filter(|&index| {
-                    let [_, ay, _, by] = path_edges[index as usize];
-                    ay != by
-                }));
-            by_top
-                .items
-                .sort_unstable_by(|&a, &b| top_of(a).total_cmp(&top_of(b)));
+        let first_top = first_band * size;
+        // Each edge is linked to the first visible band it reaches. A band's
+        // list holds its edges last first.
+        scratch.bands.resize(scratch.bands.len().max(band_count), 0);
+        scratch.next.clear();
+        for (index, &[_, ay, _, by]) in self.edges.iter().enumerate() {
             let mut next = 0;
-            while top < area[3] {
-                let bottom = top + size;
-                while next < scratch.by_top.items.len()
-                    && top_of(scratch.by_top.items[next]) < bottom
-                {
-                    scratch.reaching.push(scratch.by_top.items[next]);
-                    next += 1;
+            if ay != by && ay.max(by) > first_top {
+                let row = ((ay.min(by) / size).floor() - first_band).max(0.0) as usize;
+                if let Some(head) = scratch.bands[..band_count].get_mut(row) {
+                    next = std::mem::replace(head, index as u32 + 1);
                 }
-                scratch.reaching.retain(|&index| {
-                    let [_, ay, _, by] = path_edges[index as usize];
-                    ay.max(by) > top
-                });
-                self.push_band(&band, top, scratch, tiles, edges);
-                top = bottom;
             }
+            scratch.next.push(next);
+        }
+        scratch.reaching.clear();
+        for row in 0..band_count {
+            let top = first_top + row as f32 * size;
+            self.push_band(&band, row, top, scratch, tiles, edges);
         }
         tiles[first..]
             .iter()
@@ -302,160 +260,192 @@ impl PathGeometry {
     fn push_band(
         &self,
         band: &Band,
+        row: usize,
         top: f32,
         scratch: &mut TileScratch,
         tiles: &mut Vec<GpuPathTile>,
         edges: &mut Vec<[f32; 4]>,
     ) {
+        let TileScratch {
+            bands,
+            next,
+            reaching,
+            continuing,
+            crossings,
+            columns,
+            active,
+        } = scratch;
         let size = TILE as f32;
         let bottom = top + size;
         let column = |x: f32| (x / size).floor() as i64;
         // Tiles are cut to the visible area; columns are whole tiles.
         let (first, last) = (column(band.area[0]), column(band.area[2] - 1e-3));
-        let mut backdrop = Backdrop::default();
+        let count = (last - first + 1) as usize;
+        // One more than the columns, for edges wholly right of them.
+        columns.resize(columns.len().max(count + 1), ColumnEdges::default());
 
         // Each edge crossing the band's rows enters the sweep at the column of
         // its right end and is wholly right of every column left of its left
-        // end. Edges wholly right of all columns start in the backdrop.
-        scratch.band.clear();
+        // end. Edges are visited last first and put at the front of the lists
+        // of those two columns, which so keep the path's order.
+        crossings.clear();
+        continuing.clear();
         let mut leftmost = i64::MAX;
-        for &index in &scratch.reaching {
+        let mut starting = std::mem::take(&mut bands[row]);
+        let mut from_above = reaching.iter();
+        loop {
+            let index = if starting != 0 {
+                let index = starting - 1;
+                starting = next[index as usize];
+                index
+            } else if let Some(&index) = from_above.next() {
+                index
+            } else {
+                break;
+            };
             let edge = self.edges[index as usize];
             let [ax, ay, bx, by] = edge;
-            let (a, b) = ((top - ay) / (by - ay), (bottom - ay) / (by - ay));
-            let (t0, t1) = (a.min(b).max(0.0), a.max(b).min(1.0));
+            if ay > bottom || by > bottom {
+                continuing.push(index);
+            }
+            let (from, to) = if ay < by {
+                (top, bottom)
+            } else {
+                (bottom, top)
+            };
+            let (t0, t1) = ((from - ay) / (by - ay), (to - ay) / (by - ay));
+            let t0 = if t0 > 0.0 { t0 } else { 0.0 };
+            let t1 = if t1 < 1.0 { t1 } else { 1.0 };
             let (xa, xb) = (ax + (bx - ax) * t0, ax + (bx - ax) * t1);
+            let (xa, xb) = if xa < xb { (xa, xb) } else { (xb, xa) };
             // An edge adds to a pixel only if the pixel's left side is left of
             // it, so an edge on a column's left side crosses no pixel there.
-            let left = column(xa.min(xb));
-            let right = (xa.max(xb) / size).ceil() as i64 - 1;
-            if right < first && left < first {
-                // Left of the area, it adds to none of its pixels, but what lies
-                // right of it may be inside up to the area's left side.
-                leftmost = leftmost.min(left);
-                continue;
-            }
+            let left = column(xa);
+            let right = (xb / size).ceil() as i64 - 1;
             if left > last {
-                backdrop.add(edge, top);
+                let id = crossings.len() as u32 + 1;
+                crossings.push(Crossing {
+                    edge,
+                    leave: count as u32,
+                    next_entering: 0,
+                    next_leaving: std::mem::replace(&mut columns[count].leaving, id),
+                });
                 continue;
             }
             leftmost = leftmost.min(left);
-            scratch.band.push(BandEdge {
+            if right < first && left < first {
+                // Left of the area, it adds to none of its pixels, but what lies
+                // right of it may be inside up to the area's left side.
+                continue;
+            }
+            let id = crossings.len() as u32 + 1;
+            let mut crossing = Crossing {
                 edge,
-                // An edge crossing no column only leaves, into the backdrop.
-                enter: if right >= left {
-                    right.min(last)
-                } else {
-                    i64::MIN
-                },
-                leave: left,
-            });
+                leave: u32::MAX,
+                next_entering: 0,
+                next_leaving: 0,
+            };
+            // An edge crossing no column only leaves, into the backdrop.
+            if right >= left {
+                let entering = &mut columns[(right.min(last) - first) as usize].entering;
+                crossing.next_entering = std::mem::replace(entering, id);
+            }
+            if left >= first {
+                crossing.leave = (left - first) as u32;
+                let leaving = &mut columns[crossing.leave as usize].leaving;
+                crossing.next_leaving = std::mem::replace(leaving, id);
+            }
+            crossings.push(crossing);
         }
+        std::mem::swap(reaching, continuing);
+
+        let mut backdrop = Backdrop::default();
+        backdrop.add_list(std::mem::take(&mut columns[count].leaving), crossings, top);
         // Nothing left of every edge is inside, so with every edge right of
         // the area, all of it is outside.
         if leftmost == i64::MAX {
             return;
         }
-        let first = first.max(leftmost);
-        let columns = (last - first + 1) as usize;
-        scratch.columns.reset(&scratch.band, first, columns);
 
-        let tile = |x0: f32, x1: f32, edges: [u32; 2], backdrop: [f32; TILE]| {
-            let (y0, y1) = (top.max(band.area[1]), bottom.min(band.area[3]));
-            let scale = band.scale_factor;
-            GpuPathTile {
-                bounds: [x0 / scale, y0 / scale, (x1 - x0) / scale, (y1 - y0) / scale],
-                color: band.color,
-                edges,
-                top,
-                _padding: 0.0,
-                backdrop,
-            }
+        let (y0, y1) = (top.max(band.area[1]), bottom.min(band.area[3]));
+        let scale = band.scale_factor;
+        let (y, height) = (y0 / scale, (y1 - y0) / scale);
+        let tile = |x0: f32, x1: f32, edges: [u32; 2], backdrop: [f32; TILE]| GpuPathTile {
+            bounds: [x0 / scale, y, (x1 - x0) / scale, height],
+            color: band.color,
+            edges,
+            top,
+            _padding: 0.0,
+            backdrop,
         };
-        scratch.active.clear();
+        active.clear();
         // A run of tiles crossed by no edge, all with one backdrop: `x0..x1`.
         let mut solid: Option<(f32, f32, [f32; TILE])> = None;
         // Whether the column to the right was crossed by nothing.
         let mut uncrossed = false;
-        for offset in (0..columns).rev() {
+        let leftmost = (leftmost.max(first) - first) as usize;
+        for offset in (leftmost..count).rev() {
             let x = (first + offset as i64) as f32 * size;
             let (x0, x1) = (x.max(band.area[0]), (x + size).min(band.area[2]));
-            let mut entering = scratch.columns.heads[offset].enter;
-            if uncrossed && entering == 0 && !backdrop.stale {
+            let ColumnEdges {
+                mut entering,
+                leaving,
+            } = std::mem::take(&mut columns[offset]);
+            if !active.is_empty() || entering != 0 {
+                uncrossed = false;
+                if let Some((run_x0, run_x1, rows)) = solid.take() {
+                    tiles.push(tile(run_x0, run_x1, [0, 0], rows));
+                }
+                // List the edges crossing the column, and keep those that
+                // cross the next one too.
+                let listed = edges.len();
+                let mut kept = 0;
+                for at in 0..active.len() {
+                    let index = active[at];
+                    let crossing = &crossings[index as usize];
+                    edges.push(crossing.edge);
+                    active[kept] = index;
+                    kept += usize::from(crossing.leave != offset as u32);
+                }
+                active.truncate(kept);
+                while entering != 0 {
+                    let crossing = &crossings[entering as usize - 1];
+                    edges.push(crossing.edge);
+                    if crossing.leave != offset as u32 {
+                        active.push(entering - 1);
+                    }
+                    entering = crossing.next_entering;
+                }
+                let crossing = (edges.len() - listed) as u32;
+                tiles.push(tile(x0, x1, [listed as u32, crossing], *backdrop.rows()));
+            } else if uncrossed && !backdrop.stale {
                 // Crossed by nothing, with the backdrop of the column to its
                 // right: the same as that column.
                 if let Some(run) = solid.as_mut() {
                     run.0 = x0;
                 }
             } else {
-                while entering != 0 {
-                    let index = entering - 1;
-                    scratch.active.push(index);
-                    entering = scratch.columns.next[index as usize].enter;
+                uncrossed = true;
+                let rows = backdrop.rows();
+                if let Some(run) = solid.as_mut().filter(|run| run.2 == *rows) {
+                    run.0 = x0;
+                } else {
+                    if let Some((run_x0, run_x1, run_rows)) = solid.take() {
+                        tiles.push(tile(run_x0, run_x1, [0, 0], run_rows));
+                    }
+                    // Inside throughout, or outside, which draws nothing.
+                    if rows.iter().any(|value| *value != 0.0) {
+                        solid = Some((x0, x1, *rows));
+                    }
                 }
-                uncrossed = scratch.active.is_empty();
-                self.push_column(
-                    [x0, x1],
-                    &scratch.active,
-                    &scratch.band,
-                    backdrop.rows(),
-                    &mut solid,
-                    &tile,
-                    tiles,
-                    edges,
-                );
             }
             // Edges starting in this column are wholly right of the next one.
-            let mut leaving = scratch.columns.heads[offset].leave;
-            if leaving != 0 {
-                while leaving != 0 {
-                    let index = leaving - 1;
-                    backdrop.add(scratch.band[index as usize].edge, top);
-                    leaving = scratch.columns.next[index as usize].leave;
-                }
-                let band_edges = &scratch.band;
-                scratch
-                    .active
-                    .retain(|&index| band_edges[index as usize].leave != first + offset as i64);
+            if offset > leftmost {
+                backdrop.add_list(leaving, crossings, top);
             }
         }
         if let Some((run_x0, run_x1, rows)) = solid {
             tiles.push(tile(run_x0, run_x1, [0, 0], rows));
-        }
-    }
-
-    /// The tile of one column, crossed by the `active` band edges, or the
-    /// extension of the open run of uncrossed tiles inside.
-    #[allow(clippy::too_many_arguments)]
-    fn push_column(
-        &self,
-        [x0, x1]: [f32; 2],
-        active: &[u32],
-        band: &[BandEdge],
-        rows: [f32; TILE],
-        solid: &mut Option<(f32, f32, [f32; TILE])>,
-        tile: &impl Fn(f32, f32, [u32; 2], [f32; TILE]) -> GpuPathTile,
-        tiles: &mut Vec<GpuPathTile>,
-        edges: &mut Vec<[f32; 4]>,
-    ) {
-        if !active.is_empty() {
-            if let Some((run_x0, run_x1, run_rows)) = solid.take() {
-                tiles.push(tile(run_x0, run_x1, [0, 0], run_rows));
-            }
-            let listed = edges.len();
-            edges.extend(active.iter().map(|&index| band[index as usize].edge));
-            let crossing = (edges.len() - listed) as u32;
-            tiles.push(tile(x0, x1, [listed as u32, crossing], rows));
-        } else if let Some(run) = solid.as_mut().filter(|run| run.2 == rows) {
-            run.0 = x0;
-        } else {
-            if let Some((run_x0, run_x1, run_rows)) = solid.take() {
-                tiles.push(tile(run_x0, run_x1, [0, 0], run_rows));
-            }
-            // Inside throughout, or outside, which draws nothing.
-            if rows.iter().any(|value| *value != 0.0) {
-                *solid = Some((x0, x1, rows));
-            }
         }
     }
 
@@ -534,41 +524,50 @@ fn mean_clamped(u0: f32, u1: f32) -> f32 {
 /// adding an edge is constant work and rows are summed only when read.
 #[derive(Default)]
 struct Backdrop {
-    partial: [f32; TILE],
-    steps: [f32; TILE + 1],
+    // With room past the last row for edges reaching the bottom.
+    partial: [f32; TILE + 1],
+    steps: [f32; TILE + 2],
     rows: [f32; TILE],
     stale: bool,
 }
 
 impl Backdrop {
-    /// Adds the edge's span of the rows from device y `top`.
-    fn add(&mut self, edge: [f32; 4], top: f32) {
-        let [_, ay, _, by] = edge;
-        let (sign, low, high) = if ay < by {
-            (1.0, ay, by)
-        } else {
-            (-1.0, by, ay)
-        };
+    /// Adds the list of crossings leaving a column, from `id` on.
+    fn add_list(&mut self, mut id: u32, crossings: &[Crossing], top: f32) {
+        while id != 0 {
+            let crossing = &crossings[id as usize - 1];
+            self.add(crossing.edge, top);
+            id = crossing.next_leaving;
+        }
+    }
+
+    /// Adds the edge's span of the rows from device y `top`. The rows edges
+    /// end in are hard to predict, so it adds zeros rather than branch on them.
+    fn add(&mut self, [_, ay, _, by]: [f32; 4], top: f32) {
         let size = TILE as f32;
-        let (low, high) = ((low - top).clamp(0.0, size), (high - top).clamp(0.0, size));
-        if low >= high {
-            return;
-        }
-        let (first, last) = (low.floor() as usize, high.floor() as usize);
-        if first == last {
-            self.partial[first] += sign * (high - low);
+        let (sign, low, high) = if ay < by {
+            (1.0, ay - top, by - top)
         } else {
-            self.partial[first] += sign * (first as f32 + 1.0 - low);
-            self.steps[first + 1] += sign;
-            self.steps[last] -= sign;
-            if last < TILE {
-                self.partial[last] += sign * (high - last as f32);
-            }
-        }
+            (-1.0, by - top, ay - top)
+        };
+        let (low, high) = (low.clamp(0.0, size), high.clamp(0.0, size));
+        let first = (low as usize).min(TILE);
+        let last = (high as usize).min(TILE);
+        // The edge's share of its first row, the whole rows after it, and its
+        // share of its last row if that is another one.
+        let (start, whole, end) = if first == last {
+            (high - low, 0.0, 0.0)
+        } else {
+            (first as f32 + 1.0 - low, sign, high - last as f32)
+        };
+        self.partial[first] += sign * start;
+        self.steps[first + 1] += whole;
+        self.steps[last] -= whole;
+        self.partial[last] += sign * end;
         self.stale = true;
     }
 
-    fn rows(&mut self) -> [f32; TILE] {
+    fn rows(&mut self) -> &[f32; TILE] {
         if self.stale {
             let mut whole = 0.0;
             for row in 0..TILE {
@@ -577,7 +576,7 @@ impl Backdrop {
             }
             self.stale = false;
         }
-        self.rows
+        &self.rows
     }
 }
 
@@ -589,96 +588,38 @@ struct Band {
     area: [f32; 4],
 }
 
-/// Storage `push_tiles` reuses.
+/// Storage `push_tiles` reuses. Lists are linked by one more than the index of
+/// their next item, zero at the end. `bands` and `columns` hold list heads and
+/// are all zero between uses: reading a list empties it.
 #[derive(Default)]
 pub(super) struct TileScratch {
-    by_top: Buckets,
-    /// The edges reaching the current band.
+    /// The edges whose first band each is, and the edge after each edge there.
+    bands: Vec<u32>,
+    next: Vec<u32>,
+    /// The edges from above reaching the current band, and those of it reaching
+    /// the next one, last first.
     reaching: Vec<u32>,
-    band: Vec<BandEdge>,
-    columns: ColumnEdges,
-    /// The band edges crossing the column being swept.
+    continuing: Vec<u32>,
+    crossings: Vec<Crossing>,
+    columns: Vec<ColumnEdges>,
+    /// The crossings going on into the column being swept.
     active: Vec<u32>,
 }
 
-/// An edge crossing a band, with the tile columns it spans there.
-struct BandEdge {
+/// An edge crossing a band.
+struct Crossing {
     edge: [f32; 4],
-    enter: i64,
-    leave: i64,
-}
-
-/// Each column links the edges entering and leaving it in input order.
-#[derive(Default)]
-struct ColumnEdges {
-    heads: Vec<EdgeLinks>,
-    next: Vec<EdgeLinks>,
-}
-
-#[derive(Clone, Copy, Default)]
-struct EdgeLinks {
-    /// One-based index into the band, with zero marking the end.
-    enter: u32,
+    /// The column of its left end, `u32::MAX` left of the area.
     leave: u32,
+    next_entering: u32,
+    next_leaving: u32,
 }
 
-impl ColumnEdges {
-    fn reset(&mut self, band: &[BandEdge], first: i64, count: usize) {
-        self.heads.clear();
-        self.heads.resize(count, EdgeLinks::default());
-        self.next.resize(band.len(), EdgeLinks::default());
-        // Prepend in reverse so winding sums and edge lists keep their order.
-        for (index, (edge, links)) in band.iter().zip(&mut self.next).enumerate().rev() {
-            let id = index as u32 + 1;
-            links.enter = usize::try_from(edge.enter.saturating_sub(first))
-                .ok()
-                .and_then(|column| self.heads.get_mut(column))
-                .map_or(0, |column| std::mem::replace(&mut column.enter, id));
-            links.leave = usize::try_from(edge.leave.saturating_sub(first))
-                .ok()
-                .and_then(|column| self.heads.get_mut(column))
-                .map_or(0, |column| std::mem::replace(&mut column.leave, id));
-        }
-    }
-}
-
-/// Indices grouped by tile band or column, by counting sort.
-#[derive(Default)]
-struct Buckets {
-    starts: Vec<u32>,
-    items: Vec<u32>,
-}
-
-impl Buckets {
-    fn column(&self, column: usize) -> &[u32] {
-        &self.items[self.starts[column] as usize..self.starts[column + 1] as usize]
-    }
-}
-
-/// Groups `edges` into `columns` buckets by `key`; keys outside are dropped.
-fn bucket<E>(edges: &[E], columns: usize, key: impl Fn(&E) -> i64, buckets: &mut Buckets) {
-    buckets.starts.clear();
-    buckets.starts.resize(columns + 2, 0);
-    let slot = |edge: &E| usize::try_from(key(edge)).ok().filter(|&k| k < columns);
-    for edge in edges {
-        if let Some(k) = slot(edge) {
-            buckets.starts[k + 2] += 1;
-        }
-    }
-    for k in 2..buckets.starts.len() {
-        buckets.starts[k] += buckets.starts[k - 1];
-    }
-    buckets.items.clear();
-    buckets
-        .items
-        .resize(buckets.starts[columns + 1] as usize, 0);
-    for (index, edge) in edges.iter().enumerate() {
-        if let Some(k) = slot(edge) {
-            let at = &mut buckets.starts[k + 1];
-            buckets.items[*at as usize] = index as u32;
-            *at += 1;
-        }
-    }
+/// The crossings whose right end is in a column, and those whose left end is.
+#[derive(Clone, Copy, Default)]
+struct ColumnEdges {
+    entering: u32,
+    leaving: u32,
 }
 
 #[cfg(test)]
