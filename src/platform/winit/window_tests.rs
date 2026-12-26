@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::drag::ExternalPaths;
 use crate::elements::{div, input};
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -59,13 +60,23 @@ fn composition_updates_then_commits_once_in_the_focused_input() {
 fn a_native_drop_delivers_all_paths_together_to_the_target_at_its_position() {
     let paths = vec![PathBuf::from("first.txt"), PathBuf::from("second.txt")];
     let output = Rc::new(RefCell::new(Vec::new()));
+    let hover = Rc::new(RefCell::new(Vec::new()));
     let root = div()
         .w(200.0)
         .h(100.0)
         .flex_row()
-        .child(div().w(100.0).h(100.0).on_drop_files(|_| {
-            panic!("a drop on the second target must not reach the first target")
-        }))
+        .child(
+            div()
+                .w(100.0)
+                .h(100.0)
+                .on_drag_over::<ExternalPaths>({
+                    let hover = Rc::clone(&hover);
+                    move |over| hover.borrow_mut().push(over)
+                })
+                .on_drop_files(|_| {
+                    panic!("a drop on the second target must not reach the first target")
+                }),
+        )
         .child(div().w(100.0).h(100.0).on_drop_files({
             let output = Rc::clone(&output);
             move |paths| output.borrow_mut().push(paths.to_vec())
@@ -74,18 +85,37 @@ fn a_native_drop_delivers_all_paths_together_to_the_target_at_its_position() {
     let mut presenter = Presenter::with_root(size, root);
     presenter.layout(size).expect("drop targets lay out");
     presenter.paint();
-    let mut ordered = Vec::new();
-    FileDrop {
-        position: Some(Point::new(150.0, 50.0)),
-        paths: paths.clone(),
+    let mut dispatch = |events: &mut Vec<QueuedEvent>| {
+        for event in events.drain(..) {
+            let QueuedEvent::FileDrag(event) = event else {
+                panic!("expected a file drag event");
+            };
+            presenter.dispatch_file_drag(&event);
+        }
+    };
+    let mut drag = NativeFileDrag::default();
+    let mut events = Vec::new();
+    for path in &paths {
+        drag.push(
+            &WindowEvent::HoveredFile(path.clone()),
+            || Some(Point::new(50.0, 50.0)),
+            &mut events,
+        );
     }
-    .append(&mut ordered);
-    for event in ordered {
-        let OrderedInputEvent::FileDrag(event) = event else {
-            panic!("the file drop should reach the presenter");
-        };
-        presenter.dispatch_file_drag(&event);
+    dispatch(&mut events);
+    assert_eq!(*hover.borrow(), [true]);
+
+    let mut location = Some(Point::new(150.0, 50.0));
+    for path in &paths {
+        drag.push(
+            &WindowEvent::DroppedFile(path.clone()),
+            || Some(location.take().expect("sample the drop position once")),
+            &mut events,
+        );
     }
+    drag.finish_drop(&mut events);
+    dispatch(&mut events);
+    assert_eq!(*hover.borrow(), [true, false]);
     assert_eq!(*output.borrow(), [paths]);
 }
 
@@ -105,19 +135,46 @@ fn a_native_drop_without_position_cancels_hover_without_delivering_paths() {
         paths: paths.clone(),
     });
 
-    let mut ordered = Vec::new();
-    FileDrop {
-        position: None,
-        paths,
+    let mut drag = NativeFileDrag::default();
+    let mut events = Vec::new();
+    for path in paths {
+        drag.push(&WindowEvent::DroppedFile(path), || None, &mut events);
     }
-    .append(&mut ordered);
+    drag.finish_drop(&mut events);
     assert!(matches!(
-        ordered.as_slice(),
-        [OrderedInputEvent::FileDrag(FileDragEvent::Exited)]
+        events.as_slice(),
+        [QueuedEvent::FileDrag(FileDragEvent::Exited)]
     ));
     presenter.dispatch_file_drag(&FileDragEvent::Exited);
     // A later release at the last hovered point cannot deliver the old drag.
     presenter.dispatch_file_drag(&FileDragEvent::Dropped {
         position: Point::new(50.0, 50.0),
     });
+}
+
+#[test]
+fn a_cancelled_hover_cannot_supply_paths_for_the_next_drop() {
+    let mut drag = NativeFileDrag::default();
+    let mut events = Vec::new();
+    let position = || Some(Point::new(20.0, 30.0));
+    for event in [
+        WindowEvent::HoveredFile("cancelled".into()),
+        WindowEvent::HoveredFileCancelled,
+        WindowEvent::DroppedFile("first".into()),
+        WindowEvent::DroppedFile("second".into()),
+        WindowEvent::HoveredFile("next".into()),
+    ] {
+        drag.push(&event, position, &mut events);
+    }
+    assert!(matches!(
+        events.as_slice(),
+        [
+            QueuedEvent::FileDrag(FileDragEvent::Entered { .. }),
+            QueuedEvent::FileDrag(FileDragEvent::Exited),
+            QueuedEvent::FileDrag(FileDragEvent::Entered { paths, .. }),
+            QueuedEvent::FileDrag(FileDragEvent::Dropped { .. }),
+            QueuedEvent::FileDrag(FileDragEvent::Entered { paths: next, .. }),
+        ] if paths == &[PathBuf::from("first"), PathBuf::from("second")]
+            && next == &[PathBuf::from("next")]
+    ));
 }
