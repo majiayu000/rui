@@ -133,8 +133,11 @@ struct ScopeState {
     last_click: Option<(Instant, Point, u32)>,
 }
 
-/// An element whose text can be selected and copied. See the
-/// [module docs](self).
+/// Select and copy text across child elements as one document.
+///
+/// Wrap the content with [`selection_scope`]. Drag across lines to select
+/// text, double-click a word or triple-click a paragraph. Copy joins text
+/// from separate elements with line breaks.
 pub struct SelectionScope {
     id: StableId,
     child: AnyElement,
