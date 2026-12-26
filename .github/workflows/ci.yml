@@ -110,6 +110,9 @@ jobs:
       - name: Check the renderer-free library for WebAssembly
         run: cargo check --locked --lib --no-default-features --target wasm32-unknown-unknown
 
+      - name: Check the WebGPU counter with its own lockfile
+        run: cargo check --locked --manifest-path examples/browser_counter/Cargo.toml --target wasm32-unknown-unknown
+
       - name: Install X11, lavapipe and fonts
         run: |
           sudo apt-get update
