@@ -422,24 +422,34 @@ fn a_bands_last_event_can_leave_without_entering_or_lie_beyond_the_clip() {
 }
 
 #[test]
-fn small_fractional_spans_survive_cancelling_whole_windings() {
-    let mut points = Vec::new();
+fn small_fractional_spans_survive_cancelling_windings() {
     // In path order the first two groups cancel before the thin rectangles.
-    // In sweep order the thin rectangles are between +1024 and -1024.
-    for (right, top, bottom) in [
-        (128.0, 1.0, 15.0),
-        (64.0, 15.0, 1.0),
-        (96.0, 8.0, 8.0 + 1.0 / 16384.0),
+    // In sweep order the thin rectangles lie between the opposite windings.
+    // Exercise a whole row, a clipped band boundary and both partial ends.
+    let height = 1.0 / 16384.0;
+    for (top, row, turns) in [
+        (1.0, 8.0, 1024),
+        (-1.0, 0.0, 1024),
+        (1.125, 1.0, 2048),
+        (1.875, 1.0, 2048),
     ] {
-        for _ in 0..1024 {
-            points.extend([(0.0, top), (right, top), (right, bottom), (0.0, bottom)]);
+        let mut points = Vec::new();
+        for (right, start, end) in [
+            (128.0, top, 15.0),
+            (64.0, 15.0, top),
+            (96.0, row, row + height),
+        ] {
+            for _ in 0..turns {
+                points.extend([(0.0, start), (right, start), (right, end), (0.0, end)]);
+            }
         }
+        let path = geometry(&points, None);
+        let (tiles, edges) = tiled(&path, [0.0, 0.0, 144.0, 16.0]);
+        let point = [32.5, row + 0.5];
+        let expected = height * turns as f32;
+        assert_eq!(coverage(&path.edges, point), expected);
+        assert_eq!(tile_coverage(&tiles, &edges, point), expected, "top={top}");
     }
-    let path = geometry(&points, None);
-    let (tiles, edges) = tiled(&path, [0.0, 0.0, 144.0, 16.0]);
-    let point = [32.5, 8.5];
-    assert_eq!(coverage(&path.edges, point), 0.0625);
-    assert_eq!(tile_coverage(&tiles, &edges, point), 0.0625);
 }
 
 #[test]
