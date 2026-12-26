@@ -143,7 +143,7 @@ fn line(name: &str, sample: &Sample, last: bool) {
     );
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn main() -> Result<(), Box<dyn std::error::Error>> {
     let viewport = Size::new(VIEWPORT.0, VIEWPORT.1);
     let start_footprint = footprint_mb();
     let mut taffy = TaffyTree::<ElementId>::new();

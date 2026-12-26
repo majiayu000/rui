@@ -100,9 +100,9 @@ fn draws_every_block_kind() {
 #[test]
 fn styles_runs_within_one_paragraph() {
     let session = mount(Size::new(640.0, 400.0), |_| {
-        div()
-            .w(640.0)
-            .child(markdown("plain **bold** *slanted* `code`"))
+        div().w(640.0).child(markdown(
+            "plain **bold** *slanted* `code`\n\n~~~\nblock\n~~~",
+        ))
     })
     .expect("mount");
     let family = |needle: &str| {
@@ -123,13 +123,12 @@ fn styles_runs_within_one_paragraph() {
     assert_eq!(family("bold").1, 700);
     assert_eq!(family("slanted").0.as_deref(), Some("Italic"));
     assert_ne!(family("code").0, family("plain").0, "code is monospace");
-    // Inline code has a background behind it.
-    assert!(
-        session
-            .primitives()
-            .iter()
-            .any(|primitive| matches!(primitive, Primitive::Quad { .. }))
-    );
+    assert_eq!(family("block").0, family("code").0, "same code font");
+    // The fenced block also paints a background. Check the inline run itself.
+    let code = text_bounds(session.primitives(), "code");
+    assert!(session.primitives().iter().any(
+        |primitive| matches!(primitive, Primitive::Quad { bounds, .. } if bounds.contains(code.center()))
+    ));
 }
 
 #[test]

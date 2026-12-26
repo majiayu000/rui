@@ -17,7 +17,9 @@ use std::collections::HashMap;
 const CODE_FONT: Option<&str> = Some("SF Mono");
 #[cfg(windows)]
 const CODE_FONT: Option<&str> = Some("Consolas");
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(target_os = "linux")]
+const CODE_FONT: Option<&str> = Some("DejaVu Sans Mono");
+#[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
 const CODE_FONT: Option<&str> = None;
 
 /// Heading sizes, from `#` to `######`, relative to body text.

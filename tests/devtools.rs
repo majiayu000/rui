@@ -1,8 +1,7 @@
 //! The profiling overlay: drawn into the scene only while it is on, and
 //! redrawn through the damage without leaving stale pixels.
 
-use rui::renderer::metal::{MetalRenderer, RetainedTarget};
-use rui::renderer::{Primitive, Reach, RendererError, Scene};
+use rui::renderer::{Primitive, Reach, Scene};
 use rui::testing::mount;
 use rui::{AppContext, Bounds, Color, Div, Size, div, text};
 
@@ -91,8 +90,12 @@ fn the_overlay_is_not_counted_as_damage_but_its_old_place_is_once_off() {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn retained_frames_with_the_overlay_match_full_redraws() {
+    use rui::renderer::RendererError;
+    use rui::renderer::metal::{MetalRenderer, RetainedTarget};
+
     let mut renderer = match MetalRenderer::new() {
         Ok(renderer) => renderer,
         Err(RendererError::BackendUnavailable(_)) => return,

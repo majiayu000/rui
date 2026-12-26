@@ -1,3 +1,5 @@
+#![cfg(all(target_os = "macos", feature = "metal"))]
+
 //! SVG icons drawn on the GPU: fills cover what they wind around, holes stay
 //! open, and strokes cover their joins and caps.
 

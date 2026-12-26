@@ -8,6 +8,7 @@ use rui::renderer::text::{TextMeasureCache, TextRequest, register_font, register
 const JETBRAINS_MONO: &[u8] = include_bytes!("fonts/JetBrainsMono-subset.ttf");
 
 /// The advance of `0` at an 18 px em, and the families that fell back.
+#[cfg(target_os = "macos")]
 fn zero(family: &str, weight: u16) -> (f32, Vec<String>) {
     let mut cache = TextMeasureCache::new();
     let request = TextRequest::new("0", 18.0, weight, Some(family), 1.2);

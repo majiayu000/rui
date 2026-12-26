@@ -1,4 +1,4 @@
-#![cfg(target_os = "macos")]
+#![cfg(all(target_os = "macos", feature = "metal"))]
 
 //! Golden-style captures for color handling: the Metal renderer blends in linear
 //! light, interpolates gradients in oklab and draws Gaussian shadows.

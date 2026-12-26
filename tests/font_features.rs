@@ -60,7 +60,7 @@ fn calt_off_keeps_the_arrow_as_two_glyphs() {
     assert_eq!(drawn(off.as_slice()), separate);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn a_text_primitive_draws_with_its_features() {
     use rui::core::Bounds;

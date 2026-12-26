@@ -47,6 +47,7 @@ impl AppContext {
     }
 
     /// Whether the menu bar changed since the platform last showed it.
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     pub(crate) fn take_menu_bar_update(&mut self) -> bool {
         std::mem::take(&mut self.menus.bar_changed)
     }

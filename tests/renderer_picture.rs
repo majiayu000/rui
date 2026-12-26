@@ -1,18 +1,22 @@
-#![cfg(target_os = "macos")]
-
-use rui::core::color::Rgba;
-use rui::core::geometry::{Bounds, Edges, Point, Size};
+use rui::core::geometry::Bounds;
 use rui::core::style::Corners;
-use rui::elements::text::TextAlign;
-use rui::renderer::text::BaseDirection;
-use rui::renderer::{PathVertex, Picture, Primitive, RendererError, Scene};
-use rui::testing::{FrameCaptureBackend, MetalFrameCaptureBackend};
+use rui::renderer::{Picture, Primitive};
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
+use rui::{
+    core::{Edges, Point, Rgba, Size},
+    elements::text::TextAlign,
+    renderer::{PathVertex, RendererError, Scene, text::BaseDirection},
+    testing::{FrameCaptureBackend, MetalFrameCaptureBackend},
+};
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
 const VIEWPORT: Size = Size {
     width: 240.0,
     height: 180.0,
 };
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn backend() -> Option<MetalFrameCaptureBackend> {
     match MetalFrameCaptureBackend::new() {
         Ok(backend) => Some(backend),
@@ -21,6 +25,7 @@ fn backend() -> Option<MetalFrameCaptureBackend> {
     }
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn quad(bounds: Bounds, color: Rgba, radius: f32) -> Primitive {
     Primitive::Quad {
         bounds,
@@ -32,6 +37,7 @@ fn quad(bounds: Bounds, color: Rgba, radius: f32) -> Primitive {
 }
 
 /// Quads, a large fill and stroke (tiles, not atlas sprites), text and a clip.
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn content() -> Vec<Primitive> {
     let star: Vec<PathVertex> = (0..10)
         .map(|point| {
@@ -95,6 +101,7 @@ fn content() -> Vec<Primitive> {
     primitives
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
 fn scene(primitives: impl IntoIterator<Item = Primitive>) -> Scene {
     let mut scene = Scene::new();
     scene.insert(quad(
@@ -114,6 +121,7 @@ fn scene(primitives: impl IntoIterator<Item = Primitive>) -> Scene {
     scene
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn a_picture_drawn_again_from_its_kept_plan_matches_its_primitives() {
     let (Some(mut kept), Some(mut flat)) = (backend(), backend()) else {

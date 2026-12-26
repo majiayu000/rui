@@ -31,6 +31,7 @@ mod plans;
 pub(crate) enum FontBytes {
     /// Mapped from disk: only the pages that are read become resident, and they
     /// are clean file pages, not part of the process footprint.
+    #[cfg(unix)]
     Mapped(crate::renderer::system_fonts::MappedFile),
     Owned(Vec<u8>),
     /// Bytes an app registered from its binary.
@@ -46,6 +47,7 @@ impl AsRef<[u8]> for FontBytes {
 impl FontBytes {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match self {
+            #[cfg(unix)]
             Self::Mapped(map) => map.as_slice(),
             Self::Owned(bytes) => bytes,
             Self::Static(bytes) => bytes,

@@ -178,6 +178,15 @@ unicode-width = "0.2"
 # Reads the winit runner's AccessKit updates back as a screen reader's tree.
 accesskit_consumer = "0.39"
 
+# Process CPU time, age and working set for compare_frame.
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
 # examples/mac_native_probe drives AppKit directly.
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2 = "0.6"
@@ -220,7 +229,7 @@ path = "examples/assets.rs"
 
 [[bench]]
 name = "perf_gate"
-path = "benches/perf_gate.rs"
+path = "benches/native/perf_gate.rs"
 harness = false
 
 [[bench]]
@@ -235,12 +244,12 @@ harness = false
 
 [[bench]]
 name = "stress_frame"
-path = "benches/stress_frame.rs"
+path = "benches/native/stress_frame.rs"
 harness = false
 
 [[bench]]
 name = "renderer_frame"
-path = "benches/renderer_frame.rs"
+path = "benches/native/renderer_frame.rs"
 harness = false
 
 [[bench]]

@@ -50,7 +50,7 @@ fn layout_with_an_unknown_family_measures_it_in_the_default_family() {
     assert_eq!(unknown, default, "{widths:?}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "metal"))]
 mod metal {
     use super::UNKNOWN;
     use rui::core::color::Rgba;

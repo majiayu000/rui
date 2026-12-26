@@ -260,7 +260,7 @@ fn checksum(pixels: &[u8]) -> u64 {
     })
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+pub(crate) fn main() -> Result<(), Box<dyn std::error::Error>> {
     let viewport = Size::new(VIEWPORT.0, VIEWPORT.1);
     let scenes = [
         ("list", list_scene()?),

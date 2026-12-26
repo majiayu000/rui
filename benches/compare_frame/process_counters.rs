@@ -3,6 +3,10 @@
 //! macOS reads `proc_pid_rusage`: `ri_instructions` for the whole process,
 //! `ri_phys_footprint` for memory and `ri_proc_start_abstime` for age.
 //!
+//! Windows reports the working set, including shared pages, and CPU time across
+//! all threads. Process age uses the system clock and can reflect clock changes.
+//! The Windows APIs below do not provide retired instructions.
+//!
 //! Counts are in millions, NaN where a count is unavailable.
 //!
 //! Linux has no single equivalent, so each value comes from its closest honest stand-in:
@@ -182,6 +186,78 @@ mod imp {
         );
         let now_ms = now.tv_sec as f64 * 1e3 + now.tv_nsec as f64 / 1e6;
         now_ms - start_ticks / ticks_per_s * 1e3
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use std::time::Duration;
+    use windows_sys::Win32::{
+        Foundation::FILETIME,
+        System::{
+            ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            SystemInformation::GetSystemTimePreciseAsFileTime,
+            Threading::{GetCurrentProcess, GetProcessTimes},
+        },
+    };
+
+    pub const MEMORY_LABEL: &str = "working_set_mb";
+
+    pub fn start() {}
+
+    pub fn instructions_m() -> f64 {
+        f64::NAN
+    }
+
+    fn ticks(time: FILETIME) -> u64 {
+        (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
+    }
+
+    /// Creation time and total kernel plus user CPU time, in 100 ns units.
+    fn process_times() -> Option<(u64, u64)> {
+        let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: the current process handle is valid and all four outputs
+        // point to distinct, writable FILETIMEs. We do not read the exit time.
+        let ok = unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &mut created,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        (ok != 0).then(|| (ticks(created), ticks(kernel) + ticks(user)))
+    }
+
+    pub fn process_cpu_time() -> Option<Duration> {
+        let (_, cpu) = process_times()?;
+        cpu.checked_mul(100).map(Duration::from_nanos)
+    }
+
+    pub fn ms_since_process_start() -> f64 {
+        let Some((created, _)) = process_times() else {
+            return f64::NAN;
+        };
+        let mut now = FILETIME::default();
+        // SAFETY: the output points to one writable FILETIME.
+        unsafe { GetSystemTimePreciseAsFileTime(&mut now) };
+        ticks(now)
+            .checked_sub(created)
+            .map_or(f64::NAN, |age| age as f64 / 10_000.0)
+    }
+
+    pub fn memory_mb() -> f64 {
+        let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let mut counters = PROCESS_MEMORY_COUNTERS {
+            cb: size,
+            ..Default::default()
+        };
+        // SAFETY: the buffer matches the size passed and the handle refers to this process.
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) } == 0 {
+            return f64::NAN;
+        }
+        counters.WorkingSetSize as f64 / 1_048_576.0
     }
 }
 

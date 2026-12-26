@@ -3,8 +3,7 @@
 
 use rui::advanced_ui::button;
 use rui::devtools::PaintState;
-use rui::renderer::metal::{MetalRenderer, RetainedTarget};
-use rui::renderer::{Primitive, RendererError, Scene};
+use rui::renderer::{Primitive, Scene};
 use rui::testing::mount;
 use rui::{AppContext, Color, Div, ElementId, Point, Size, div, text};
 use std::cell::Cell;
@@ -190,8 +189,12 @@ fn the_pointer_picks_elements_instead_of_reaching_the_app() {
     assert_eq!(clicks.get(), 2, "the app has the pointer back");
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn retained_frames_with_the_inspector_match_full_redraws() {
+    use rui::renderer::RendererError;
+    use rui::renderer::metal::{MetalRenderer, RetainedTarget};
+
     let mut renderer = match MetalRenderer::new() {
         Ok(renderer) => renderer,
         Err(RendererError::BackendUnavailable(_)) => return,
