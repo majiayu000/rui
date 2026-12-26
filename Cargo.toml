@@ -11,6 +11,10 @@ readme = "README.md"
 keywords = ["gui", "macos", "metal", "declarative", "ui"]
 categories = ["gui"]
 
+# Show the native AppKit and Metal APIs on docs.rs.
+[package.metadata.docs.rs]
+targets = ["aarch64-apple-darwin"]
+
 # Published as `ruikit` (the `rui` name on crates.io is another project);
 # code still imports it as `rui`.
 [lib]
@@ -49,48 +53,6 @@ bytemuck = { version = "1.21", features = ["derive"] }
 
 # Layout engine
 taffy = "0.7"
-
-# Metal rendering (macOS)
-objc2 = { version = "0.6", optional = true }
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSError", "NSRunLoop", "NSDate", "NSString", "NSThread", "NSURL"], optional = true }
-objc2-app-kit = { version = "0.3", features = [
-    "NSApplication",
-    "NSWindow",
-    "NSView",
-    "NSEvent",
-    "NSScreen",
-    "NSGraphicsContext",
-    "NSResponder",
-    "NSRunningApplication",
-    "NSColor",
-    "NSCursor",
-    "NSPasteboard",
-], optional = true }
-objc2-quartz-core = { version = "0.3", features = ["CAMetalLayer", "CALayer", "objc2-metal"], optional = true }
-objc2-metal = { version = "0.3", default-features = false, features = [
-    "std",
-    "dispatch2",
-    "MTLAllocation",
-    "MTLBinaryArchive",
-    "MTLBlitCommandEncoder",
-    "MTLBuffer",
-    "MTLCommandBuffer",
-    "MTLCommandEncoder",
-    "MTLCommandQueue",
-    "MTLDevice",
-    "MTLDrawable",
-    "MTLLibrary",
-    "MTLPixelFormat",
-    "MTLRenderCommandEncoder",
-    "MTLRenderPass",
-    "MTLRenderPipeline",
-    "MTLResource",
-    "MTLSampler",
-    "MTLTexture",
-    "MTLTypes",
-    "objc2-core-foundation",
-], optional = true }
-dispatch2 = { version = "0.3", default-features = false, features = ["std", "block2"], optional = true }
 
 # wgpu rendering. The sprite pipeline needs vertex-stage storage buffers,
 # so the wasm target uses WebGPU. Native entry points block with pollster.
@@ -149,6 +111,48 @@ x11-dl = { version = "2.21", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSError", "NSRunLoop", "NSDate", "NSString", "NSThread", "NSURL"], optional = true }
+objc2-app-kit = { version = "0.3", features = [
+    "NSApplication",
+    "NSWindow",
+    "NSView",
+    "NSEvent",
+    "NSScreen",
+    "NSGraphicsContext",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSColor",
+    "NSCursor",
+    "NSPasteboard",
+], optional = true }
+objc2-quartz-core = { version = "0.3", features = ["CAMetalLayer", "CALayer", "objc2-metal"], optional = true }
+objc2-metal = { version = "0.3", default-features = false, features = [
+    "std",
+    "dispatch2",
+    "MTLAllocation",
+    "MTLBinaryArchive",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLSampler",
+    "MTLTexture",
+    "MTLTypes",
+    "objc2-core-foundation",
+], optional = true }
+dispatch2 = { version = "0.3", default-features = false, features = ["std", "block2"], optional = true }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
 objc2 = "0.6"
