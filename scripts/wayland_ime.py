@@ -118,10 +118,15 @@ def check_pointer_removal(ime, field, value, sway_log, caret_after):
     ]) as pointer:
         try:
             ime.wait_capabilities(POINTER | KEYBOARD)
+            before_first = len(caret_rectangles(sway_log))
             ime.commit("先")
             wait_for(
                 "first IME commit with pointer attached",
                 lambda: value("Filter") == "先中文" or None,
+            )
+            first = wait_for(
+                "caret after the first IME commit",
+                lambda: caret_after(lambda rect: rect[2] > 0 and rect[3] > 1, before_first),
             )
         finally:
             trace_start = sway_log.stat().st_size
@@ -143,6 +148,7 @@ def check_pointer_removal(ime, field, value, sway_log, caret_after):
 
     subprocess.run(["wtype", "-s", "100", "-k", "q"], check=True)
     wait_for("plain key after removing the pointer", lambda: value("Filter") == "先q中文" or None)
+    before_erase = len(caret_rectangles(sway_log))
     subprocess.run(["wtype", "-s", "100", "-k", "BackSpace"], check=True)
     wait_for("restored the original text", lambda: value("Filter") == "先中文" or None)
     check(True, "plain keyboard input still reaches the focused field")
@@ -150,6 +156,11 @@ def check_pointer_removal(ime, field, value, sway_log, caret_after):
     destroyed = re.search(rb"zwp_text_input_v3[@#]\d+\.destroy\(\)", new_requests())
     if destroyed:
         print("the app destroyed its text-input object on pointer removal")
+    else:
+        wait_for(
+            "BackSpace restored the caret after '先'",
+            lambda: caret_after(lambda rect: rect[0] == first[0], before_erase),
+        )
     # 候 and 后 can be the same width. The compositor gets a new rectangle
     # when the preedit moves the caret, but need not get a duplicate on commit.
     before_preedit = len(caret_rectangles(sway_log))
@@ -161,9 +172,11 @@ def check_pointer_removal(ime, field, value, sway_log, caret_after):
     check(True, "AT-SPI read preedit '候' at the same insertion point")
     rect = wait_for(
         "updated IME caret rectangle after pointer removal",
-        lambda: caret_after(lambda rect: rect[2] > 0 and rect[3] > 1, before_preedit),
+        lambda: caret_after(
+            lambda rect: rect[0] > first[0] and rect[2] > 0 and rect[3] > 1, before_preedit,
+        ),
     )
-    print(f"caret rectangle after pointer removal {rect}")
+    print(f"caret rectangle after pointer removal {first} -> {rect}")
     ime.commit("后")
     wait_for("Chinese commit after pointer removal", lambda: value("Filter") == "先后中文" or None)
     check(not destroyed, "the app retained the text-input object")
