@@ -22,15 +22,30 @@ source "$(dirname "$0")/window_pixels_compare.sh"
 source "$(dirname "$0")/wayland_session.sh"
 start_sway "$REFERENCES/sway.conf" "$OUT/sway.log"
 trap 'kill "$sway_pid" 2>/dev/null || true' EXIT
-# The headless seat has no pointer until one is plugged in.
+
+# Headless sway starts without input devices.
+wait_for_input() {
+  for _ in $(seq 50); do
+    swaymsg -t get_inputs | jq -e --arg kind "$1" 'any(.type == $kind)' >/dev/null && return
+    sleep 0.1
+  done
+  echo "No $1 on the headless seat" >&2
+  return 1
+}
+
 python3 "$(dirname "$0")/wayland_virtual_pointer.py" &
 pointer_pid=$!
-trap 'kill "$pointer_pid" "$sway_pid" 2>/dev/null || true' EXIT
-for _ in $(seq 50); do
-  swaymsg -t get_inputs | jq -e 'any(.type == "pointer")' >/dev/null && break
-  sleep 0.1
-done
-swaymsg -t get_inputs | jq -e 'any(.type == "pointer")' >/dev/null
+keyboard_pid=""
+trap 'kill "$pointer_pid" "$sway_pid" ${keyboard_pid:+"$keyboard_pid"} 2>/dev/null || true' EXIT
+wait_for_input pointer
+
+# Keep an idle keyboard attached while the window opens. A one-shot wtype
+# can send its keys and disconnect before the app binds wl_keyboard.
+attach_keyboard() {
+  wtype -s 300000 &
+  keyboard_pid=$!
+  wait_for_input keyboard
+}
 
 app=""
 
@@ -93,25 +108,30 @@ open_example hello_world
 check hello_world
 close_example
 
+attach_keyboard
 open_example counter
 for _ in 1 2 3; do
   click 231 236
 done
-# The click focused the window; Return presses the focused "+" button. wtype
-# plugs in a keyboard for the call, so wait for the app to bind it first.
-wtype -s 1000 -k Return
+# Return presses the focused "+" button. Disconnect the keyboard so the
+# window loses keyboard focus before the captures, as in the references.
+wtype -k Return
+kill "$keyboard_pid"
+wait "$keyboard_pid" || true
+keyboard_pid=""
 check counter_input
 swaymsg -q "[pid=$app] resize set width 500 px height 340 px"
 check counter_resized
 close_example
 
 # The system clipboard: paste text another app copied, then copy it back.
+attach_keyboard
 open_example interaction_acceptance
 # A click on the empty bottom of the window focuses it.
 click 300 500
 printf 'from-system' | wl-copy
 # Tab focuses the first input; pasting twice shows the text came through the app.
-wtype -s 1000 -k Tab -M ctrl -k v -k v -k a -k c -m ctrl
+wtype -k Tab -M ctrl -k v -k v -k a -k c -m ctrl
 settle
 check_clipboard "$(wl-paste --no-newline)"
 close_example
