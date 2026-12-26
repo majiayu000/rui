@@ -63,7 +63,7 @@ an explicit error where exposed through `PlatformWindow`.
 | Headless | Active deterministic test backend | Keep layout, input dispatch, accessibility extraction, snapshots, frame recording, and explicit missing-capture errors green. |
 | Windows/winit + wgpu | Experimental | Exercise desktop interactions, including IME, menus and file drops. |
 | Linux/winit + wgpu | Experimental on X11 and Wayland | Exercise desktop interactions on both display servers, including IME, menus and file drops. |
-| Web/WASM | Experimental [WebGPU counter](../examples/browser_counter/README.md), verified in Chrome on macOS. Covers one canvas, pointer and activation keys, focus, resize, text rendering and an adapter failure message. | Add a general browser runner with text entry and IME, browser clipboard permissions and an accessibility bridge. Verify additional browsers, GPU recovery and a wider set of rendering primitives. |
+| Web/WASM | Experimental [WebGPU counter](https://github.com/majiayu000/rui/tree/main/examples/browser_counter), verified in Chrome on macOS. Covers one canvas, pointer and activation keys, focus, resize, text rendering and an adapter failure message. | Add a general browser runner with text entry and IME, browser clipboard permissions and an accessibility bridge. Verify additional browsers, GPU recovery and a wider set of rendering primitives. |
 
 Unsupported backends must stay explicit. `UnsupportedPlatformWindow` is valid
 for diagnostics and tests, but it is not a product backend and must not be used
