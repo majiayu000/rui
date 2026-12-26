@@ -85,6 +85,19 @@ fn texture_extent(value: f32, axis: &str) -> Result<u32, RendererError> {
     Ok(value.round().max(1.0) as u32)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn readback_size(padded_row: u32, height: u32, max_buffer_size: u64) -> Result<u64, RendererError> {
+    let size = u64::from(padded_row) * u64::from(height);
+    // The mapped slice and the unpadded Vec must also fit on the host.
+    let limit = max_buffer_size.min(isize::MAX as u64);
+    if size > limit {
+        return Err(RendererError::render_failed(format!(
+            "wgpu readback needs {size} bytes, exceeding the limit of {limit}"
+        )));
+    }
+    Ok(size)
+}
+
 impl WgpuRenderer {
     /// Render a scene to `output` through `target`, drawing again only what
     /// changed since the frame the target shows.
@@ -211,7 +224,7 @@ impl WgpuRenderer {
         let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rui readback"),
-            size: u64::from(padded_row * height),
+            size: readback_size(padded_row, height, self.device.limits().max_buffer_size)?,
             usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
@@ -247,7 +260,7 @@ impl WgpuRenderer {
         let mapped = buffer
             .get_mapped_range(..)
             .map_err(|err| RendererError::render_failed(format!("wgpu readback failed: {err}")))?;
-        let mut pixels = Vec::with_capacity((row * height) as usize);
+        let mut pixels = Vec::with_capacity((u64::from(row) * u64::from(height)) as usize);
         for padded in mapped.chunks_exact(padded_row as usize) {
             pixels.extend_from_slice(&padded[..row as usize]);
         }
@@ -258,6 +271,15 @@ impl WgpuRenderer {
         }
         Ok(pixels)
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn readback_size_checks_the_padded_buffer_before_allocation() {
+    assert_eq!(readback_size(256, 2, 512).unwrap(), 512);
+    assert!(readback_size(256, 2, 511).is_err());
+    // Four GiB would wrap to zero if the product were computed in u32.
+    assert!(readback_size(65_536, 65_536, u64::from(u32::MAX)).is_err());
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
