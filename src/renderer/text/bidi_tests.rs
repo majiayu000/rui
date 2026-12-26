@@ -82,6 +82,45 @@ fn a_wrapped_line_starting_with_latin_stays_right_to_left() {
 }
 
 #[test]
+fn reusing_the_shaper_preserves_glyph_ranges_in_both_directions() {
+    let mut cache = TextMeasureCache::new();
+    let face = cache.primary_font_index(None, 400).expect("font");
+    for line in [
+        "office 0123456789",
+        "سَلَام 42",
+        "A\u{301}中👋🏽",
+        "42!",
+        "\r\n",
+        "x",
+    ] {
+        let request = request(line);
+        let plan = cache
+            .shape_parts_with_primary(request, face)
+            .into_plan(&cache.fonts, face);
+        assert_eq!(plan, shape(&mut cache, request), "{line:?}");
+        for run in plan.runs() {
+            let range = run.byte_start..run.byte_end;
+            for glyph in plan
+                .glyphs()
+                .iter()
+                .filter(|g| range.contains(&g.byte_start))
+            {
+                // All glyphs of a cluster end at the next distinct logical
+                // byte start even when the run is drawn right to left.
+                let end = plan
+                    .glyphs()
+                    .iter()
+                    .map(|g| g.byte_start)
+                    .filter(|&at| at > glyph.byte_start && at < run.byte_end)
+                    .min()
+                    .unwrap_or(run.byte_end);
+                assert_eq!(glyph.byte_end, end, "{line:?} {glyph:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn shapes_and_measures_are_kept_per_base_direction() {
     let mut cache = TextMeasureCache::new();
     if !cache.has_fonts() {

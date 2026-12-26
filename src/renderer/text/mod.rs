@@ -219,6 +219,10 @@ const MAX_RETAINED_METRIC_BYTES: usize = 4 * 1024 * 1024;
 /// looked up every time.
 const MAX_REMEMBERED_FACES: usize = 64;
 
+/// A shaper item has an info and a position (about 40 bytes together).
+/// Release large runs instead of keeping their scratch space for the window.
+const MAX_RETAINED_SHAPING_ITEMS: usize = 4_096;
+
 /// What a [`TextMeasureCache`] did since it was made.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TextCacheStats {
@@ -234,6 +238,8 @@ pub struct TextCacheStats {
 }
 
 pub struct TextMeasureCache {
+    /// Reused across shaped runs and lines. Never part of a cached result.
+    shaping_buffer: harfrust::Buffer,
     fonts: Arc<Vec<TextShapingFont>>,
     fonts_retryable: bool,
     font_generation: usize,
@@ -267,6 +273,7 @@ impl TextMeasureCache {
         #[cfg_attr(not(test), allow(unused_variables))] font_refresh_enabled: bool,
     ) -> Self {
         Self {
+            shaping_buffer: harfrust::Buffer::new(),
             fonts,
             fonts_retryable,
             font_generation: 0,
@@ -420,11 +427,21 @@ impl TextMeasureCache {
 
     /// Shaping without the plan's copied strings and diagnostics.
     fn shape_parts_with_primary<'a>(
-        &self,
+        &mut self,
         request: TextRequest<'a>,
         primary_index: usize,
     ) -> ShapedParts<'a> {
-        shape_parts(self.fonts.as_slice(), primary_index, request)
+        let parts = shape_parts(
+            self.fonts.as_slice(),
+            primary_index,
+            request,
+            &mut self.shaping_buffer,
+        );
+        // Check the input too: shaping can collapse many characters into one.
+        if request.content.len().max(parts.glyphs.len()) > MAX_RETAINED_SHAPING_ITEMS {
+            self.shaping_buffer = harfrust::Buffer::new();
+        }
+        parts
     }
 
     fn primary_font_index(

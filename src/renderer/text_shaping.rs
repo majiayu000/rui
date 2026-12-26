@@ -1,5 +1,5 @@
 use crate::core::geometry::Size;
-use crate::renderer::text::{FontFeature, TextMetrics, TextRequest};
+use crate::renderer::text::{TextMetrics, TextRequest};
 use crate::renderer::text_ascii::AsciiCoverage;
 use crate::renderer::text_bidi::{ink_of, line_levels, place_visually};
 use crate::renderer::text_classify::{
@@ -14,8 +14,10 @@ pub use crate::renderer::text_plan::{
     TextShapePlan,
 };
 use glam::Vec2;
+use harfrust::Buffer;
 use plans::CachedPlan;
 use skrifa::GlyphId;
+use smallvec::SmallVec;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -229,7 +231,7 @@ pub(crate) struct ShapedParts<'a> {
     content: &'a str,
     pub(crate) clusters: Vec<ClusterDraft<'a>>,
     pub(crate) glyphs: Vec<GlyphDraft>,
-    runs: Vec<ShapedRun>,
+    runs: SmallVec<[ShapedRun; 1]>,
     ligatures: Vec<LigatureDraft>,
     pub(crate) metrics: TextMetrics,
 }
@@ -301,13 +303,14 @@ pub(crate) fn shape_with_fonts(
     primary_index: usize,
     request: TextRequest<'_>,
 ) -> TextShapePlan {
-    shape_parts(fonts, primary_index, request).into_plan(fonts, primary_index)
+    shape_parts(fonts, primary_index, request, &mut Buffer::new()).into_plan(fonts, primary_index)
 }
 
 pub(crate) fn shape_parts<'a>(
     fonts: &[TextShapingFont],
     primary_index: usize,
     request: TextRequest<'a>,
+    buffer: &mut Buffer,
 ) -> ShapedParts<'a> {
     let mut clusters = build_cluster_drafts(primary_index, request);
     let levels = line_levels(request.content, request.direction);
@@ -316,7 +319,7 @@ pub(crate) fn shape_parts<'a>(
             cluster.bidi_level = levels[cluster.byte_start].number();
         }
     }
-    let script_runs = script_runs(&clusters);
+    let script_runs = script_runs(&clusters, buffer);
     for run in &script_runs {
         assign_fonts(
             fonts,
@@ -331,7 +334,7 @@ pub(crate) fn shape_parts<'a>(
     let mut ink_bounds = InkBounds::empty();
     let mut cursor_x = 0.0;
 
-    let mut runs = Vec::with_capacity(script_runs.len());
+    let mut runs = SmallVec::with_capacity(script_runs.len());
     for run in &script_runs {
         // One script run is shaped in pieces where its clusters' fonts or
         // embedding levels differ.
@@ -348,6 +351,7 @@ pub(crate) fn shape_parts<'a>(
                 Some(_) => bidi_level % 2 == 1,
                 None => run.script.is_rtl(),
             };
+            let glyph_start = glyphs.len();
             let run_result = shape_run(
                 fonts,
                 primary_index,
@@ -357,10 +361,10 @@ pub(crate) fn shape_parts<'a>(
                 rtl,
                 cursor_x,
                 &mut ink_bounds,
+                buffer,
+                &mut glyphs,
             );
             ligatures.extend(run_result.ligature);
-            let glyph_start = glyphs.len();
-            glyphs.extend(run_result.glyphs);
             runs.push(ShapedRun {
                 clusters: start..end,
                 glyphs: glyph_start..glyphs.len(),
@@ -443,7 +447,6 @@ pub(crate) fn rasterize_with_plan(
 
 struct RunShapeResult {
     advance_width: f32,
-    glyphs: Vec<GlyphDraft>,
     ligature: Option<LigatureDraft>,
 }
 
@@ -473,9 +476,15 @@ pub(crate) fn build_cluster_drafts<'a>(
     if content.is_ascii() {
         // Every ASCII character is a grapheme of its own, but for CR LF, which
         // is control and dropped either way.
-        (0..content.len())
-            .filter_map(|index| draft((index, &content[index..index + 1])))
-            .collect()
+        let count = content
+            .bytes()
+            .filter(|byte| !byte.is_ascii_control())
+            .count();
+        let mut clusters = Vec::with_capacity(count);
+        clusters.extend(
+            (0..content.len()).filter_map(|index| draft((index, &content[index..index + 1]))),
+        );
+        clusters
     } else {
         content.grapheme_indices(true).filter_map(draft).collect()
     }
@@ -548,6 +557,8 @@ fn shape_run(
     rtl: bool,
     start_x: f32,
     ink_bounds: &mut InkBounds,
+    buffer: &mut Buffer,
+    glyphs: &mut Vec<GlyphDraft>,
 ) -> RunShapeResult {
     let font = &fonts[clusters[0].font_index];
     // Every face sits on the requested face's baseline.
@@ -555,17 +566,34 @@ fn shape_run(
     let baseline = fonts[primary_index]
         .ascent_descent(face_size(fonts, primary_index, request.font_size))
         .0;
-    let glyphs = shape_run_glyphs(
-        (font, request.font_features),
-        (size, baseline),
-        clusters,
-        script,
-        rtl,
-        start_x,
-        ink_bounds,
-    );
+    font.shape(buffer, request.font_features, clusters, script, rtl);
+    let first = glyphs.len();
+    let position_scale = font.scale_for_pixel_height(size);
+    let mut cursor_x = start_x;
+    for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
+        let x_offset = cursor_x + pos.x_offset as f32 * position_scale;
+        let y_offset = -(pos.y_offset as f32 * position_scale);
+        let advance_width = pos.x_advance as f32 * position_scale;
+        let glyph_id = info.glyph_id as u16;
+        let position = Vec2::new(x_offset, baseline + y_offset);
+        if let Some(bounds) = font.pixel_bounds(glyph_id, size, position) {
+            ink_bounds.include(bounds);
+        }
+        glyphs.push(GlyphDraft {
+            byte_start: info.cluster as usize,
+            byte_end: 0,
+            glyph_id,
+            x_offset,
+            y_offset,
+            advance_width,
+            font_index: clusters[0].font_index,
+        });
+        cursor_x += advance_width;
+    }
+    let glyphs = &mut glyphs[first..];
+    set_cluster_ends(glyphs, clusters[clusters.len() - 1].byte_end, rtl);
     let advance_width = glyphs.iter().map(|glyph| glyph.advance_width).sum::<f32>();
-    distribute_cluster_advances(font, size, clusters, rtl, start_x, &glyphs, advance_width);
+    distribute_cluster_advances(font, size, clusters, rtl, start_x, glyphs, advance_width);
 
     let grapheme_count = clusters
         .iter()
@@ -584,58 +612,26 @@ fn shape_run(
 
     RunShapeResult {
         advance_width,
-        glyphs,
         ligature,
     }
 }
 
-/// `font` shaped with `features`; `(size, baseline)`: the height it is drawn
-/// at and the baseline's distance from the top of the line.
-fn shape_run_glyphs(
-    (font, features): (&TextShapingFont, &[FontFeature]),
-    (size, baseline): (f32, f32),
-    clusters: &[ClusterDraft],
-    script: RunScript,
-    rtl: bool,
-    start_x: f32,
-    ink_bounds: &mut InkBounds,
-) -> Vec<GlyphDraft> {
-    let shaped = font.shape(features, clusters, script, rtl);
-    let position_scale = font.scale_for_pixel_height(size);
-    let mut cursor_x = start_x;
-    let mut glyphs = Vec::with_capacity(shaped.len());
-    let run_end = clusters.last().map(|cluster| cluster.byte_end).unwrap_or(0);
-    let mut shaped_cluster_starts = shaped
-        .iter()
-        .map(|glyph| glyph.1 as usize)
-        .collect::<Vec<_>>();
-    shaped_cluster_starts.sort_unstable();
-    shaped_cluster_starts.dedup();
-
-    for &(glyph_id, cluster, x_advance, x_offset, y_offset) in &shaped {
-        let x_offset = cursor_x + x_offset as f32 * position_scale;
-        let y_offset = -(y_offset as f32 * position_scale);
-        let advance_width = x_advance as f32 * position_scale;
-        let glyph_id = glyph_id as u16;
-        let position = Vec2::new(x_offset, baseline + y_offset);
-        if let Some(bounds) = font.pixel_bounds(glyph_id, size, position) {
-            ink_bounds.include(bounds);
+/// HarfRust's MonotoneGraphemes keeps glyphs of a cluster together, in
+/// ascending byte order for LTR and descending order for RTL. Walk back
+/// through the text so the next distinct cluster's start is already known.
+fn set_cluster_ends(glyphs: &mut [GlyphDraft], mut end: usize, rtl: bool) {
+    let groups = glyphs.chunk_by_mut(|a, b| a.byte_start == b.byte_start);
+    let set_end = |group: &mut [GlyphDraft]| {
+        for glyph in group.iter_mut() {
+            glyph.byte_end = end;
         }
-
-        let byte_start = cluster as usize;
-        glyphs.push(GlyphDraft {
-            byte_start,
-            byte_end: glyph_byte_end_for_offset(&shaped_cluster_starts, run_end, byte_start),
-            glyph_id,
-            x_offset,
-            y_offset,
-            advance_width,
-            font_index: clusters[0].font_index,
-        });
-        cursor_x += advance_width;
+        end = group[0].byte_start;
+    };
+    if rtl {
+        groups.for_each(set_end);
+    } else {
+        groups.rev().for_each(set_end);
     }
-
-    glyphs
 }
 
 fn distribute_cluster_advances(
@@ -696,15 +692,6 @@ fn simple_cluster_advance(font: &TextShapingFont, size: f32, cluster: &str) -> f
         .filter(|ch| !ch.is_control())
         .map(|ch| font.glyph_advance(font.glyph_index(ch).unwrap_or(0), size))
         .sum()
-}
-
-fn glyph_byte_end_for_offset(
-    shaped_cluster_starts: &[usize],
-    run_end: usize,
-    byte_start: usize,
-) -> usize {
-    let next = shaped_cluster_starts.partition_point(|&start| start <= byte_start);
-    shaped_cluster_starts.get(next).copied().unwrap_or(run_end)
 }
 
 /// The [`TextRun`] of `run`, whose clusters are `clusters`.
