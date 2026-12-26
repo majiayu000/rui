@@ -4,11 +4,17 @@ All notable project changes should be recorded here.
 
 ## Unreleased
 
-### Packaging
+### Interaction and platform support
 
-- The package is named `ruikit` so it can be published on crates.io, where `rui`
-  is another project. The library keeps the name `rui`: `use rui::prelude::*`
-  does not change.
+- Select text by dragging or clicking multiple times. Undo and caret movement
+  now respect grapheme boundaries when an edit joins adjacent characters.
+- Navigate data controls by keyboard and expand or collapse tree rows. Disabled
+  controls ignore keyboard activation even when wrapped in a tooltip.
+- Streaming Markdown keeps the visible history in place while new chunks arrive.
+  The streaming reply example shows how to update just the active reply.
+- Try the optional `hot-reload` feature on macOS with `dx serve --hot-patch`.
+  The standalone browser counter in the repository demonstrates a single WebGPU
+  canvas. Browser text input, clipboard access and accessibility are still pending.
 
 ### Rendering
 
@@ -22,6 +28,23 @@ All notable project changes should be recorded here.
   queue or textures to `WgpuRenderer` needs wgpu 30 too. On macOS, waiting for a
   frame no longer sleeps in steps of about a millisecond (#389), and wgpu
   sets a window layer's sRGB color space itself instead of leaving it to macOS.
+- The wgpu backend gives back a path buffer over 1 MiB once 60 frames in a row
+  need at most a quarter of it. It kept the largest one a scene had needed (#413).
+- A clip that starts left of or above the window ends where its bounds do. It kept
+  its full width and height from the window's edge, so its content showed past its
+  right or bottom side by as much as was cut off. Images fitted to their bounds
+  are clipped the same way.
+
+## 0.3.0-rc.1
+
+### Packaging
+
+- The package is named `ruikit` so it can be published on crates.io, where `rui`
+  is another project. The library keeps the name `rui`: `use rui::prelude::*`
+  does not change.
+
+### Rendering
+
 - Text is shaped with HarfRust and its glyphs are read through Skrifa, from
   one parsed font per face, instead of rustybuzz, rusttype and two ttf-parser
   versions, which are no longer maintained (#369). Glyph ids match, and
@@ -34,17 +57,6 @@ All notable project changes should be recorded here.
   - Helvetica Neue Bold kerns `ff` as HarfBuzz does.
   - A glyph with an empty embedded bitmap, such as Geneva's space, is drawn as
     nothing instead of failing as an unsupported bitmap.
-- The wgpu backend gives back a path buffer over 1 MiB once 60 frames in a row
-  need at most a quarter of it. It kept the largest one a scene had needed (#413).
-- A clip that starts left of or above the window ends where its bounds do. It kept
-  its full width and height from the window's edge, so its content showed past its
-  right or bottom side by as much as was cut off. Images fitted to their bounds
-  are clipped the same way.
-
-## 0.3.0-rc.1
-
-### Rendering
-
 - Text can be shaped with OpenType feature settings:
   `TextRequest::with_font_features(&[FontFeature])` and the new
   `font_features: FontFeatures` field of `Primitive::Text`.
