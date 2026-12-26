@@ -313,35 +313,92 @@ where
         input: parts.input,
         last_viewport_size: parts.viewport_size,
         events: Vec::new(),
-        file_drop: None,
-        hovered_files: Vec::new(),
+        file_drag: NativeFileDrag::default(),
     })
 }
 
-struct FileDrop {
-    position: Option<Point>,
-    paths: Vec<PathBuf>,
+#[derive(Default)]
+struct NativeFileDrag {
+    hovered: Vec<PathBuf>,
+    dropped: Vec<PathBuf>,
+    drop_position: Option<Point>,
 }
 
-impl FileDrop {
-    fn append(self, ordered: &mut Vec<OrderedInputEvent>) {
-        let Self { position, paths } = self;
-        let Some(position) = position else {
+impl NativeFileDrag {
+    fn push(
+        &mut self,
+        event: &WindowEvent,
+        position: impl FnOnce() -> Option<Point>,
+        events: &mut Vec<QueuedEvent>,
+    ) -> bool {
+        // winit sends one consecutive event per file. Sample the native drop
+        // position once, even if it is unavailable.
+        if let WindowEvent::DroppedFile(path) = event {
+            if self.dropped.is_empty() {
+                self.drop_position = position();
+            }
+            self.dropped.push(path.clone());
+            return true;
+        }
+        self.finish_drop(events);
+        match event {
+            WindowEvent::HoveredFile(path) => {
+                if let Some(QueuedEvent::FileDrag(FileDragEvent::Entered { paths, .. })) =
+                    events.last_mut()
+                {
+                    paths.push(path.clone());
+                    self.hovered.push(path.clone());
+                } else if let Some(position) = position() {
+                    // A later batch can extend a hover that was already dispatched.
+                    if !self.hovered.is_empty() {
+                        events.push(QueuedEvent::FileDrag(FileDragEvent::Exited));
+                    }
+                    self.hovered.push(path.clone());
+                    events.push(QueuedEvent::FileDrag(FileDragEvent::Entered {
+                        position,
+                        paths: self.hovered.clone(),
+                    }));
+                }
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.hovered.clear();
+                events.push(QueuedEvent::FileDrag(FileDragEvent::Exited));
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn finish_drop(&mut self, events: &mut Vec<QueuedEvent>) {
+        if self.dropped.is_empty() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.dropped);
+        let hovered = std::mem::take(&mut self.hovered);
+        let Some(position) = self.drop_position.take() else {
             log::warn!("winit file drop did not have a native cursor position");
-            ordered.push(OrderedInputEvent::FileDrag(FileDragEvent::Exited));
+            events.push(QueuedEvent::FileDrag(FileDragEvent::Exited));
             return;
         };
-        ordered.extend([
-            OrderedInputEvent::FileDrag(FileDragEvent::Entered { position, paths }),
-            OrderedInputEvent::FileDrag(FileDragEvent::Dropped { position }),
-        ]);
+        // Re-entering would forget which target must receive drag-over(false).
+        if hovered == paths {
+            events.push(QueuedEvent::FileDrag(FileDragEvent::Moved { position }));
+        } else {
+            if !hovered.is_empty() {
+                events.push(QueuedEvent::FileDrag(FileDragEvent::Exited));
+            }
+            events.push(QueuedEvent::FileDrag(FileDragEvent::Entered {
+                position,
+                paths,
+            }));
+        }
+        events.push(QueuedEvent::FileDrag(FileDragEvent::Dropped { position }));
     }
 }
 
 enum QueuedEvent {
     Platform(PlatformWindowEvent),
     Ime(Ime),
-    FileDrop(FileDrop),
     FileDrag(FileDragEvent),
 }
 
@@ -358,10 +415,7 @@ struct WindowDriver<F, E> {
     input: InputState,
     last_viewport_size: Size,
     events: Vec<QueuedEvent>,
-    /// winit sends one consecutive event for each file in a native drop.
-    file_drop: Option<FileDrop>,
-    /// Files currently hovering over the window during a native file drag.
-    hovered_files: Vec<PathBuf>,
+    file_drag: NativeFileDrag,
 }
 
 impl<F, E> WinitWindowDriver for WindowDriver<F, E>
@@ -380,42 +434,12 @@ where
     fn push_event(&mut self, event: &WindowEvent) {
         self.accessibility
             .process_window_event(&self.window.window, event);
-        match event {
-            WindowEvent::HoveredFile(path) => {
-                self.hovered_files.push(path.clone());
-                if let Some(position) = file_drop_position(&self.window.window) {
-                    self.events
-                        .push(QueuedEvent::FileDrag(FileDragEvent::Entered {
-                            position,
-                            paths: self.hovered_files.clone(),
-                        }));
-                }
-                return;
-            }
-            WindowEvent::HoveredFileCancelled => {
-                self.hovered_files.clear();
-                self.events
-                    .push(QueuedEvent::FileDrag(FileDragEvent::Exited));
-                return;
-            }
-            WindowEvent::DroppedFile(path) => {
-                self.hovered_files.clear();
-                if let Some(drop) = &mut self.file_drop {
-                    drop.paths.push(path.clone());
-                } else {
-                    // A normal mouse move can predate the entire native drag.
-                    // Keep one location (or lack of one) for the whole drop.
-                    self.file_drop = Some(FileDrop {
-                        position: file_drop_position(&self.window.window),
-                        paths: vec![path.clone()],
-                    });
-                }
-                return;
-            }
-            _ => {}
-        }
-        if let Some(drop) = self.file_drop.take() {
-            self.events.push(QueuedEvent::FileDrop(drop));
+        if self.file_drag.push(
+            event,
+            || file_drop_position(&self.window.window),
+            &mut self.events,
+        ) {
+            return;
         }
         if let WindowEvent::Ime(event) = event {
             self.events.push(QueuedEvent::Ime(event.clone()));
@@ -439,9 +463,7 @@ where
             context.mark_redraw_from(RedrawSource::PlatformInput);
         }
         let accessibility_requests = self.accessibility.take_requests();
-        if let Some(drop) = self.file_drop.take() {
-            self.events.push(QueuedEvent::FileDrop(drop));
-        }
+        self.file_drag.finish_drop(&mut self.events);
         let mut frame_size = FrameSize::new(self.last_viewport_size);
         let mut ordered = Vec::new();
         let mut close_requested = false;
@@ -451,11 +473,6 @@ where
                 QueuedEvent::Ime(event) => {
                     context.mark_redraw_from(RedrawSource::PlatformInput);
                     append_winit_ime(event, &mut ordered);
-                    continue;
-                }
-                QueuedEvent::FileDrop(drop) => {
-                    context.mark_redraw_from(RedrawSource::PlatformInput);
-                    drop.append(&mut ordered);
                     continue;
                 }
                 QueuedEvent::FileDrag(drag) => {
