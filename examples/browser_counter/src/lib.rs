@@ -1,11 +1,15 @@
-use rui::core::event::{KeyCode, KeyEvent, Modifiers};
 use rui::prelude::*;
+use rui::renderer::RendererResourceLimits;
+use rui::renderer::text::{TextMeasureCache, TextRequest};
 use rui::renderer::wgpu::{RetainedTarget, WgpuRenderer, WindowSurface};
-use rui::renderer::{Primitive, RendererResourceLimits};
 use rui::testing::{HeadlessViewSession, mount_view};
+use std::cell::RefCell;
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
 
 const INCREMENT_BUTTON: &str = "counter-increment";
+const COUNTER_RESULT: &str = "counter-result";
+const LABEL_SIZE: f32 = 34.0;
 
 fn failure(error: impl std::fmt::Display) -> JsValue {
     JsValue::from_str(&error.to_string())
@@ -14,12 +18,15 @@ fn failure(error: impl std::fmt::Display) -> JsValue {
 #[derive(Default)]
 struct Counter {
     count: u32,
+    name: Rc<RefCell<String>>,
 }
 
 impl View for Counter {
     type Element = Div;
 
     fn render(&mut self, cx: &mut ViewContext<Self>) -> Div {
+        let name = self.name.borrow();
+        let name = if name.is_empty() { "Count" } else { &name };
         div()
             .w_full()
             .h_full()
@@ -29,8 +36,9 @@ impl View for Counter {
             .justify_center()
             .gap(16.0)
             .child(
-                text(format!("Count {}", self.count))
-                    .size(34.0)
+                text(format!("{name} {}", self.count))
+                    .id(COUNTER_RESULT)
+                    .size(LABEL_SIZE)
                     .color(Color::WHITE),
             )
             .child(
@@ -48,6 +56,7 @@ pub struct CounterCanvas {
     surface: WindowSurface,
     target: RetainedTarget,
     session: HeadlessViewSession<Counter>,
+    name: Rc<RefCell<String>>,
     size: Size,
 }
 
@@ -74,14 +83,41 @@ impl CounterCanvas {
         )
         .await
         .map_err(failure)?;
-        let session = mount_view(size, Counter::default()).map_err(failure)?;
+        let counter = Counter::default();
+        let name = Rc::clone(&counter.name);
+        let session = mount_view(size, counter).map_err(failure)?;
         Ok(CounterCanvas {
             renderer,
             surface,
             session,
+            name,
             target: RetainedTarget::new(),
             size,
         })
+    }
+
+    pub fn button_label(&self) -> Result<String, JsValue> {
+        let tree = self.session.accessibility_tree().map_err(failure)?;
+        tree.find(INCREMENT_BUTTON.into())
+            .filter(|node| node.a11y_actions().contains(&AccessibilityAction::Activate))
+            .and_then(|node| node.a11y_label())
+            .map(str::to_owned)
+            .ok_or_else(|| failure("Missing accessible increment button"))
+    }
+
+    pub fn rename(&mut self, name: &str) -> bool {
+        // Only the bundled font is available to WebAssembly. Keep unsupported
+        // text in the native editor and draw the default label instead of .notdef.
+        let name = name.trim();
+        let supported = TextMeasureCache::new()
+            .shape_single_line(TextRequest::new(name, LABEL_SIZE, 400, None, 1.0))
+            .is_ok_and(|plan| plan.glyphs().iter().all(|glyph| glyph.glyph_id != 0));
+        let label = if supported { name } else { "" };
+        if *self.name.borrow() != label {
+            self.name.replace(label.to_owned());
+            self.session.app_context_mut().request_rebuild();
+        }
+        supported
     }
 
     pub fn focus(&mut self, focused: bool) {
@@ -109,6 +145,9 @@ impl CounterCanvas {
             " " => KeyCode::Space,
             _ => return,
         };
+        // A press on the canvas background can clear RUI focus while the
+        // browser still has the canvas as its active button.
+        self.focus(true);
         let mut event = KeyEvent::new(code, Modifiers::default());
         event.is_repeat = repeat;
         self.session.dispatch_key_event(&event);
@@ -120,17 +159,12 @@ impl CounterCanvas {
         self.surface.resize(&self.renderer, (width, height));
     }
 
-    pub fn counter_label(&self) -> String {
-        self.session
-            .primitives()
-            .iter()
-            .find_map(|primitive| match primitive {
-                Primitive::Text { content, .. } if content.starts_with("Count ") => {
-                    Some(content.to_string())
-                }
-                _ => None,
-            })
-            .unwrap_or_default()
+    pub fn counter_label(&self) -> Result<String, JsValue> {
+        let tree = self.session.accessibility_tree().map_err(failure)?;
+        tree.find(COUNTER_RESULT.into())
+            .and_then(|node| node.a11y_label())
+            .map(str::to_owned)
+            .ok_or_else(|| failure("Missing accessible counter value"))
     }
 
     pub fn present(&mut self) -> Result<bool, JsValue> {

@@ -4,16 +4,27 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RUI browser counter</title>
 <style>
-  body { margin: 20px 32px; }
-  canvas { display: block; width: calc(100vw - 64px); height: calc(100vh - 40px); }
+  body { margin: 20px min(4vw, 32px); font: 16px system-ui, sans-serif; color: #102028; }
+  canvas { display: block; width: 100%; height: max(160px, 100dvh - 112px); }
   canvas[hidden] { display: none; }
+  output { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  label { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 16px 0; }
+  label[hidden] { display: none; }
+  input { min-width: 0; width: 12ch; padding: 6px 10px; font: inherit; }
+  #font-note { text-align: center; }
 </style>
-<canvas tabindex="0" aria-label="RUI counter"></canvas>
+<canvas aria-describedby="result"></canvas>
+<output id="result" aria-live="polite" aria-atomic="true"></output>
+<label>Counter name <input type="text" maxlength="12" placeholder="Count" autocomplete="off" disabled></label>
+<p id="font-note" role="status" hidden>The canvas font can’t display this name. Showing “Count” instead.</p>
 <p role="alert" hidden></p>
 <script type="module">
   import init, { CounterCanvas } from "./rui_browser_counter.js";
 
   const canvas = document.querySelector("canvas");
+  const result = document.querySelector("output");
+  const name = document.querySelector("input");
+  const fontNote = document.querySelector("#font-note");
   const errorMessage = document.querySelector("[role=alert]");
 
   function resizeBuffer() {
@@ -27,6 +38,9 @@
 
   function showError(error) {
     canvas.hidden = true;
+    result.hidden = true;
+    name.closest("label").hidden = true;
+    fontNote.hidden = true;
     errorMessage.hidden = false;
     errorMessage.textContent = String(error);
   }
@@ -39,6 +53,7 @@
     const font = new Uint8Array(await response.arrayBuffer());
     let scale = resizeBuffer();
     const app = await CounterCanvas.open(canvas, font, scale);
+    const buttonLabel = app.button_label();
     let pendingFrame;
     function draw() {
       if (pendingFrame !== undefined || canvas.hidden) return;
@@ -53,7 +68,15 @@
             app.resize(canvas.width, canvas.height, scale);
           }
           if (app.present()) {
-            canvas.dataset.countLabel = app.counter_label();
+            if (name.disabled) {
+              canvas.setAttribute("role", "button");
+              canvas.setAttribute("aria-label", buttonLabel);
+              canvas.tabIndex = 0;
+              name.disabled = false;
+            }
+            const label = app.counter_label();
+            canvas.dataset.countLabel = label;
+            if (result.value !== label) result.value = label;
           } else {
             draw();
           }
@@ -62,6 +85,17 @@
         }
       });
     }
+
+    function rename() {
+      fontNote.hidden = app.rename(name.value);
+      draw();
+    }
+    // Keep preedit text, selection and clipboard operations in the browser.
+    // On commit or cancellation the input's value is authoritative.
+    name.addEventListener("input", (event) => {
+      if (!event.isComposing) rename();
+    });
+    name.addEventListener("compositionend", rename);
 
     let pointerId = null;
     function releaseCapture() {
@@ -118,12 +152,20 @@
     canvas.addEventListener("blur", () => focus(false));
     if (document.activeElement === canvas) focus(true);
     canvas.addEventListener("keydown", (event) => {
-      if ((event.key === "Enter" || event.key === " ") &&
+      if (!event.isComposing && (event.key === "Enter" || event.key === " ") &&
           !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
         event.preventDefault();
         app.key(event.key, event.repeat);
         draw();
       }
+    });
+    // Assistive activation can arrive as a click without pointer events.
+    // A physical click was already handled by the RUI pointer-up path.
+    canvas.addEventListener("click", (event) => {
+      if (event.detail !== 0) return;
+      canvas.focus();
+      app.key("Enter", false);
+      draw();
     });
 
     new ResizeObserver(draw).observe(canvas);

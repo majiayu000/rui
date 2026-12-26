@@ -40,8 +40,8 @@ async function evaluate(expression) {
     assert(!result.exceptionDetails, JSON.stringify(result.exceptionDetails))
     return result.result.value
 }
-async function screenshot(name) {
-    const {data} = await send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: false})
+async function screenshot(name, clip) {
+    const {data} = await send('Page.captureScreenshot', {format: 'png', captureBeyondViewport: false, clip})
     const pixels = Buffer.from(data, 'base64')
     await writeFile(join(output, name + '.png'), pixels)
     return pixels
@@ -65,6 +65,9 @@ async function checkUnavailable() {
         await sleep(250)
     }
     assert.match(failure, /WebGPU is unavailable|no wgpu adapter/i)
+    const {nodes} = await send('Accessibility.getFullAXTree')
+    assert(!nodes.some(node => ['button', 'textbox'].includes(node.role.value)),
+        'A failed renderer must not expose usable controls')
     await screenshot('webgpu-unavailable')
     await writeFile(join(output, 'observation.json'), JSON.stringify({failure}, null, 2) + '\n')
 }
@@ -87,6 +90,123 @@ async function afterFrames(frames = 2) {
         requestAnimationFrame(next);
     })`)
 }
+
+async function editName() {
+    async function check(value, label) {
+        await afterFrames()
+        const state = await evaluate(`(() => {
+            const input = document.querySelector('input')
+            return {value: input.value, focused: document.activeElement === input,
+                ruiLabel: document.querySelector('canvas').dataset.countLabel,
+                liveValue: document.querySelector('output').value,
+                fontNote: !document.querySelector('#font-note').hidden}
+        })()`)
+        assert.equal(state.value, value)
+        assert(state.focused)
+        assert.equal(state.ruiLabel, label)
+        assert.equal(state.liveValue, label)
+        return state
+    }
+    await key('Tab', 'Tab', 9)
+    await send('Input.insertText', {text: 'Caf'})
+    await key('Enter', 'Enter', 13)
+    const typed = await check('Caf', 'Caf 5')
+    // Compare just the WebGPU canvas. The native editor and its blinking
+    // caret change independently while the user composes text.
+    const {x, y, width, height} = (await canvasState()).rect
+    const clip = {x, y, width, height, scale: 1}
+    const before = await screenshot('06a-typed-canvas', clip)
+    const compose = text => send('Input.imeSetComposition', {text, selectionStart: text.length, selectionEnd: text.length})
+    await compose('e')
+    const preedit = await check('Cafe', 'Caf 5')
+    assert(before.equals(await screenshot('06b-preedit-canvas', clip)))
+    await send('Input.insertText', {text: 'é'})
+    const committed = await check('Café', 'Café 5')
+    assert(!committed.fontNote)
+    assert(!before.equals(await screenshot('06c-committed-canvas', clip)))
+    await compose('x')
+    await check('Caféx', 'Café 5')
+    await compose('')
+    const cancelled = await check('Café', 'Café 5')
+
+    // Synthetic clipboard events have no default browser transfer. Verify the
+    // editor leaves both events alone, then insert the selected text via CDP.
+    const copied = await evaluate(`(() => {
+        const input = document.querySelector('input')
+        input.select()
+        const data = new DataTransfer()
+        const allowed = input.dispatchEvent(new ClipboardEvent('copy', {
+            clipboardData: data, bubbles: true, cancelable: true
+        }))
+        return {allowed, selection: input.value.slice(input.selectionStart, input.selectionEnd)}
+    })()`)
+    assert.deepEqual(copied, {allowed: true, selection: 'Café'})
+    await key('Backspace', 'Backspace', 8)
+    await check('', 'Count 5')
+    const paste = await evaluate(`(() => {
+        const data = new DataTransfer()
+        data.setData('text/plain', ${JSON.stringify(copied.selection)})
+        const allowed = document.querySelector('input').dispatchEvent(new ClipboardEvent('paste', {
+            clipboardData: data, bubbles: true, cancelable: true
+        }))
+        return allowed && data.getData('text/plain')
+    })()`)
+    assert.equal(paste, copied.selection)
+    await send('Input.insertText', {text: paste})
+    const restored = await check('Café', 'Café 5')
+    await screenshot('06d-edited')
+
+    await evaluate('document.querySelector("input").select()')
+    await compose('ji')
+    await send('Input.insertText', {text: '计数'})
+    const missingGlyph = await check('计数', 'Count 5')
+    assert(missingGlyph.fontNote, 'Keep text in the input and explain missing glyphs')
+    const {nodes} = await send('Accessibility.getFullAXTree')
+    assert(nodes.some(node => node.role.value === 'textbox' && node.value.value === '计数'))
+    assert(nodes.some(node => node.role.value === 'StaticText' && node.name.value.includes('canvas font')))
+    await screenshot('07-font-coverage')
+    await evaluate('document.querySelector("input").select()')
+    await send('Input.insertText', {text: 'Steps'})
+    const renamed = await check('Steps', 'Steps 5')
+    assert(!renamed.fontNote)
+    return {typed, preedit, committed, cancelled, copied, paste, restored, missingGlyph, renamed}
+}
+
+async function checkAccessibility() {
+    const {nodes} = await send('Accessibility.getFullAXTree')
+    const button = nodes.find(node => node.role.value === 'button')
+    const editor = nodes.find(node => node.role.value === 'textbox')
+    assert.equal(button?.name.value, 'Increment')
+    assert.equal(button.description.value, 'Steps 5')
+    assert.equal(editor?.name.value.trim(), 'Counter name')
+    assert.equal(editor.value.value, 'Steps')
+    assert(nodes.some(node => node.role.value === 'status' &&
+        node.properties.some(p => p.name === 'live' && p.value.value === 'polite')))
+    // Resolve the button discovered in the browser AX tree and send a
+    // pointer-free click, as distinct from a real screen reader session.
+    const {object} = await send('DOM.resolveNode', {backendNodeId: button.backendDOMNodeId})
+    await send('Runtime.callFunctionOn', {objectId: object.objectId, functionDeclaration: 'function() { this.click() }'})
+    await afterFrames()
+    const activated = await canvasState()
+    assert(activated.focus)
+    assert.equal(activated.label, 'Steps 6')
+    const after = await send('Accessibility.getFullAXTree')
+    assert.equal(after.nodes.find(node => node.role.value === 'button').description.value, activated.label)
+    await screenshot('08-accessible-activation')
+    const x = activated.rect.x + 4
+    const y = activated.rect.y + 4
+    await mouse('mousePressed', x, y)
+    await mouse('mouseReleased', x, y)
+    await afterFrames()
+    assert.equal((await canvasState()).label, 'Steps 6', 'The background is outside the RUI button')
+    await key('Enter', 'Enter', 13)
+    await afterFrames()
+    const refocused = await canvasState()
+    assert.equal(refocused.label, 'Steps 7', 'The focused canvas still accepts activation')
+    return {button: button.name.value, description: button.description.value, editor: editor.name.value,
+        value: editor.value.value, activated, refocused}
+}
+
 async function checkCounter() {
     let initial
     for (let attempt = 0; attempt < 60; attempt++) {
@@ -214,9 +334,12 @@ async function checkCounter() {
     const space = await canvasState()
     assert.equal(space.label, 'Count 5', 'Space activates the focused button')
     await screenshot('05-resized-input')
+    const editing = await editName()
+    const accessibility = await checkAccessibility()
     await writeFile(join(output, 'observation.json'), JSON.stringify({
         initial, tab, keyboard, keyboardSpace, presentAttempts, blurred, outsideRelease, outsideTrace,
-        captureLost, lostTrace, cancelled, cancelTrace, pointer, resized, resizedPointer, space, runtimeErrors
+        captureLost, lostTrace, cancelled, cancelTrace, pointer, resized, resizedPointer, space,
+        editing, accessibility, runtimeErrors
     }, null, 2) + '\n')
     assert.equal(runtimeErrors.length, 0)
 }
@@ -224,6 +347,7 @@ async function checkCounter() {
 try {
     await send('Page.enable')
     await send('Runtime.enable')
+    await send('Accessibility.enable')
     if (xRatio === '--no-webgpu') {
         await checkUnavailable()
     } else {
