@@ -380,18 +380,14 @@ impl NativeFileDrag {
             events.push(QueuedEvent::FileDrag(FileDragEvent::Exited));
             return;
         };
-        // Re-entering would forget which target must receive drag-over(false).
-        if hovered == paths {
-            events.push(QueuedEvent::FileDrag(FileDragEvent::Moved { position }));
-        } else {
-            if !hovered.is_empty() {
-                events.push(QueuedEvent::FileDrag(FileDragEvent::Exited));
-            }
-            events.push(QueuedEvent::FileDrag(FileDragEvent::Entered {
-                position,
-                paths,
-            }));
+        if !hovered.is_empty() && hovered != paths {
+            events.push(QueuedEvent::FileDrag(FileDragEvent::Exited));
         }
+        // Keep the paths until dispatch, when we know if the hover survived.
+        events.push(QueuedEvent::FileDrag(FileDragEvent::Entered {
+            position,
+            paths,
+        }));
         events.push(QueuedEvent::FileDrag(FileDragEvent::Dropped { position }));
     }
 }
@@ -672,7 +668,7 @@ fn dispatch_events<E: Element>(
                 )
             }
             OrderedInputEvent::FileDrag(event) => {
-                let dispatch = presenter.dispatch_file_drag(event);
+                let dispatch = presenter.dispatch_winit_file_drag(event);
                 (
                     dispatch.stopped,
                     dispatch.redraw_requested,

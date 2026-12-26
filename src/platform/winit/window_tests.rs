@@ -90,7 +90,7 @@ fn a_native_drop_delivers_all_paths_together_to_the_target_at_its_position() {
             let QueuedEvent::FileDrag(event) = event else {
                 panic!("expected a file drag event");
             };
-            presenter.dispatch_file_drag(&event);
+            presenter.dispatch_winit_file_drag(&event);
         }
     };
     let mut drag = NativeFileDrag::default();
@@ -177,4 +177,54 @@ fn a_cancelled_hover_cannot_supply_paths_for_the_next_drop() {
         ] if paths == &[PathBuf::from("first"), PathBuf::from("second")]
             && next == &[PathBuf::from("next")]
     ));
+}
+
+#[test]
+fn a_drop_reestablishes_its_payload_if_the_presenter_lost_the_hover() {
+    use crate::core::event::MouseButton;
+    use crate::elements::element::PointerEvent;
+
+    for blur in [true, false] {
+        let output = Rc::new(RefCell::new(Vec::new()));
+        let root = div().w(100.0).h(100.0).on_drop_files({
+            let output = Rc::clone(&output);
+            move |paths| output.borrow_mut().push(paths.to_vec())
+        });
+        let size = Size::new(100.0, 100.0);
+        let mut presenter = Presenter::with_root(size, root);
+        presenter.layout(size).expect("drop target lays out");
+        presenter.paint();
+        let mut drag = NativeFileDrag::default();
+        let mut events = Vec::new();
+        let position = || Some(Point::new(50.0, 50.0));
+        drag.push(&WindowEvent::HoveredFile("a".into()), position, &mut events);
+        let QueuedEvent::FileDrag(hover) = events.pop().unwrap() else {
+            unreachable!()
+        };
+        presenter.dispatch_winit_file_drag(&hover);
+        assert!(presenter.is_dragging());
+
+        if blur {
+            for focused in [false, true] {
+                assert!(!drag.push(&WindowEvent::Focused(focused), position, &mut events));
+                presenter.handle_window_focus(focused);
+            }
+        } else {
+            presenter.dispatch_pointer_event(&PointerEvent {
+                kind: PointerEventKind::Up,
+                position: Point::new(-1.0, -1.0),
+                button: Some(MouseButton::Left),
+            });
+        }
+        assert!(!presenter.is_dragging());
+        drag.push(&WindowEvent::DroppedFile("a".into()), position, &mut events);
+        drag.finish_drop(&mut events);
+        for event in events {
+            let QueuedEvent::FileDrag(event) = event else {
+                unreachable!()
+            };
+            presenter.dispatch_winit_file_drag(&event);
+        }
+        assert_eq!(*output.borrow(), [vec![PathBuf::from("a")]], "blur={blur}");
+    }
 }
