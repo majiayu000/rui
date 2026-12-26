@@ -224,7 +224,10 @@ impl<T: Clone> FramePlanner<T> {
                     path.stroke_width,
                     scale_factor,
                 )?;
-                let paths = cache.kept.entry(hash).or_default();
+                let paths = cache
+                    .kept
+                    .entry(hash)
+                    .or_insert_with(|| Vec::with_capacity(1));
                 paths.push(KeptPath {
                     key,
                     _vertices: Arc::clone(path.vertices),
