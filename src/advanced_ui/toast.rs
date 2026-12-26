@@ -258,7 +258,9 @@ impl ToasterState {
     }
 }
 
-/// Shows toasts; see the [module docs](self). Clones share the same toasts.
+/// Shows notifications in a corner of the window. Add [`Self::render`] to the
+/// view tree and call [`Self::show`] from an event handler. Clones share the
+/// same toasts.
 #[derive(Clone)]
 pub struct Toaster {
     state: Rc<RefCell<ToasterState>>,

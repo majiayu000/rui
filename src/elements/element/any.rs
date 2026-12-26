@@ -67,8 +67,8 @@ struct LayoutRecord {
 /// for the previous ones, with the layout and paint they already did.
 ///
 /// Only [`Capabilities::pure`] elements can be kept whole. All matching
-/// container types pair their structural children through [`reconcile_children`],
-/// so an interactive wrapper does not discard an unchanged child view.
+/// containers match their children by key or position, so an interactive
+/// wrapper can keep an unchanged child view.
 pub fn reconcile(next: &mut dyn Element, previous: &mut dyn Element) -> bool {
     let kind = (*next).type_id();
     if kind != (*previous).type_id() {
