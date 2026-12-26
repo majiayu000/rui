@@ -184,14 +184,43 @@ fn list(ui: &mut egui::Ui, selected: usize) {
 }
 
 fn virtual_rows(ui: &mut egui::Ui, count: usize, selected: usize) {
+    // show_rows adds the parent spacing to ROW_HEIGHT before choosing the range.
+    no_spacing(ui);
     egui::ScrollArea::vertical()
         .vertical_scroll_offset(count as f32 / 2.0 * ROW_HEIGHT)
         .show_rows(ui, ROW_HEIGHT, count, |ui, range| {
-            no_spacing(ui);
             for index in range {
                 row(ui, index, index == selected);
             }
         });
+}
+
+#[test]
+fn virtual_lists_keep_the_moving_selection_visible() {
+    for count in [1_000, 100_000] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(SCALE_FACTOR);
+        for offset in 0..VISIBLE_ROWS {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, VIEWPORT.into())),
+                ..Default::default()
+            };
+            let selected = count / 2 + offset;
+            let output = ctx.run_ui(input, |ui| virtual_rows(ui, count, selected));
+            let highlight = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(r) if r.fill == hex(0x2d3748) => {
+                    let visible = r.rect.intersect(shape.clip_rect);
+                    Some((visible.top(), visible.height()))
+                }
+                _ => None,
+            });
+            assert_eq!(
+                highlight,
+                Some((offset as f32 * ROW_HEIGHT, ROW_HEIGHT)),
+                "row {selected} of {count}"
+            );
+        }
+    }
 }
 
 /// Paragraph `index`: 8 to 127 words, the same on both sides.
@@ -493,6 +522,7 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
                 let selected = count / 2 + turn % VISIBLE_ROWS;
                 harness.frame(|ui| virtual_rows(ui, count, selected));
             })?;
+            harness.save_png(case)?;
         }
         // `text_complex` is `text_paragraphs` in seven scripts and emoji.
         "text_paragraphs" | "text_complex" => {
