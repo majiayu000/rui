@@ -318,7 +318,8 @@ impl PathGeometry {
             // An edge adds to a pixel only if the pixel's left side is left of
             // it, so an edge on a column's left side crosses no pixel there.
             let left = column(xa);
-            let right = (xb / size).ceil() as i64 - 1;
+            // A finite offscreen coordinate can already cast to i64::MIN.
+            let right = ((xb / size).ceil() as i64).saturating_sub(1);
             if left > last {
                 let id = crossings.len() as u32 + 1;
                 crossings.push(Crossing {
@@ -361,11 +362,11 @@ impl PathGeometry {
         if leftmost == i64::MAX {
             return;
         }
-        let mut backdrop = [0.0; TILE];
+        let mut backdrop = Backdrop::default();
         // Skip the empty columns to the right of this band's edges. Edges
         // beyond the clip can already cover the rightmost visible column.
         let end = if outside != 0 {
-            add_backdrop(&mut backdrop, outside, crossings, top);
+            backdrop.add_list(outside, crossings, top);
             count
         } else {
             columns[..count]
@@ -424,7 +425,7 @@ impl PathGeometry {
                     entering = crossing.next_entering;
                 }
                 let crossing = (edges.len() - listed) as u32;
-                tiles.push(tile(x0, x1, [listed as u32, crossing], backdrop));
+                tiles.push(tile(x0, x1, [listed as u32, crossing], *backdrop.rows()));
             } else if uncrossed {
                 // Crossed by nothing, with the backdrop of the column to its
                 // right: the same as that column.
@@ -433,7 +434,7 @@ impl PathGeometry {
                 }
             } else {
                 uncrossed = true;
-                let rows = &backdrop;
+                let rows = backdrop.rows();
                 if let Some(run) = solid.as_mut().filter(|run| run.2 == *rows) {
                     run.0 = x0;
                 } else {
@@ -448,7 +449,7 @@ impl PathGeometry {
             }
             // Edges starting in this column are wholly right of the next one.
             if offset > leftmost && leaving != 0 {
-                add_backdrop(&mut backdrop, leaving, crossings, top);
+                backdrop.add_list(leaving, crossings, top);
                 uncrossed = false;
             }
         }
@@ -527,20 +528,66 @@ fn mean_clamped(u0: f32, u1: f32) -> f32 {
     }
 }
 
-/// Add the signed height of each leaving edge clipped to each pixel row.
-/// The two endpoints are clamped in their original order, so an upward edge
-/// subtracts. The 16 independent rows can be updated in parallel.
-fn add_backdrop(rows: &mut [f32; TILE], mut id: u32, crossings: &[Crossing], top: f32) {
-    while id != 0 {
-        let crossing = &crossings[id as usize - 1];
-        let [_, ay, _, by] = crossing.edge;
-        let (ay, by) = (ay - top, by - top);
-        for (i, row) in rows.iter_mut().enumerate() {
-            let low = i as f32;
-            let high = low + 1.0;
-            *row += by.max(low).min(high) - ay.max(low).min(high);
+/// The winding area per row that edges wholly right of a tile add, kept as
+/// each row's share of partly covered rows plus the steps of whole ones, so
+/// adding an edge is constant work and rows are summed only when read.
+/// Keeping those parts separate also preserves small spans until large
+/// whole windings to their left and right have cancelled.
+#[derive(Default)]
+struct Backdrop {
+    // With room past the last row for edges reaching the bottom.
+    partial: [f32; TILE + 1],
+    steps: [f32; TILE + 2],
+    rows: [f32; TILE],
+    stale: bool,
+}
+
+impl Backdrop {
+    /// Adds the list of crossings leaving a column, from `id` on.
+    fn add_list(&mut self, mut id: u32, crossings: &[Crossing], top: f32) {
+        while id != 0 {
+            let crossing = &crossings[id as usize - 1];
+            self.add(crossing.edge, top);
+            id = crossing.next_leaving;
         }
-        id = crossing.next_leaving;
+    }
+
+    /// Adds the edge's span of the rows from device y `top`. The rows edges
+    /// end in are hard to predict, so it adds zeros rather than branch on them.
+    fn add(&mut self, [_, ay, _, by]: [f32; 4], top: f32) {
+        let size = TILE as f32;
+        let (sign, low, high) = if ay < by {
+            (1.0, ay - top, by - top)
+        } else {
+            (-1.0, by - top, ay - top)
+        };
+        let (low, high) = (low.clamp(0.0, size), high.clamp(0.0, size));
+        let first = (low as usize).min(TILE);
+        let last = (high as usize).min(TILE);
+        // The edge's share of its first row, the whole rows after it, and its
+        // share of its last row if that is another one.
+        let (start, whole, end) = if first == last {
+            (high - low, 0.0, 0.0)
+        } else {
+            (first as f32 + 1.0 - low, sign, high - last as f32)
+        };
+        self.partial[first] += sign * start;
+        self.steps[first + 1] += whole;
+        self.steps[last] -= whole;
+        self.partial[last] += sign * end;
+        self.stale = true;
+    }
+
+    fn rows(&mut self) -> &[f32; TILE] {
+        if self.stale {
+            let mut whole = 0.0;
+            for row in 0..TILE {
+                whole += self.steps[row];
+                self.rows[row] = self.partial[row] + whole;
+            }
+            self.stale = false;
+        }
+        &self.rows
     }
 }
 

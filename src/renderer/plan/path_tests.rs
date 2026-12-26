@@ -420,3 +420,35 @@ fn a_bands_last_event_can_leave_without_entering_or_lie_beyond_the_clip() {
         assert_eq!(tile.backdrop, [1.0; TILE]);
     }
 }
+
+#[test]
+fn small_fractional_spans_survive_cancelling_whole_windings() {
+    let mut points = Vec::new();
+    // In path order the first two groups cancel before the thin rectangles.
+    // In sweep order the thin rectangles are between +1024 and -1024.
+    for (right, top, bottom) in [
+        (128.0, 1.0, 15.0),
+        (64.0, 15.0, 1.0),
+        (96.0, 8.0, 8.0 + 1.0 / 16384.0),
+    ] {
+        for _ in 0..1024 {
+            points.extend([(0.0, top), (right, top), (right, bottom), (0.0, bottom)]);
+        }
+    }
+    let path = geometry(&points, None);
+    let (tiles, edges) = tiled(&path, [0.0, 0.0, 144.0, 16.0]);
+    let point = [32.5, 8.5];
+    assert_eq!(coverage(&path.edges, point), 0.0625);
+    assert_eq!(tile_coverage(&tiles, &edges, point), 0.0625);
+}
+
+#[test]
+fn extreme_edges_outside_the_clip_do_not_enter_any_column() {
+    let path = geometry(
+        &[(-2e20, -2e20), (2e20, -2e20), (2e20, 2e20), (-2e20, 2e20)],
+        None,
+    );
+    let (tiles, edges) = tiled(&path, [0.0, 0.0, 100.0, 100.0]);
+    assert!(edges.is_empty());
+    assert_eq!(tile_coverage(&tiles, &edges, [50.5, 50.5]), 1.0);
+}
