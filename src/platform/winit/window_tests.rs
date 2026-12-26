@@ -246,3 +246,55 @@ fn a_drop_survives_focus_changes_or_an_early_release_outside_the_window() {
         assert_eq!(*output.borrow(), [vec![PathBuf::from("a")]], "blur={blur}");
     }
 }
+
+#[test]
+fn a_late_file_hover_after_cancellation_cannot_swallow_clicks() {
+    use winit::event::{DeviceId, ElementState};
+
+    let clicks = Rc::new(Cell::new(0));
+    let button = div().w(100.0).h(100.0).on_click({
+        let clicks = Rc::clone(&clicks);
+        move || clicks.set(clicks.get() + 1)
+    });
+    let size = Size::new(100.0, 100.0);
+    let mut presenter = Presenter::with_root(size, button);
+    presenter.layout(size).expect("button lays out");
+    presenter.paint();
+
+    let mut drag = NativeFileDrag::default();
+    let mut events = Vec::new();
+    let position = Point::new(50.0, 50.0);
+    for event in [
+        WindowEvent::HoveredFileCancelled,
+        WindowEvent::HoveredFile("late".into()),
+    ] {
+        drag.push(&event, || Some(position), &mut events);
+    }
+    for _ in 0..2 {
+        for (state, kind) in [
+            (ElementState::Pressed, PointerEventKind::Down),
+            (ElementState::Released, PointerEventKind::Up),
+        ] {
+            let event = WindowEvent::MouseInput {
+                device_id: DeviceId::dummy(),
+                state,
+                button: winit::event::MouseButton::Left,
+            };
+            assert!(!drag.push(&event, || None, &mut events));
+            for event in events.drain(..) {
+                let QueuedEvent::FileDrag(event) = event else {
+                    unreachable!()
+                };
+                presenter.dispatch_winit_file_drag(&event);
+            }
+            let pointer = PointerEvent {
+                kind,
+                position,
+                button: Some(MouseButton::Left),
+            };
+            presenter.dispatch_winit_pointer(&pointer, Modifiers::none());
+        }
+    }
+    assert_eq!(clicks.get(), 2);
+    assert!(!presenter.is_dragging());
+}

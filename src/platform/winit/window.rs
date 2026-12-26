@@ -360,9 +360,19 @@ impl NativeFileDrag {
                     }));
                 }
             }
-            WindowEvent::HoveredFileCancelled => {
-                self.hovered.clear();
-                events.push(QueuedEvent::FileDrag(FileDragEvent::Exited));
+            // An X11 selection reply can arrive after the drag left. A new
+            // press starts a separate gesture and must still reach the tree.
+            WindowEvent::HoveredFileCancelled
+            | WindowEvent::MouseInput {
+                state: winit::event::ElementState::Pressed,
+                button: winit::event::MouseButton::Left,
+                ..
+            } => {
+                if !self.hovered.is_empty() {
+                    self.hovered.clear();
+                    events.push(QueuedEvent::FileDrag(FileDragEvent::Exited));
+                }
+                return matches!(event, WindowEvent::HoveredFileCancelled);
             }
             _ => return false,
         }
