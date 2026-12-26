@@ -206,36 +206,54 @@ impl PathGeometry {
             });
             return Some(logical);
         }
+        let size = TILE as f32;
+        let column = |x: f32| (x / size).floor() as i64;
+        // Tiles are cut to the visible area; columns are whole tiles.
+        // An area narrower than the tolerance still has the column it starts in.
+        let first = column(area[0]);
+        let last = column(area[2] - 1e-3).max(first);
+        let count = (last - first + 1) as usize;
+        // One more than the columns, for edges wholly right of them.
+        scratch
+            .columns
+            .resize(scratch.columns.len().max(count + 1), ColumnEdges::default());
+
         let band = Band {
+            first,
+            last,
             color: color.to_array(),
             scale_factor,
             area,
         };
-        let first = tiles.len();
-        let size = TILE as f32;
+        let first_tile = tiles.len();
         let first_band = (area[1] / size).floor();
         let band_count = ((area[3] / size).ceil() - first_band) as usize;
         let first_top = first_band * size;
         // Each edge is linked to the first visible band it reaches. A band's
         // list holds its edges last first.
         scratch.bands.resize(scratch.bands.len().max(band_count), 0);
-        scratch.next.clear();
-        for (index, &[_, ay, _, by]) in self.edges.iter().enumerate() {
+        let heads = &mut scratch.bands[..band_count];
+        scratch
+            .next
+            .resize(self.edges.len().max(scratch.next.len()), 0);
+        for (index, (&[_, ay, _, by], slot)) in self.edges.iter().zip(&mut scratch.next).enumerate()
+        {
             let mut next = 0;
             if ay != by && ay.max(by) > first_top {
-                let row = ((ay.min(by) / size).floor() - first_band).max(0.0) as usize;
-                if let Some(head) = scratch.bands[..band_count].get_mut(row) {
+                // The unsigned cast maps edges starting above the clip to band zero.
+                let row = ((ay.min(by) / size).floor() - first_band) as usize;
+                if let Some(head) = heads.get_mut(row) {
                     next = std::mem::replace(head, index as u32 + 1);
                 }
             }
-            scratch.next.push(next);
+            *slot = next;
         }
         scratch.reaching.clear();
         for row in 0..band_count {
             let top = first_top + row as f32 * size;
             self.push_band(&band, row, top, scratch, tiles, edges);
         }
-        tiles[first..]
+        tiles[first_tile..]
             .iter()
             .map(|tile| {
                 let [x, y, width, height] = tile.bounds;
@@ -272,14 +290,8 @@ impl PathGeometry {
         } = scratch;
         let size = TILE as f32;
         let bottom = top + size;
-        let column = |x: f32| (x / size).floor() as i64;
-        // Tiles are cut to the visible area; columns are whole tiles.
-        // An area narrower than the tolerance still has the column it starts in.
-        let first = column(band.area[0]);
-        let last = column(band.area[2] - 1e-3).max(first);
+        let (first, last) = (band.first, band.last);
         let count = (last - first + 1) as usize;
-        // One more than the columns, for edges wholly right of them.
-        columns.resize(columns.len().max(count + 1), ColumnEdges::default());
 
         // Each edge crossing the band's rows enters the sweep at the column of
         // its right end and is wholly right of every column left of its left
@@ -317,9 +329,24 @@ impl PathGeometry {
             let (xa, xb) = if xa < xb { (xa, xb) } else { (xb, xa) };
             // An edge adds to a pixel only if the pixel's left side is left of
             // it, so an edge on a column's left side crosses no pixel there.
-            let left = column(xa);
+            let left = (xa / size).floor() as i64;
             // A finite offscreen coordinate can already cast to i64::MIN.
             let right = ((xb / size).ceil() as i64).saturating_sub(1);
+            // An edge wholly in range enters and leaves the sweep. At a
+            // column boundary it can just leave, handled with clipping below.
+            if (left >= first) & (left <= right) & (right <= last) {
+                let id = crossings.len() as u32 + 1;
+                let enter = (right - first) as usize;
+                let leave = (left - first) as usize;
+                leftmost = leftmost.min(left);
+                crossings.push(Crossing {
+                    edge,
+                    leave: leave as u32,
+                    next_entering: std::mem::replace(&mut columns[enter].entering, id),
+                    next_leaving: std::mem::replace(&mut columns[leave].leaving, id),
+                });
+                continue;
+            }
             if left > last {
                 let id = crossings.len() as u32 + 1;
                 crossings.push(Crossing {
@@ -571,6 +598,9 @@ impl Backdrop {
 
 /// What every tile of one path shares.
 struct Band {
+    // Inclusive range of visible tile columns.
+    first: i64,
+    last: i64,
     color: [f32; 4],
     scale_factor: f32,
     /// The device rectangle tiles are cut to.
