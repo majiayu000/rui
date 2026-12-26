@@ -55,6 +55,9 @@ jobs:
       - name: cargo check
         run: cargo check 2>&1 | tee ci-results/check.log
 
+      - name: Check all macOS targets with winit without default features
+        run: cargo check --locked --no-default-features --features winit --all-targets
+
       - name: Check links in the public API docs
         env:
           RUSTDOCFLAGS: -D rustdoc::broken_intra_doc_links -D rustdoc::private_intra_doc_links
