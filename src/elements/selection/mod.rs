@@ -5,10 +5,10 @@
 //! selects from where it pressed to where it is, across wrapped lines and
 //! from one text to the next in the order they paint. A double click selects
 //! a word, a triple click a paragraph (the text between line breaks), and a
-//! shift-click extends the selection. While the scope has focus, which a press
-//! on it gives it, the copy action (Cmd/Ctrl+C) puts the selected text on the
-//! clipboard, separate texts joined by line breaks, and select all (Cmd/Ctrl+A)
-//! selects all of its text. A click that does not drag still reaches links.
+//! shift-click extends the selection. Pressing inside the scope gives it focus.
+//! Cmd/Ctrl+C copies the selection with tabs between adjacent cells and line
+//! breaks between rows. Cmd/Ctrl+A selects all text in the scope. A click
+//! that does not drag still reaches links.
 //!
 //! The text inside stays as cheap as any other: it lays out and paints
 //! unchanged frames from the previous one, and only tells the scope where its
@@ -136,8 +136,9 @@ struct ScopeState {
 /// Select and copy text across child elements as one document.
 ///
 /// Wrap the content with [`selection_scope`]. Drag across lines to select
-/// text, double-click a word or triple-click a paragraph. Copy joins text
-/// from separate elements with line breaks.
+/// text, double-click a word or triple-click a paragraph. Copy separates
+/// side-by-side text with tabs and rows with line breaks. See
+/// [`Self::selected_text`] for the clipboard contents.
 pub struct SelectionScope {
     id: StableId,
     child: AnyElement,
