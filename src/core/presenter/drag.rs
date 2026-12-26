@@ -99,6 +99,29 @@ impl<E> Presenter<E>
 where
     E: Element,
 {
+    /// winit repeats the paths when dropping. Reuse an external drag only
+    /// while it is still live: blur or a primary release can end it between
+    /// the hover and the drop, even within one queued batch.
+    #[cfg(feature = "winit")]
+    pub(crate) fn dispatch_winit_file_drag(&mut self, event: &FileDragEvent) -> PointerDispatch {
+        if let FileDragEvent::Entered { position, paths } = event {
+            let same_drag = self
+                .drag
+                .borrow()
+                .as_ref()
+                .filter(|drag| !drag.shows_preview())
+                .and_then(ActiveDrag::dragged)
+                .and_then(|payload| payload.downcast_ref::<ExternalPaths>())
+                .is_some_and(|files| files.paths() == paths);
+            if same_drag {
+                return self.dispatch_file_drag(&FileDragEvent::Moved {
+                    position: *position,
+                });
+            }
+        }
+        self.dispatch_file_drag(event)
+    }
+
     /// Drive a file drag from another application through the tree: entering
     /// starts a drag of [`ExternalPaths`], moves and the drop arrive as pointer
     /// moves and a release, and leaving cancels it.
