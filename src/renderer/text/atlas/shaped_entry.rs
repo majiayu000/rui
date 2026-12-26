@@ -50,8 +50,8 @@ pub(super) fn shape_hash(request: &TextRequest<'_>) -> u64 {
 impl TextGlyphCache {
     pub fn begin_frame(&mut self) {
         // Do not keep a batch alive after the stream of new placements stops.
-        if self.last_sprite_reuse != self.frame && self.spare_sprites.capacity() != 0 {
-            self.spare_sprites = Vec::new();
+        if self.last_sprite_reuse != self.frame && self.spare_placements.capacity() != 0 {
+            self.spare_placements = Vec::new();
         }
         if self.shapes.len() > MAX_RETAINED_SHAPES || self.shape_glyphs > MAX_RETAINED_SHAPE_GLYPHS
         {
@@ -100,7 +100,7 @@ impl TextGlyphCache {
         self.evicted_shapes += before - self.shapes.len();
         // Keep buffers only from discarded placements and only up to the
         // quarter of the shape budget the trim makes available for new lines.
-        self.spare_sprites.clear();
+        self.spare_placements.clear();
         let mut room = (MAX_RETAINED_SHAPE_GLYPHS / 4)
             .min(MAX_RETAINED_SHAPE_GLYPHS.saturating_sub(self.shape_glyphs));
         self.placed.retain(|_, placed| {
@@ -108,9 +108,16 @@ impl TextGlyphCache {
                 return true;
             }
             let capacity = placed.sprites.capacity();
-            if capacity <= room && self.spare_sprites.len() < MAX_RETAINED_SHAPES / 4 {
+            if capacity <= room && self.spare_placements.len() < MAX_RETAINED_SHAPES / 4 {
                 room -= capacity;
-                self.spare_sprites.push(std::mem::take(&mut placed.sprites));
+                // A weak reference can still exist after the last external
+                // strong reference went away. Take only uniquely owned storage.
+                let glyphs = Arc::get_mut(&mut placed.text)
+                    .filter(|text| text.glyphs.capacity() == capacity)
+                    .map(|text| std::mem::take(&mut text.glyphs))
+                    .unwrap_or_default();
+                self.spare_placements
+                    .push((std::mem::take(&mut placed.sprites), glyphs));
             }
             false
         });
