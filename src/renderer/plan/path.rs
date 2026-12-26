@@ -528,16 +528,13 @@ fn mean_clamped(u0: f32, u1: f32) -> f32 {
     }
 }
 
-/// The winding area per row that edges wholly right of a tile add, kept as
-/// each row's share of partly covered rows plus the steps of whole ones, so
-/// adding an edge is constant work and rows are summed only when read.
-/// Keeping those parts separate also preserves small spans until large
-/// whole windings to their left and right have cancelled.
+/// Differences of signed coverage in adjacent rows. Each endpoint changes
+/// at most two rows. Sum in double precision so thin spans survive large
+/// cancelling windings, including at a band boundary.
 #[derive(Default)]
 struct Backdrop {
-    // With room past the last row for edges reaching the bottom.
-    partial: [f32; TILE + 1],
-    steps: [f32; TILE + 2],
+    // An endpoint clamped to the bottom can write past the last visible row.
+    steps: [f64; TILE + 2],
     rows: [f32; TILE],
     stale: bool,
 }
@@ -552,38 +549,28 @@ impl Backdrop {
         }
     }
 
-    /// Adds the edge's span of the rows from device y `top`. The rows edges
-    /// end in are hard to predict, so it adds zeros rather than branch on them.
+    /// An edge adds coverage beginning at its first point and subtracts it
+    /// from its second. At each end, the fraction below the point applies in
+    /// its row. The remainder takes effect from the following row.
     fn add(&mut self, [_, ay, _, by]: [f32; 4], top: f32) {
-        let size = TILE as f32;
-        let (sign, low, high) = if ay < by {
-            (1.0, ay - top, by - top)
-        } else {
-            (-1.0, by - top, ay - top)
+        let mut endpoint = |y: f32, sign: f64| {
+            let y = (y - top).clamp(0.0, TILE as f32);
+            let row = (y as usize).min(TILE);
+            let fraction = f64::from(y - y.floor());
+            self.steps[row] += sign * (1.0 - fraction);
+            self.steps[row + 1] += sign * fraction;
         };
-        let (low, high) = (low.clamp(0.0, size), high.clamp(0.0, size));
-        let first = (low as usize).min(TILE);
-        let last = (high as usize).min(TILE);
-        // The edge's share of its first row, the whole rows after it, and its
-        // share of its last row if that is another one.
-        let (start, whole, end) = if first == last {
-            (high - low, 0.0, 0.0)
-        } else {
-            (first as f32 + 1.0 - low, sign, high - last as f32)
-        };
-        self.partial[first] += sign * start;
-        self.steps[first + 1] += whole;
-        self.steps[last] -= whole;
-        self.partial[last] += sign * end;
+        endpoint(ay, 1.0);
+        endpoint(by, -1.0);
         self.stale = true;
     }
 
     fn rows(&mut self) -> &[f32; TILE] {
         if self.stale {
-            let mut whole = 0.0;
+            let mut coverage = 0.0;
             for row in 0..TILE {
-                whole += self.steps[row];
-                self.rows[row] = self.partial[row] + whole;
+                coverage += self.steps[row];
+                self.rows[row] = coverage as f32;
             }
             self.stale = false;
         }
