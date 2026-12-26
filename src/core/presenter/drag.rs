@@ -99,25 +99,47 @@ impl<E> Presenter<E>
 where
     E: Element,
 {
-    /// winit repeats the paths when dropping. Reuse an external drag only
-    /// while it is still live: blur or a primary release can end it between
-    /// the hover and the drop, even within one queued batch.
+    #[cfg(feature = "winit")]
+    fn dragging_external_files(&self, paths: Option<&[std::path::PathBuf]>) -> bool {
+        self.drag
+            .borrow()
+            .as_ref()
+            .filter(|drag| !drag.shows_preview())
+            .and_then(ActiveDrag::dragged)
+            .and_then(|payload| payload.downcast_ref::<ExternalPaths>())
+            .is_some_and(|files| paths.is_none_or(|paths| files.paths() == paths))
+    }
+
+    /// A mouse release can precede the native file drop or cancellation.
+    /// Only the file event carries the actual destination.
+    #[cfg(feature = "winit")]
+    pub(crate) fn dispatch_winit_pointer(
+        &mut self,
+        event: &PointerEvent,
+        modifiers: crate::core::event::Modifiers,
+    ) -> PointerDispatch {
+        if matches!(event.kind, PointerEventKind::Up)
+            && event.button == Some(MouseButton::Left)
+            && self.dragging_external_files(None)
+        {
+            return PointerDispatch {
+                stopped: false,
+                redraw_requested: false,
+            };
+        }
+        self.dispatch_pointer_event_with(event, modifiers)
+    }
+
+    /// winit repeats the paths when dropping. A blur can end the original
+    /// hover even within one queued batch, so check the live drag at dispatch.
     #[cfg(feature = "winit")]
     pub(crate) fn dispatch_winit_file_drag(&mut self, event: &FileDragEvent) -> PointerDispatch {
-        if let FileDragEvent::Entered { position, paths } = event {
-            let same_drag = self
-                .drag
-                .borrow()
-                .as_ref()
-                .filter(|drag| !drag.shows_preview())
-                .and_then(ActiveDrag::dragged)
-                .and_then(|payload| payload.downcast_ref::<ExternalPaths>())
-                .is_some_and(|files| files.paths() == paths);
-            if same_drag {
-                return self.dispatch_file_drag(&FileDragEvent::Moved {
-                    position: *position,
-                });
-            }
+        if let FileDragEvent::Entered { position, paths } = event
+            && self.dragging_external_files(Some(paths))
+        {
+            return self.dispatch_file_drag(&FileDragEvent::Moved {
+                position: *position,
+            });
         }
         self.dispatch_file_drag(event)
     }
