@@ -1,4 +1,4 @@
-//! The probe window: one text field per IME scenario, a text area, Markdown
+//! The probe window: one text field per IME scenario, a text area, optional Markdown
 //! and the controls from `examples/controls.rs`.
 
 use rui::advanced_ui as ui;
@@ -77,22 +77,22 @@ impl View for ProbeView {
             );
         }
         let notifier = cx.notifier();
-        fields = fields
-            .child(
-                text_area()
-                    .w(400.0)
-                    .h(90.0)
-                    .accessibility_label(NOTES)
-                    .placeholder(NOTES)
-                    .value(value(NOTES))
-                    .on_change(move |text| {
-                        VALUES.with(|values| values.borrow_mut().insert(NOTES, text.to_string()));
-                        notifier.notify();
-                    }),
-            )
-            .child(markdown(
-                "**Markdown** with `code` and a [link](https://example.com).\n\n- first item\n- second item",
-            ));
+        fields = fields.child(
+            text_area()
+                .w(400.0)
+                .h(90.0)
+                .accessibility_label(NOTES)
+                .placeholder(NOTES)
+                .value(value(NOTES))
+                .on_change(move |text| {
+                    VALUES.with(|values| values.borrow_mut().insert(NOTES, text.to_string()));
+                    notifier.notify();
+                }),
+        );
+        #[cfg(feature = "markdown")]
+        let fields = fields.child(markdown(
+            "**Markdown** with `code` and a [link](https://example.com).\n\n- first item\n- second item",
+        ));
 
         let controls =
             div()
