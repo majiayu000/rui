@@ -1,11 +1,9 @@
 //! Shaping a run with HarfRust, and the recently used shaping plans of a face.
 
 use super::{ClusterDraft, TextShapingFont};
-use crate::renderer::text::{FontFeature, harfrust_features};
+use crate::renderer::text::{FontFeature, TextRequest, harfrust_features};
 use crate::renderer::text_fallback::RunScript;
-use harfrust::{
-    Buffer, ClusterLevel, Direction, Language, Script, ShapeOptions, ShapePlan, ShaperFont,
-};
+use harfrust::{Buffer, ClusterLevel, Direction, Language, Script, ShapeOptions, ShapePlan, ShaperFont};
 use std::sync::{Arc, PoisonError};
 
 // Feature lists are application supplied, so keep a bounded working set per face.
@@ -25,7 +23,7 @@ impl TextShapingFont {
     pub(super) fn shape(
         &self,
         buffer: &mut Buffer,
-        features: &[FontFeature],
+        request: TextRequest<'_>,
         clusters: &[ClusterDraft],
         script: RunScript,
         rtl: bool,
@@ -42,13 +40,17 @@ impl TextShapingFont {
             buffer.set_script(Some(script));
         }
         for cluster in clusters {
-            for ch in cluster.text.chars().filter(|ch| !ch.is_control()) {
+            for ch in cluster
+                .text(request.content)
+                .chars()
+                .filter(|ch| !ch.is_control())
+            {
                 buffer.push(ch as u32, cluster.byte_start as u32);
             }
         }
         buffer.guess_segment_properties();
-        let plan = self.plan_for(buffer, features);
-        let features = harfrust_features(features);
+        let plan = self.plan_for(buffer, request.font_features);
+        let features = harfrust_features(request.font_features);
         // A plan made for the buffer's own direction and script always applies.
         let _ = harfrust::shape(
             &ShaperFont::new(self.font()),

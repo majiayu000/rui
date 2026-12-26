@@ -537,7 +537,7 @@ impl TextGlyphCache {
         self.shape_misses += 1;
 
         let text = (!metrics.ink_bounds.is_empty()).then(|| {
-            let fonts = self.measurer.fonts.as_slice();
+            let fonts = parts.fonts;
             let (ascent, descent) = fonts[primary_index].ascent_descent(face_size(
                 fonts,
                 primary_index,

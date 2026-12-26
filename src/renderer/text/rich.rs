@@ -280,7 +280,7 @@ impl TextMeasureCache {
                     continue;
                 }
                 let parts = self.shape_counted(span.request(&content[from..to]), primaries[index]);
-                for cluster in &parts.clusters {
+                for cluster in parts.clusters.iter() {
                     let mut cluster = BreakCluster::from(cluster);
                     cluster.byte_start += from - offset;
                     cluster.byte_end += from - offset;

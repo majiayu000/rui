@@ -99,7 +99,7 @@ fn reusing_the_shaper_preserves_glyph_ranges_in_both_directions() {
         let request = request(line);
         let plan = cache
             .shape_parts_with_primary(request, face)
-            .into_plan(&cache.fonts, face);
+            .into_plan(face);
         assert_eq!(plan, shape(&mut cache, request), "{line:?}");
         for run in plan.runs() {
             let range = run.byte_start..run.byte_end;

@@ -62,8 +62,8 @@ pub(super) struct BreakCluster {
     pub(super) advance_width: f32,
 }
 
-impl From<&ClusterDraft<'_>> for BreakCluster {
-    fn from(cluster: &ClusterDraft<'_>) -> Self {
+impl From<&ClusterDraft> for BreakCluster {
+    fn from(cluster: &ClusterDraft) -> Self {
         Self {
             byte_start: cluster.byte_start,
             byte_end: cluster.byte_end,
