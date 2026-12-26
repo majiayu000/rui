@@ -2,7 +2,7 @@
 
 use super::super::hash::FastHasher;
 use super::super::{BaseDirection, FontFeature, TextRequest};
-use super::{ShapedText, TextGlyphCache};
+use super::{MAX_RETAINED_SHAPE_GLYPHS, MAX_RETAINED_SHAPES, ShapedText, TextGlyphCache};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -48,6 +48,21 @@ pub(super) fn shape_hash(request: &TextRequest<'_>) -> u64 {
 }
 
 impl TextGlyphCache {
+    pub fn begin_frame(&mut self) {
+        // Do not keep a batch alive after the stream of new placements stops.
+        if self.last_sprite_reuse != self.frame && self.spare_sprites.capacity() != 0 {
+            self.spare_sprites = Vec::new();
+        }
+        if self.shapes.len() > MAX_RETAINED_SHAPES || self.shape_glyphs > MAX_RETAINED_SHAPE_GLYPHS
+        {
+            self.trim_shapes(
+                MAX_RETAINED_SHAPES * 3 / 4,
+                MAX_RETAINED_SHAPE_GLYPHS * 3 / 4,
+            );
+        }
+        self.frame += 1;
+    }
+
     /// Drops the least recently drawn shaped strings until at most `entries`
     /// strings of at most `glyphs` glyphs are kept, never one the previous
     /// frame drew.
@@ -83,8 +98,21 @@ impl TextGlyphCache {
         });
         self.shape_glyphs -= evicted_glyphs;
         self.evicted_shapes += before - self.shapes.len();
-        // A placement whose text is no longer kept is never asked for again.
-        self.placed
-            .retain(|_, placed| Arc::strong_count(&placed.text) > 1);
+        // Keep buffers only from discarded placements and only up to the
+        // quarter of the shape budget the trim makes available for new lines.
+        self.spare_sprites.clear();
+        let mut room = (MAX_RETAINED_SHAPE_GLYPHS / 4)
+            .min(MAX_RETAINED_SHAPE_GLYPHS.saturating_sub(self.shape_glyphs));
+        self.placed.retain(|_, placed| {
+            if Arc::strong_count(&placed.text) > 1 {
+                return true;
+            }
+            let capacity = placed.sprites.capacity();
+            if capacity <= room && self.spare_sprites.len() < MAX_RETAINED_SHAPES / 4 {
+                room -= capacity;
+                self.spare_sprites.push(std::mem::take(&mut placed.sprites));
+            }
+            false
+        });
     }
 }

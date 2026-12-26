@@ -406,3 +406,54 @@ fn placed_sprites_are_reused_until_their_page_is_evicted() {
     assert_eq!(after.len(), 2);
     assert_eq!(cache.take_uploads().len(), 2, "rasterized again");
 }
+
+#[test]
+fn a_shape_trim_recycles_only_discarded_sprite_storage() {
+    let mut cache = TextGlyphCache::new();
+    if !cache.measurer.has_fonts() {
+        return;
+    }
+    cache.begin_frame();
+    let kept = cache.shape(request("12")).unwrap().unwrap();
+    let live = cache.sprites(&kept, 0.0, 28.0, 2.0).unwrap().as_ptr();
+    let old = cache.shape(request("34")).unwrap().unwrap();
+    let spare = cache.sprites(&old, 0.0, 28.0, 2.0).unwrap().as_ptr();
+    drop(old);
+
+    cache.begin_frame();
+    cache.trim_shapes(0, 0);
+    assert_eq!(cache.spare_sprites.len(), 1);
+    assert_eq!(cache.spare_sprites[0].as_ptr(), spare);
+    assert_eq!(cache.sprites(&kept, 0.0, 28.0, 2.0).unwrap().as_ptr(), live);
+
+    let fresh = cache.shape(request("56")).unwrap().unwrap();
+    let sprites = cache.sprites(&fresh, 1.25, 21.0, 1.5).unwrap();
+    assert_eq!(sprites.as_ptr(), spare);
+    let reused = sprites.to_vec();
+    cache.placed.remove(&(Arc::as_ptr(&fresh) as usize));
+    assert_eq!(cache.sprites(&fresh, 1.25, 21.0, 1.5).unwrap(), reused);
+}
+
+#[test]
+fn spare_sprite_storage_is_bounded_and_released_when_idle() {
+    let mut cache = TextGlyphCache::new();
+    if !cache.measurer.has_fonts() {
+        return;
+    }
+    cache.begin_frame();
+    for content in ["a", "b", "c"] {
+        let text = cache.shape(request(content)).unwrap().unwrap();
+        cache.sprites(&text, 0.0, 28.0, 2.0).unwrap();
+    }
+    // Model a single placement that would consume the entire reuse budget.
+    let oversized = &mut cache.placed.values_mut().next().unwrap().sprites;
+    oversized.reserve_exact(MAX_RETAINED_SHAPE_GLYPHS / 4 + 1);
+    cache.begin_frame();
+    cache.trim_shapes(0, 0);
+    assert_eq!(cache.spare_sprites.len(), 2);
+    let different = cache.shape(request("12")).unwrap().unwrap();
+    assert_eq!(cache.sprites(&different, 0.0, 28.0, 2.0).unwrap().len(), 2);
+    assert_eq!(cache.spare_sprites.len(), 1);
+    cache.begin_frame();
+    assert!(cache.spare_sprites.is_empty());
+}

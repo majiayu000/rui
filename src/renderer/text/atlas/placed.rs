@@ -59,7 +59,7 @@ pub(super) struct PlacedText {
     scale_factor: u32,
     /// The cache's glyph generation the sprites were resolved in.
     generation: u64,
-    sprites: Vec<GlyphSprite>,
+    pub(super) sprites: Vec<GlyphSprite>,
     /// Each atlas page, coverage or color, the sprites are on.
     pages: SmallVec<[(bool, usize); 1]>,
 }
@@ -103,13 +103,24 @@ impl TextGlyphCache {
                 device_font_size: 0,
                 scale_factor: 0,
                 generation: 0,
-                sprites: Vec::with_capacity(text.glyphs.len()),
+                sprites: self.sprite_buffer(text.glyphs.len()),
                 pages: SmallVec::new(),
             });
             self.place_text(&mut placed, origin_x, device_font_size, scale_factor)?;
             self.placed.insert(key, placed);
         }
         Ok(&self.placed[&key].sprites)
+    }
+
+    fn sprite_buffer(&mut self, len: usize) -> Vec<GlyphSprite> {
+        // A larger buffer would outlive the glyph budget charged for this line.
+        if let Some(buffer) = self.spare_sprites.pop()
+            && buffer.capacity() == len
+        {
+            self.last_sprite_reuse = self.frame;
+            return buffer;
+        }
+        Vec::with_capacity(len)
     }
 
     fn place_text(
