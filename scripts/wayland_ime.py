@@ -150,24 +150,30 @@ def check_pointer_removal(ime, field, value, sway_log, caret_after):
     destroyed = re.search(rb"zwp_text_input_v3[@#]\d+\.destroy\(\)", new_requests())
     if destroyed:
         print("the app destroyed its text-input object on pointer removal")
+    # 候 and 后 can be the same width. The compositor gets a new rectangle
+    # when the preedit moves the caret, but need not get a duplicate on commit.
+    before_preedit = len(caret_rectangles(sway_log))
     ime.preedit("候")
     wait_for(
         "Chinese preedit after pointer removal",
         lambda: value("Filter") == "先候中文" or None,
     )
     check(True, "AT-SPI read preedit '候' at the same insertion point")
-    before_commit = len(caret_rectangles(sway_log))
+    rect = wait_for(
+        "updated IME caret rectangle after pointer removal",
+        lambda: caret_after(lambda rect: rect[2] > 0 and rect[3] > 1, before_preedit),
+    )
+    print(f"caret rectangle after pointer removal {rect}")
     ime.commit("后")
     wait_for("Chinese commit after pointer removal", lambda: value("Filter") == "先后中文" or None)
     check(not destroyed, "the app retained the text-input object")
     check(value("Draft") == "", "committed '先后中文' to Filter, leaving Draft empty")
     states = field("Filter").get_state_set()
     check(states.contains(Atspi.StateType.FOCUSED), "Filter is still focused")
-    rect = wait_for(
-        "updated IME caret rectangle after pointer removal",
-        lambda: caret_after(lambda rect: rect[2] > 0 and rect[3] > 1, before_commit),
+    wait_for(
+        "AT-SPI caret after the committed '先后'",
+        lambda: Atspi.Text.get_caret_offset(field("Filter").get_text_iface()) == 2 or None,
     )
-    print(f"caret rectangle after pointer removal {rect}")
 
 
 def main():
