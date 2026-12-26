@@ -1,0 +1,13 @@
+machine,trial,scene,covered_inputs,clicks,submitted_before_match,first_match_frame,display_ms,gpu_complete_ms,metal_callback,metal_readback_s,expected_colors
+M3 Max,1,startup,0,0,2,17,52.293,,zero,0,yes
+M3 Max,2,startup,0,0,2,3,12.009,,zero,0,yes
+M3 Max,3,startup,0,0,1,2,1.842,,zero,0,yes
+M3 Max,1,before_cover,0,0,1,8,60.651,,zero,0,yes
+M3 Max,2,before_cover,0,0,1,8,67.569,,zero,0,yes
+M3 Max,3,before_cover,0,0,2,5,47.995,,zero,0,yes
+M3 Max,1,recovery,144,48,1,1298,35.523,21.695,absent,0,yes
+M3 Max,2,recovery,144,48,1,1296,25.257,20.141,absent,0,yes
+M3 Max,3,recovery,144,48,1,1316,34.339,25.698,absent,0,yes
+M2 Max,1,recovery,144,48,,,,28.031,absent,0,yes
+M2 Max,2,recovery,144,48,,,,25.847,absent,0,yes
+M2 Max,3,recovery,144,48,,,,27.339,absent,0,yes
