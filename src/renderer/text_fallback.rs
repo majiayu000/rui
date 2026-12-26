@@ -57,12 +57,13 @@ pub(crate) struct ScriptRun {
     pub(crate) script: RunScript,
 }
 
-fn cluster_script(buffer: &mut Buffer, cluster: &ClusterDraft) -> RunScript {
+fn cluster_script(buffer: &mut Buffer, cluster: &ClusterDraft, content: &str) -> RunScript {
     if cluster.script == TextScript::Emoji {
         return RunScript::Emoji;
     }
+    let text = cluster.text(content);
     // ASCII letters are Latin and every other ASCII character is shared.
-    if let &[byte] = cluster.text.as_bytes()
+    if let &[byte] = text.as_bytes()
         && byte.is_ascii()
     {
         return if byte.is_ascii_alphabetic() {
@@ -75,7 +76,7 @@ fn cluster_script(buffer: &mut Buffer, cluster: &ClusterDraft) -> RunScript {
         };
     }
     buffer.clear();
-    buffer.push_str(cluster.text);
+    buffer.push_str(text);
     buffer.guess_segment_properties();
     match buffer.script() {
         None | Some(Script::COMMON | Script::INHERITED | Script::UNKNOWN) => RunScript::Common,
@@ -98,14 +99,15 @@ fn joins(cluster: &ClusterDraft, neighbour: RunScript) -> bool {
 /// Split `clusters` into maximal runs of one script.
 pub(crate) fn script_runs(
     clusters: &[ClusterDraft],
+    content: &str,
     buffer: &mut Buffer,
 ) -> SmallVec<[ScriptRun; 1]> {
     let mut scripts = clusters
         .iter()
-        .map(|cluster| cluster_script(buffer, cluster));
+        .map(|cluster| cluster_script(buffer, cluster, content));
     // In ASCII every shared character joins the one Latin run, or all
     // characters are shared. No need to store a script for every cluster.
-    if !clusters.is_empty() && clusters.iter().all(|cluster| cluster.text.is_ascii()) {
+    if !clusters.is_empty() && content.is_ascii() {
         let script = scripts
             .find(|&script| script != RunScript::Common)
             .unwrap_or(RunScript::Common);
@@ -223,12 +225,14 @@ pub(crate) fn assign_fonts(
     primary_index: usize,
     script: RunScript,
     weight: u16,
+    content: &str,
     clusters: &mut [ClusterDraft],
 ) {
     let mut chain: Option<Vec<usize>> = None;
     let mut previous: Option<usize> = None;
     for cluster in clusters {
-        let supports = |font: usize| fonts[font].supports_cluster(cluster.text);
+        let text = cluster.text(content);
+        let supports = |font: usize| fonts[font].supports_cluster(text);
         let font = if let Some(font) =
             previous.filter(|&font| cluster.script == TextScript::Whitespace && supports(font))
         {
@@ -256,8 +260,9 @@ mod tests {
 
     fn runs(content: &str) -> Vec<(String, String)> {
         let request = TextRequest::new(content, 14.0, 400, None, 1.2);
-        let clusters = build_cluster_drafts(0, request);
-        script_runs(&clusters, &mut Buffer::new())
+        let mut clusters = Vec::new();
+        build_cluster_drafts(0, request, &mut clusters);
+        script_runs(&clusters, content, &mut Buffer::new())
             .into_iter()
             .map(|run| {
                 let start = clusters[run.clusters.start].byte_start;

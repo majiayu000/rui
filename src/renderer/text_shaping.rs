@@ -18,6 +18,7 @@ use harfrust::Buffer;
 use plans::CachedPlan;
 use skrifa::GlyphId;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -180,16 +181,21 @@ impl TextShapingFont {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct ClusterDraft<'a> {
+pub(crate) struct ClusterDraft {
     pub(crate) byte_start: usize,
     pub(crate) byte_end: usize,
-    pub(crate) text: &'a str,
     pub(crate) script: TextScript,
     pub(crate) direction: TextDirection,
     pub(crate) bidi_level: u8,
     pub(crate) font_index: usize,
     pub(crate) x_offset: f32,
     pub(crate) advance_width: f32,
+}
+
+impl ClusterDraft {
+    pub(crate) fn text<'a>(&self, content: &'a str) -> &'a str {
+        &content[self.byte_start..self.byte_end]
+    }
 }
 
 /// A [`ShapedGlyph`] before its font family is copied out.
@@ -224,26 +230,46 @@ pub(crate) struct ShapedRun {
     pub(crate) x_offset: f32,
 }
 
+/// One cache's working space. Drafts store byte ranges, never the caller's text.
+#[derive(Default)]
+pub(crate) struct ShapingScratch {
+    buffer: Buffer,
+    clusters: Vec<ClusterDraft>,
+    glyphs: Vec<GlyphDraft>,
+}
+
+/// Release unusually long lines instead of keeping their storage for the window.
+const MAX_RETAINED_SHAPING_ITEMS: usize = 4_096;
+
+// A line borrows the usual working set. Give it oversized allocations
+// outright so they are released as soon as that line has been read.
+fn drafts<T: Clone>(items: &mut Vec<T>) -> Cow<'_, [T]> {
+    if items.capacity() > MAX_RETAINED_SHAPING_ITEMS {
+        Cow::Owned(std::mem::take(items))
+    } else {
+        Cow::Borrowed(items)
+    }
+}
+
 /// What shaping produces, borrowing the text it shaped. Layout and the glyph
 /// atlas read it as is; [`Self::into_plan`] copies it into a [`TextShapePlan`]
 /// for callers that want clusters, runs and diagnostics of their own.
 pub(crate) struct ShapedParts<'a> {
     content: &'a str,
-    pub(crate) clusters: Vec<ClusterDraft<'a>>,
-    pub(crate) glyphs: Vec<GlyphDraft>,
+    pub(crate) fonts: &'a [TextShapingFont],
+    pub(crate) clusters: Cow<'a, [ClusterDraft]>,
+    pub(crate) glyphs: Cow<'a, [GlyphDraft]>,
     runs: SmallVec<[ShapedRun; 1]>,
     ligatures: Vec<LigatureDraft>,
     pub(crate) metrics: TextMetrics,
 }
 
 impl ShapedParts<'_> {
-    pub(crate) fn into_plan(
-        self,
-        fonts: &[TextShapingFont],
-        primary_index: usize,
-    ) -> TextShapePlan {
+    pub(crate) fn into_plan(self, primary_index: usize) -> TextShapePlan {
+        let fonts = self.fonts;
         let direction = resolve_text_direction(&self.clusters);
-        let mut diagnostics = diagnostics_for_clusters(fonts, primary_index, &self.clusters);
+        let mut diagnostics =
+            diagnostics_for_clusters(fonts, primary_index, &self.clusters, self.content);
         diagnostics.extend(self.ligatures.iter().map(|ligature| {
             TextShapeDiagnostic::LigatureSubstitution {
                 byte_start: ligature.byte_start,
@@ -255,11 +281,11 @@ impl ShapedParts<'_> {
         }));
         let clusters = self
             .clusters
-            .into_iter()
+            .iter()
             .map(|cluster| TextCluster {
                 byte_start: cluster.byte_start,
                 byte_end: cluster.byte_end,
-                text: cluster.text.to_string(),
+                text: cluster.text(self.content).to_string(),
                 script: cluster.script,
                 direction: cluster.direction,
                 bidi_level: cluster.bidi_level,
@@ -275,7 +301,7 @@ impl ShapedParts<'_> {
             .collect();
         let glyphs = self
             .glyphs
-            .into_iter()
+            .iter()
             .map(|glyph| ShapedGlyph {
                 byte_start: glyph.byte_start,
                 byte_end: glyph.byte_end,
@@ -303,33 +329,46 @@ pub(crate) fn shape_with_fonts(
     primary_index: usize,
     request: TextRequest<'_>,
 ) -> TextShapePlan {
-    shape_parts(fonts, primary_index, request, &mut Buffer::new()).into_plan(fonts, primary_index)
+    shape_parts(
+        fonts,
+        primary_index,
+        request,
+        &mut ShapingScratch::default(),
+    )
+    .into_plan(primary_index)
 }
 
 pub(crate) fn shape_parts<'a>(
-    fonts: &[TextShapingFont],
+    fonts: &'a [TextShapingFont],
     primary_index: usize,
     request: TextRequest<'a>,
-    buffer: &mut Buffer,
+    scratch: &'a mut ShapingScratch,
 ) -> ShapedParts<'a> {
-    let mut clusters = build_cluster_drafts(primary_index, request);
+    let ShapingScratch {
+        buffer,
+        clusters,
+        glyphs,
+    } = scratch;
+    build_cluster_drafts(primary_index, request, clusters);
     let levels = line_levels(request.content, request.direction);
     if let Some(levels) = &levels {
-        for cluster in &mut clusters {
+        for cluster in clusters.iter_mut() {
             cluster.bidi_level = levels[cluster.byte_start].number();
         }
     }
-    let script_runs = script_runs(&clusters, buffer);
+    let script_runs = script_runs(clusters, request.content, buffer);
     for run in &script_runs {
         assign_fonts(
             fonts,
             primary_index,
             run.script,
             request.font_weight,
+            request.content,
             &mut clusters[run.clusters.clone()],
         );
     }
-    let mut glyphs = Vec::with_capacity(clusters.len());
+    glyphs.clear();
+    glyphs.reserve_exact(clusters.len());
     let mut ligatures = Vec::new();
     let mut ink_bounds = InkBounds::empty();
     let mut cursor_x = 0.0;
@@ -362,7 +401,7 @@ pub(crate) fn shape_parts<'a>(
                 cursor_x,
                 &mut ink_bounds,
                 buffer,
-                &mut glyphs,
+                glyphs,
             );
             ligatures.extend(run_result.ligature);
             runs.push(ShapedRun {
@@ -379,8 +418,8 @@ pub(crate) fn shape_parts<'a>(
         }
     }
     if levels.is_some() {
-        place_visually(&mut runs, &mut clusters, &mut glyphs);
-        ink_bounds = ink_of(fonts, primary_index, request, &glyphs);
+        place_visually(&mut runs, clusters, glyphs);
+        ink_bounds = ink_of(fonts, primary_index, request, glyphs);
     }
 
     let ink_bounds = ink_bounds.to_bounds();
@@ -391,10 +430,15 @@ pub(crate) fn shape_parts<'a>(
         advance_width: cursor_x,
     };
 
+    // Check the input too: shaping can collapse many characters into one.
+    if request.content.len().max(glyphs.len()) > MAX_RETAINED_SHAPING_ITEMS {
+        *buffer = Buffer::new();
+    }
     ShapedParts {
         content: request.content,
-        clusters,
-        glyphs,
+        fonts,
+        clusters: drafts(clusters),
+        glyphs: drafts(glyphs),
         runs,
         ligatures,
         metrics,
@@ -452,18 +496,19 @@ struct RunShapeResult {
 
 /// Grapheme clusters of `request`, all in the primary font until
 /// [`assign_fonts`] picks theirs.
-pub(crate) fn build_cluster_drafts<'a>(
+pub(crate) fn build_cluster_drafts(
     primary_index: usize,
-    request: TextRequest<'a>,
-) -> Vec<ClusterDraft<'a>> {
-    let draft = |(byte_start, cluster_text): (usize, &'a str)| {
+    request: TextRequest<'_>,
+    clusters: &mut Vec<ClusterDraft>,
+) {
+    clusters.clear();
+    let draft = |(byte_start, cluster_text): (usize, &str)| {
         if cluster_text.chars().all(char::is_control) {
             return None;
         }
         Some(ClusterDraft {
             byte_start,
             byte_end: byte_start + cluster_text.len(),
-            text: cluster_text,
             script: classify_script(cluster_text),
             direction: classify_direction(cluster_text),
             bidi_level: 0,
@@ -480,13 +525,12 @@ pub(crate) fn build_cluster_drafts<'a>(
             .bytes()
             .filter(|byte| !byte.is_ascii_control())
             .count();
-        let mut clusters = Vec::with_capacity(count);
+        clusters.reserve_exact(count);
         clusters.extend(
             (0..content.len()).filter_map(|index| draft((index, &content[index..index + 1]))),
         );
-        clusters
     } else {
-        content.grapheme_indices(true).filter_map(draft).collect()
+        clusters.extend(content.grapheme_indices(true).filter_map(draft));
     }
 }
 
@@ -494,38 +538,38 @@ fn diagnostics_for_clusters(
     fonts: &[TextShapingFont],
     primary_index: usize,
     clusters: &[ClusterDraft],
+    content: &str,
 ) -> Vec<TextShapeDiagnostic> {
     let mut diagnostics = Vec::new();
     let requested_family = fonts[primary_index].family.clone();
 
     for cluster in clusters {
+        let text = cluster.text(content);
         if cluster.script == TextScript::Other {
             diagnostics.push(TextShapeDiagnostic::UnsupportedScript {
                 byte_start: cluster.byte_start,
                 byte_end: cluster.byte_end,
-                cluster: cluster.text.to_string(),
+                cluster: text.to_string(),
                 script: cluster.script,
             });
         }
 
-        if fonts[primary_index].supports_cluster(cluster.text) {
+        if fonts[primary_index].supports_cluster(text) {
             continue;
         }
 
         diagnostics.push(TextShapeDiagnostic::FallbackRequired {
             byte_start: cluster.byte_start,
             byte_end: cluster.byte_end,
-            cluster: cluster.text.to_string(),
+            cluster: text.to_string(),
             script: cluster.script,
         });
 
-        if cluster.font_index != primary_index
-            && fonts[cluster.font_index].supports_cluster(cluster.text)
-        {
+        if cluster.font_index != primary_index && fonts[cluster.font_index].supports_cluster(text) {
             diagnostics.push(TextShapeDiagnostic::FallbackApplied {
                 byte_start: cluster.byte_start,
                 byte_end: cluster.byte_end,
-                cluster: cluster.text.to_string(),
+                cluster: text.to_string(),
                 requested_family: requested_family.clone(),
                 fallback_family: fonts[cluster.font_index].family.clone(),
             });
@@ -533,12 +577,12 @@ fn diagnostics_for_clusters(
             diagnostics.push(TextShapeDiagnostic::MissingGlyph {
                 byte_start: cluster.byte_start,
                 byte_end: cluster.byte_end,
-                cluster: cluster.text.to_string(),
+                cluster: text.to_string(),
             });
             diagnostics.push(TextShapeDiagnostic::FallbackFailed {
                 byte_start: cluster.byte_start,
                 byte_end: cluster.byte_end,
-                cluster: cluster.text.to_string(),
+                cluster: text.to_string(),
                 script: cluster.script,
             });
         }
@@ -566,7 +610,7 @@ fn shape_run(
     let baseline = fonts[primary_index]
         .ascent_descent(face_size(fonts, primary_index, request.font_size))
         .0;
-    font.shape(buffer, request.font_features, clusters, script, rtl);
+    font.shape(buffer, request, clusters, script, rtl);
     let first = glyphs.len();
     let position_scale = font.scale_for_pixel_height(size);
     let mut cursor_x = start_x;
@@ -592,13 +636,11 @@ fn shape_run(
     }
     let glyphs = &mut glyphs[first..];
     set_cluster_ends(glyphs, clusters[clusters.len() - 1].byte_end, rtl);
-    let advance_width = glyphs.iter().map(|glyph| glyph.advance_width).sum::<f32>();
-    distribute_cluster_advances(font, size, clusters, rtl, start_x, glyphs, advance_width);
+    let advance_width =
+        distribute_cluster_advances(font, size, clusters, rtl, start_x, glyphs, request.content);
 
-    let grapheme_count = clusters
-        .iter()
-        .filter(|cluster| !cluster.text.chars().all(char::is_control))
-        .count();
+    // Control-only graphemes were dropped when building the clusters.
+    let grapheme_count = clusters.len();
     let ligature = if glyphs.len() < grapheme_count && grapheme_count > 1 {
         Some(LigatureDraft {
             byte_start: clusters[0].byte_start,
@@ -641,15 +683,16 @@ fn distribute_cluster_advances(
     rtl: bool,
     start_x: f32,
     glyphs: &[GlyphDraft],
-    shaped_advance: f32,
-) {
+    content: &str,
+) -> f32 {
+    let shaped_advance = glyphs.iter().map(|glyph| glyph.advance_width).sum::<f32>();
     if apply_exact_cluster_positions(clusters, glyphs) {
-        return;
+        return shaped_advance;
     }
 
     let simple_advances = clusters
         .iter()
-        .map(|cluster| simple_cluster_advance(font, size, cluster.text))
+        .map(|cluster| simple_cluster_advance(font, size, cluster.text(content)))
         .collect::<Vec<_>>();
     let simple_total = simple_advances.iter().sum::<f32>();
     let fallback_advance = if clusters.is_empty() {
@@ -682,6 +725,7 @@ fn distribute_cluster_advances(
             cursor_x += cluster.advance_width;
         }
     }
+    shaped_advance
 }
 
 /// The advances of `cluster`'s characters' own glyphs (`.notdef` for one the
@@ -721,4 +765,28 @@ fn text_run(clusters: &[TextCluster], run: &ShapedRun) -> TextRun {
         x_offset: run.x_offset,
         advance_width: run.advance_width,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ordinary_lines_reuse_drafts_and_an_oversized_line_releases_them() {
+    let bytes = include_bytes!("../../tests/fonts/JetBrainsMono-subset.ttf");
+    let font = TextShapingFont::new("JetBrains Mono", 0, Arc::new(FontBytes::Static(bytes)))
+        .expect("fixture face");
+    let fonts = [font];
+    let mut scratch = ShapingScratch::default();
+    let content = "x".repeat(MAX_RETAINED_SHAPING_ITEMS + 1);
+    let request = |n| TextRequest::new(&content[..n], 16.0, 400, None, 1.2);
+
+    let first = shape_parts(&fonts, 0, request(32), &mut scratch);
+    let buffers = (first.clusters.as_ptr(), first.glyphs.as_ptr());
+    let second = shape_parts(&fonts, 0, request(1), &mut scratch);
+    assert_eq!((second.clusters.len(), second.glyphs.len()), (1, 1));
+    assert_eq!((second.clusters.as_ptr(), second.glyphs.as_ptr()), buffers);
+
+    let long = shape_parts(&fonts, 0, request(content.len()), &mut scratch);
+    assert_eq!(long.clusters.len(), content.len());
+    assert_eq!(long.glyphs.len(), content.len());
+    assert_eq!(scratch.clusters.capacity(), 0);
+    assert_eq!(scratch.glyphs.capacity(), 0);
 }

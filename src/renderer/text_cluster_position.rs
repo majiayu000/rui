@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn exact_cluster_positions_use_neighbor_starts_for_kerned_glyphs() {
-        let mut clusters = vec![cluster(0, 1, "A"), cluster(1, 2, "V")];
+        let mut clusters = vec![cluster(0, 1), cluster(1, 2)];
         let glyphs = vec![glyph(0, 1, 0.0, 10.0), glyph(1, 2, 8.0, 9.0)];
 
         assert!(apply_exact_cluster_positions(&mut clusters, &glyphs));
@@ -134,11 +134,10 @@ mod tests {
         assert_eq!(clusters[1].advance_width, 9.0);
     }
 
-    fn cluster(byte_start: usize, byte_end: usize, text: &str) -> ClusterDraft<'_> {
+    fn cluster(byte_start: usize, byte_end: usize) -> ClusterDraft {
         ClusterDraft {
             byte_start,
             byte_end,
-            text,
             script: TextScript::Latin,
             direction: TextDirection::LeftToRight,
             bidi_level: 0,
