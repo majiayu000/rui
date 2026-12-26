@@ -137,19 +137,14 @@ impl PathGeometry {
                 }
             }
         }
-        if self
-            .edges
-            .iter()
-            .flatten()
-            .any(|coordinate| !coordinate.is_finite())
-        {
-            return Err(RendererError::render_failed(
-                "path primitive has a vertex that is not finite",
-            ));
-        }
         let margin = MARGIN;
         let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for &[x0, y0, x1, y1] in &self.edges {
+            if !(x0.is_finite() & x1.is_finite() & y0.is_finite() & y1.is_finite()) {
+                return Err(RendererError::render_failed(
+                    "path primitive has a vertex that is not finite",
+                ));
+            }
             bounds = [
                 bounds[0].min(x0.min(x1)),
                 bounds[1].min(y0.min(y1)),
@@ -361,13 +356,23 @@ impl PathGeometry {
         }
         std::mem::swap(reaching, continuing);
 
-        let mut backdrop = Backdrop::default();
-        backdrop.add_list(std::mem::take(&mut columns[count].leaving), crossings, top);
-        // Nothing left of every edge is inside, so with every edge right of
-        // the area, all of it is outside.
+        let outside = std::mem::take(&mut columns[count].leaving);
+        // With every edge to the right, nothing in the band is inside.
         if leftmost == i64::MAX {
             return;
         }
+        let mut backdrop = [0.0; TILE];
+        // Skip the empty columns to the right of this band's edges. Edges
+        // beyond the clip can already cover the rightmost visible column.
+        let end = if outside != 0 {
+            add_backdrop(&mut backdrop, outside, crossings, top);
+            count
+        } else {
+            columns[..count]
+                .iter()
+                .rposition(|c| c.entering != 0 || c.leaving != 0)
+                .map_or(0, |i| i + 1)
+        };
 
         let (y0, y1) = (top.max(band.area[1]), bottom.min(band.area[3]));
         let scale = band.scale_factor;
@@ -383,10 +388,10 @@ impl PathGeometry {
         active.clear();
         // A run of tiles crossed by no edge, all with one backdrop: `x0..x1`.
         let mut solid: Option<(f32, f32, [f32; TILE])> = None;
-        // Whether the column to the right was crossed by nothing.
+        // The column to the right had no crossings and the same backdrop.
         let mut uncrossed = false;
         let leftmost = (leftmost.max(first) - first) as usize;
-        for offset in (leftmost..count).rev() {
+        for offset in (leftmost..end).rev() {
             let x = (first + offset as i64) as f32 * size;
             let (x0, x1) = (x.max(band.area[0]), (x + size).min(band.area[2]));
             let ColumnEdges {
@@ -419,8 +424,8 @@ impl PathGeometry {
                     entering = crossing.next_entering;
                 }
                 let crossing = (edges.len() - listed) as u32;
-                tiles.push(tile(x0, x1, [listed as u32, crossing], *backdrop.rows()));
-            } else if uncrossed && !backdrop.stale {
+                tiles.push(tile(x0, x1, [listed as u32, crossing], backdrop));
+            } else if uncrossed {
                 // Crossed by nothing, with the backdrop of the column to its
                 // right: the same as that column.
                 if let Some(run) = solid.as_mut() {
@@ -428,7 +433,7 @@ impl PathGeometry {
                 }
             } else {
                 uncrossed = true;
-                let rows = backdrop.rows();
+                let rows = &backdrop;
                 if let Some(run) = solid.as_mut().filter(|run| run.2 == *rows) {
                     run.0 = x0;
                 } else {
@@ -442,8 +447,9 @@ impl PathGeometry {
                 }
             }
             // Edges starting in this column are wholly right of the next one.
-            if offset > leftmost {
-                backdrop.add_list(leaving, crossings, top);
+            if offset > leftmost && leaving != 0 {
+                add_backdrop(&mut backdrop, leaving, crossings, top);
+                uncrossed = false;
             }
         }
         if let Some((run_x0, run_x1, rows)) = solid {
@@ -521,64 +527,20 @@ fn mean_clamped(u0: f32, u1: f32) -> f32 {
     }
 }
 
-/// The winding area per row that edges wholly right of a tile add, kept as
-/// each row's share of partly covered rows plus the steps of whole ones, so
-/// adding an edge is constant work and rows are summed only when read.
-#[derive(Default)]
-struct Backdrop {
-    // With room past the last row for edges reaching the bottom.
-    partial: [f32; TILE + 1],
-    steps: [f32; TILE + 2],
-    rows: [f32; TILE],
-    stale: bool,
-}
-
-impl Backdrop {
-    /// Adds the list of crossings leaving a column, from `id` on.
-    fn add_list(&mut self, mut id: u32, crossings: &[Crossing], top: f32) {
-        while id != 0 {
-            let crossing = &crossings[id as usize - 1];
-            self.add(crossing.edge, top);
-            id = crossing.next_leaving;
+/// Add the signed height of each leaving edge clipped to each pixel row.
+/// The two endpoints are clamped in their original order, so an upward edge
+/// subtracts. The 16 independent rows can be updated in parallel.
+fn add_backdrop(rows: &mut [f32; TILE], mut id: u32, crossings: &[Crossing], top: f32) {
+    while id != 0 {
+        let crossing = &crossings[id as usize - 1];
+        let [_, ay, _, by] = crossing.edge;
+        let (ay, by) = (ay - top, by - top);
+        for (i, row) in rows.iter_mut().enumerate() {
+            let low = i as f32;
+            let high = low + 1.0;
+            *row += by.max(low).min(high) - ay.max(low).min(high);
         }
-    }
-
-    /// Adds the edge's span of the rows from device y `top`. The rows edges
-    /// end in are hard to predict, so it adds zeros rather than branch on them.
-    fn add(&mut self, [_, ay, _, by]: [f32; 4], top: f32) {
-        let size = TILE as f32;
-        let (sign, low, high) = if ay < by {
-            (1.0, ay - top, by - top)
-        } else {
-            (-1.0, by - top, ay - top)
-        };
-        let (low, high) = (low.clamp(0.0, size), high.clamp(0.0, size));
-        let first = (low as usize).min(TILE);
-        let last = (high as usize).min(TILE);
-        // The edge's share of its first row, the whole rows after it, and its
-        // share of its last row if that is another one.
-        let (start, whole, end) = if first == last {
-            (high - low, 0.0, 0.0)
-        } else {
-            (first as f32 + 1.0 - low, sign, high - last as f32)
-        };
-        self.partial[first] += sign * start;
-        self.steps[first + 1] += whole;
-        self.steps[last] -= whole;
-        self.partial[last] += sign * end;
-        self.stale = true;
-    }
-
-    fn rows(&mut self) -> &[f32; TILE] {
-        if self.stale {
-            let mut whole = 0.0;
-            for row in 0..TILE {
-                whole += self.steps[row];
-                self.rows[row] = self.partial[row] + whole;
-            }
-            self.stale = false;
-        }
-        &self.rows
+        id = crossing.next_leaving;
     }
 }
 

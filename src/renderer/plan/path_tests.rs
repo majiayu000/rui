@@ -357,3 +357,66 @@ fn a_sliver_at_a_tile_side_is_tiled() {
         assert!((first + count) as usize <= edges.len());
     }
 }
+
+#[test]
+fn fractional_stroke_join_keeps_the_area_of_both_rectangles_and_the_wedge() {
+    // The inside corner overlaps. Its winding counts both rectangles until
+    // coverage is clamped, even where only part of a pixel is inside.
+    let mut points = [
+        (-4.25, 16.625),
+        (31.375, 16.625),
+        (31.375, 16.625),
+        (31.375, 83.125),
+    ];
+    let rectangles = [
+        [-4.25, 15.375, 31.375, 17.875],
+        [30.125, 16.625, 32.625, 83.125],
+        [31.375, 15.375, 32.625, 16.625],
+    ];
+    for _ in 0..2 {
+        let path = geometry(&points, Some(2.5));
+        let (tiles, edges) = tiled(&path, [0.0, 0.0, 96.0, 96.0]);
+        for y in 14..85 {
+            for x in 0..35 {
+                let (x, y) = (x as f32, y as f32);
+                let point = [x + 0.5, y + 0.5];
+                let expected = rectangles
+                    .iter()
+                    .map(|&[x0, y0, x1, y1]| {
+                        ((x + 1.0).min(x1) - x.max(x0)).max(0.0)
+                            * ((y + 1.0).min(y1) - y.max(y0)).max(0.0)
+                    })
+                    .sum::<f32>()
+                    .min(1.0);
+                assert_eq!(coverage(&path.edges, point), expected, "{point:?}");
+                assert_eq!(tile_coverage(&tiles, &edges, point), expected, "{point:?}");
+            }
+        }
+        points.reverse();
+    }
+}
+
+#[test]
+fn a_bands_last_event_can_leave_without_entering_or_lie_beyond_the_clip() {
+    // The top half reaches exactly to a tile side. The bottom half extends
+    // beyond the visible area. Neither right edge crosses any visible tile.
+    let path = geometry(
+        &[
+            (0.0, 0.0),
+            (64.0, 0.0),
+            (64.0, 32.0),
+            (192.0, 32.0),
+            (192.0, 64.0),
+            (0.0, 64.0),
+        ],
+        None,
+    );
+    let (tiles, edges) = tiled(&path, [0.0, 0.0, 144.0, 64.0]);
+    assert!(edges.is_empty());
+    assert_eq!(tiles.len(), 4);
+    for (row, tile) in tiles.iter().enumerate() {
+        let width = if row < 2 { 64.0 } else { 144.0 };
+        assert_eq!(tile.bounds, [0.0, row as f32 * 16.0, width, 16.0]);
+        assert_eq!(tile.backdrop, [1.0; TILE]);
+    }
+}
