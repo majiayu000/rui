@@ -408,7 +408,7 @@ fn placed_sprites_are_reused_until_their_page_is_evicted() {
 }
 
 #[test]
-fn a_shape_trim_recycles_only_discarded_sprite_storage() {
+fn a_shape_trim_recycles_only_discarded_placement_storage() {
     let mut cache = TextGlyphCache::new();
     if !cache.measurer.has_fonts() {
         return;
@@ -418,24 +418,52 @@ fn a_shape_trim_recycles_only_discarded_sprite_storage() {
     let live = cache.sprites(&kept, 0.0, 28.0, 2.0).unwrap().as_ptr();
     let old = cache.shape(request("34")).unwrap().unwrap();
     let spare = cache.sprites(&old, 0.0, 28.0, 2.0).unwrap().as_ptr();
+    let old_glyphs = old.glyphs.as_ptr();
     drop(old);
 
     cache.begin_frame();
     cache.trim_shapes(0, 0);
-    assert_eq!(cache.spare_sprites.len(), 1);
-    assert_eq!(cache.spare_sprites[0].as_ptr(), spare);
+    assert_eq!(cache.spare_placements.len(), 1);
+    assert_eq!(cache.spare_placements[0].0.as_ptr(), spare);
+    assert_eq!(cache.spare_placements[0].1.as_ptr(), old_glyphs);
     assert_eq!(cache.sprites(&kept, 0.0, 28.0, 2.0).unwrap().as_ptr(), live);
 
     let fresh = cache.shape(request("56")).unwrap().unwrap();
+    assert_eq!(fresh.glyphs.as_ptr(), old_glyphs);
+    let later = cache.shape(request("789")).unwrap().unwrap();
     let sprites = cache.sprites(&fresh, 1.25, 21.0, 1.5).unwrap();
     assert_eq!(sprites.as_ptr(), spare);
     let reused = sprites.to_vec();
     cache.placed.remove(&(Arc::as_ptr(&fresh) as usize));
     assert_eq!(cache.sprites(&fresh, 1.25, 21.0, 1.5).unwrap(), reused);
+    assert_eq!(cache.sprites(&later, 0.0, 28.0, 2.0).unwrap().len(), 3);
 }
 
 #[test]
-fn spare_sprite_storage_is_bounded_and_released_when_idle() {
+fn a_weak_reference_prevents_reclaiming_the_glyphs() {
+    let mut cache = TextGlyphCache::new();
+    if !cache.measurer.has_fonts() {
+        return;
+    }
+    cache.begin_frame();
+    let old = cache.shape(request("12")).unwrap().unwrap();
+    let weak = Arc::downgrade(&old);
+    let spare = cache.sprites(&old, 0.0, 28.0, 2.0).unwrap().as_ptr();
+    drop(old);
+
+    cache.begin_frame();
+    cache.trim_shapes(0, 0);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(cache.spare_placements[0].1.capacity(), 0);
+    let fresh = cache.shape(request("34")).unwrap().unwrap();
+    assert_eq!(
+        cache.sprites(&fresh, 0.0, 28.0, 2.0).unwrap().as_ptr(),
+        spare
+    );
+}
+
+#[test]
+fn spare_placement_storage_is_bounded_and_released_when_idle() {
     let mut cache = TextGlyphCache::new();
     if !cache.measurer.has_fonts() {
         return;
@@ -450,10 +478,11 @@ fn spare_sprite_storage_is_bounded_and_released_when_idle() {
     oversized.reserve_exact(MAX_RETAINED_SHAPE_GLYPHS / 4 + 1);
     cache.begin_frame();
     cache.trim_shapes(0, 0);
-    assert_eq!(cache.spare_sprites.len(), 2);
+    assert_eq!(cache.spare_placements.len(), 2);
     let different = cache.shape(request("12")).unwrap().unwrap();
+    assert_eq!(cache.spare_placements.last().unwrap().1.capacity(), 1);
     assert_eq!(cache.sprites(&different, 0.0, 28.0, 2.0).unwrap().len(), 2);
-    assert_eq!(cache.spare_sprites.len(), 1);
+    assert_eq!(cache.spare_placements.len(), 1);
     cache.begin_frame();
-    assert!(cache.spare_sprites.is_empty());
+    assert!(cache.spare_placements.is_empty());
 }

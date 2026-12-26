@@ -17,19 +17,23 @@ pub(super) fn place_glyphs(
     fonts: &[TextShapingFont],
     glyphs: &[GlyphDraft],
     ascent: f32,
+    spare: Option<&mut Vec<PlacedGlyph>>,
 ) -> Vec<PlacedGlyph> {
-    // Shaping already indexed this same font set for each glyph. Keep the
-    // exact length so even a long line needs just one allocation.
-    glyphs
-        .iter()
-        .map(|glyph| PlacedGlyph {
-            font_index: glyph.font_index as u32,
-            glyph_id: glyph.glyph_id,
-            x: glyph.x_offset,
-            baseline_y: ascent + glyph.y_offset,
-            font_scale: face_size(fonts, glyph.font_index, 1.0),
-        })
-        .collect()
+    // Shaping usually precedes drawing. Borrow only the glyph vector now,
+    // leaving the sprite buffer for a later draw, in any order.
+    let mut placed = spare
+        .filter(|buffer| buffer.capacity() == glyphs.len())
+        .map(std::mem::take)
+        .unwrap_or_else(|| Vec::with_capacity(glyphs.len()));
+    placed.clear();
+    placed.extend(glyphs.iter().map(|glyph| PlacedGlyph {
+        font_index: glyph.font_index as u32,
+        glyph_id: glyph.glyph_id,
+        x: glyph.x_offset,
+        baseline_y: ascent + glyph.y_offset,
+        font_scale: face_size(fonts, glyph.font_index, 1.0),
+    }));
+    placed
 }
 
 /// One inked glyph of a placed text: its atlas sprite, left edge and size in
@@ -114,7 +118,7 @@ impl TextGlyphCache {
 
     fn sprite_buffer(&mut self, len: usize) -> Vec<GlyphSprite> {
         // A larger buffer would outlive the glyph budget charged for this line.
-        if let Some(buffer) = self.spare_sprites.pop()
+        if let Some((buffer, _)) = self.spare_placements.pop()
             && buffer.capacity() == len
         {
             self.last_sprite_reuse = self.frame;
