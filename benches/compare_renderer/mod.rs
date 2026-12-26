@@ -207,7 +207,12 @@ impl BenchRenderer {
                             sample_count: 1,
                             dimension: wgpu::TextureDimension::D2,
                             format: rui::renderer::wgpu::TARGET_FORMAT,
-                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                            usage: if std::env::var_os("RUI_COMPARE_PNG").is_some() {
+                                wgpu::TextureUsages::RENDER_ATTACHMENT
+                                    | wgpu::TextureUsages::COPY_SRC
+                            } else {
+                                wgpu::TextureUsages::RENDER_ATTACHMENT
+                            },
                             view_formats: &[],
                         });
                         textures.push(target.clone());
@@ -259,6 +264,33 @@ impl BenchRenderer {
                 .map_err(|err| RendererError::render_failed(err.to_string()))?;
         }
         Ok(())
+    }
+
+    /// Read the queued frame itself on wgpu. Only fixed-size fixtures save PNGs.
+    pub fn last_frame_pixels(
+        &mut self,
+        scene: &Scene,
+        viewport: Size,
+        scale_factor: f32,
+    ) -> Result<Vec<u8>, RendererError> {
+        #[cfg(feature = "wgpu")]
+        if let Self::Wgpu {
+            renderer, textures, ..
+        } = self
+        {
+            let [target] = textures.as_slice() else {
+                return Err(RendererError::render_failed(
+                    "expected one offscreen target",
+                ));
+            };
+            return renderer.read_rgba(target);
+        }
+        let mut pixels = self.capture_frame_pixels_at_scale(scene, viewport, scale_factor)?;
+        // The other backends redraw the fixture for viewing, with an opaque background.
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        Ok(pixels)
     }
 
     pub fn capture_frame_pixels_at_scale(

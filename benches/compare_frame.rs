@@ -317,8 +317,7 @@ impl Harness {
         Ok(())
     }
 
-    /// With `RUI_COMPARE_PNG=<dir>`, the last frame's scene drawn again and saved as
-    /// `<dir>/rui_<case>.png`, to check what the fixture shows.
+    /// With `RUI_COMPARE_PNG=<dir>`, save the last frame after timing ends.
     fn save_png_if_asked(
         &mut self,
         case: &str,
@@ -327,13 +326,9 @@ impl Harness {
         let Some(dir) = std::env::var_os("RUI_COMPARE_PNG") else {
             return Ok(());
         };
-        let mut pixels =
-            self.renderer
-                .capture_frame_pixels_at_scale(&self.scene, viewport, SCALE_FACTOR)?;
-        // Opaque, to view: the fixture paints no background of its own.
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel[3] = 255;
-        }
+        let pixels = self
+            .renderer
+            .last_frame_pixels(&self.scene, viewport, SCALE_FACTOR)?;
         let path = std::path::Path::new(&dir).join(format!("rui_{case}.png"));
         image::save_buffer(
             &path,
@@ -601,6 +596,8 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(root(turn), viewport)
             })?;
+            // COMPARE_PNG owns the fixed turn-17 fixture, even in the same directory.
+            harness.save_png_if_asked("paths_deformed_last", viewport)?;
         }
         // 300 SVG icons of 20 paths; one moves each frame.
         "paths_icons" => {

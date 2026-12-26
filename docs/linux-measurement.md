@@ -48,13 +48,15 @@ for. Run them from a clean checkout on an otherwise idle machine.
 1. Record the machine. `vulkaninfo` is in `vulkan-tools`:
 
    ```bash
-   out=target/linux-gpu
+   mkdir -p target
+   out=$(mktemp -d target/linux-gpu.XXXXXX)
    mkdir -p "$out/png-default" "$out/png-serial"
    {
      git rev-parse HEAD
      uname -srm
      lscpu
      vulkaninfo --summary
+     sysctl kernel.perf_event_paranoid
      cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor
      powerprofilesctl get
    } >"$out/machine.txt" 2>&1
@@ -63,12 +65,10 @@ for. Run them from a clean checkout on an otherwise idle machine.
    The last two lines may be missing on some systems; write down the power profile
    by hand then. The target is always 2880x1800, whatever the display is.
 
-2. Allow the instruction counter. It needs `kernel.perf_event_paranoid` at 2 or
-   below, and some distributions ship 4. This lasts until the next reboot:
-
-   ```bash
-   sudo sysctl kernel.perf_event_paranoid=2
-   ```
+2. Check instruction-counter availability in the probe below. Some distributions
+   set `kernel.perf_event_paranoid` above 2, restricting unprivileged access.
+   If the counter fails to open, keep the error and report it as unavailable.
+   CPU utilization, frame timing and pixel checks still work.
 
 3. Build, then check the adapter and the counter with a short run:
 
@@ -76,13 +76,17 @@ for. Run them from a clean checkout on an otherwise idle machine.
    cargo bench --locked --no-run --bench compare_frame --no-default-features --features wgpu
    bin=target/release/deps/compare_frame-...   # the path cargo printed
    export RUI_COMPARE_BACKEND=wgpu
-   COMPARE_SAMPLES=2 "$bin" quad_grid_cached
+   unset RUI_COMPARE_PNG COMPARE_PNG COMPARE_WGPU_SERIAL
+   COMPARE_SAMPLES=2 timeout -k 5s 60s "$bin" quad_grid_cached
    ```
 
    The `compare_frame backend=... device=...` line must name the Vulkan backend and
    the physical GPU. The bench takes wgpu's default adapter. If that is the wrong
    one, export `VK_DRIVER_FILES` with the path of the right driver's JSON file,
-   usually in `/usr/share/vulkan/icd.d`, and check again.
+   usually in `/usr/share/vulkan/icd.d`, and check again. An ICD can expose
+   several GPUs of the same model. In that case, isolate the test GPU before
+   running the bench and match its UUID in `vulkaninfo --summary` to the sampler.
+   Stop if the probe times out or does not print a result for `quad_grid_cached`.
 
 4. Measure. Each case gets its own process, so memory and CPU use belong to that
    case, and the queue modes alternate. `runs.txt` gets each run's start and end
@@ -105,23 +109,30 @@ for. Run them from a clean checkout on an otherwise idle machine.
 
    Every line must end in `exit=0`. Sample the GPU in another terminal meanwhile
    and keep the raw log:
-   `nvidia-smi --query-gpu=timestamp,utilization.gpu,clocks.gr --format=csv -lms 100`
+   `nvidia-smi --query-gpu=timestamp,uuid,utilization.gpu,clocks.gr --format=csv -lms 100`
    on NVIDIA, `gpu_busy_percent` under `/sys/class/drm/card*/device/` on AMD, or
    `intel_gpu_top` on Intel. Add the time to each reading if the tool doesn't print
    it. The default 60 samples can finish between two readings. Raise
    `COMPARE_SAMPLES` if a case still runs for only a few seconds, and use one value
    for both modes.
 
-5. Compare the pixels of the two modes. `paths_deformed` reads its output
-   directory from `COMPARE_PNG` and `list_full` from `RUI_COMPARE_PNG`, so set both:
+5. Compare the final frame submitted in each mode. `RUI_COMPARE_PNG` enables
+   readback on the offscreen target for these separate runs. Both use ten
+   warmup frames and two samples, so the last frame is turn 11 (zero-based).
+   `COMPARE_PNG` alone saves a separate, fixed turn-17 path fixture before
+   sampling and cannot check the queued frame.
 
    ```bash
-   export COMPARE_SAMPLES=2
-   RUI_COMPARE_PNG="$out/png-default" COMPARE_PNG="$out/png-default" "$bin" list_full paths_deformed
-   COMPARE_WGPU_SERIAL=1 RUI_COMPARE_PNG="$out/png-serial" COMPARE_PNG="$out/png-serial" "$bin" list_full paths_deformed
-   for case in list_full paths_deformed; do
-     cmp "$out/png-default/rui_$case.png" "$out/png-serial/rui_$case.png" && echo "$case: same pixels"
-   done
+   (
+     set -e
+     export COMPARE_SAMPLES=2
+     COMPARE_WGPU_SERIAL=0 RUI_COMPARE_PNG="$out/png-default" "$bin" list_full paths_deformed
+     COMPARE_WGPU_SERIAL=1 RUI_COMPARE_PNG="$out/png-serial" "$bin" list_full paths_deformed
+     for case in list_full paths_deformed_last; do
+       cmp "$out/png-default/rui_$case.png" "$out/png-serial/rui_$case.png"
+       echo "$case: same pixels"
+     done
+   )
    ```
 
 Report `ms_p50`/`ms_p95` (CPU-side frame time, which in the default queue includes
