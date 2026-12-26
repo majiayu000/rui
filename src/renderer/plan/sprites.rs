@@ -20,7 +20,7 @@ pub(super) fn hash_edges(edges: &[[f32; 4]]) -> u64 {
 }
 
 /// Largest path, in device pixels on either side, kept in the atlas.
-const MAX_SPRITE_SIZE: f32 = 128.0;
+pub(super) const MAX_SPRITE_SIZE: f32 = 128.0;
 
 /// Paths seen without a slot are forgotten after this many frames.
 const UNPLACED_FRAMES: u64 = 2;

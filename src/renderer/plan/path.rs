@@ -13,10 +13,10 @@
 //! only the edges that cross it; the edges wholly to its right add the same to
 //! every pixel of a row, so the tile carries their sum per row, its backdrop.
 //! A pixel then tests a handful of edges however large or long the path is, and
-//! runs of tiles inside the path with no edge become one instance. [`coverage`]
-//! is the same function on the CPU; it rasterizes paths into the atlas and is
-//! what the GPU output is checked against.
+//! runs of tiles inside the path with no edge become one instance. On the CPU
+//! the same coverage calculation rasterizes small paths into the atlas.
 
+use super::sprites::MAX_SPRITE_SIZE;
 use super::stroke::stroke_edges;
 use crate::core::color::Rgba;
 use crate::renderer::RendererError;
@@ -458,55 +458,46 @@ impl PathGeometry {
         }
     }
 
-    /// Coverage of the pixel grid starting at device pixel `origin`, `width` by
-    /// `height`, one byte per pixel.
+    /// One byte per pixel for a cell that fits in the sprite atlas.
     pub(super) fn rasterize(&self, origin: [f32; 2], width: u32, height: u32) -> Vec<u8> {
         let mut pixels = Vec::with_capacity((width * height) as usize);
+        let mut areas = [0.0f32; MAX_SPRITE_SIZE as usize];
+        let areas = &mut areas[..width as usize];
         for row in 0..height {
-            for column in 0..width {
-                let point = [
-                    origin[0] + column as f32 + 0.5,
-                    origin[1] + row as f32 + 0.5,
-                ];
-                let value = coverage(&self.edges, point);
-                pixels.push((value * 255.0).round() as u8);
+            let y = origin[1] + row as f32 + 0.5;
+            areas.fill(0.0);
+            // Clip each edge once per row. Each pixel still sums its edges in
+            // path order, with the same half-pixel rounding as the shader.
+            for &[ax, ay, bx, by] in &self.edges {
+                if ay == by {
+                    continue;
+                }
+                let (sign, x0, y0, x1, y1) = if ay < by {
+                    (1.0, ax, ay, bx, by)
+                } else {
+                    (-1.0, bx, by, ax, ay)
+                };
+                let (low, high) = (y0.max(y - 0.5), y1.min(y + 0.5));
+                if low >= high {
+                    continue;
+                }
+                let slope = (x1 - x0) / (y1 - y0);
+                let a = x0 + (low - y0) * slope;
+                let b = x0 + (high - y0) * slope;
+                let span = sign * (high - low);
+                for (column, area) in areas.iter_mut().enumerate() {
+                    let left = (origin[0] + column as f32 + 0.5) - 0.5;
+                    *area += span * mean_clamped(a - left, b - left);
+                }
             }
+            pixels.extend(
+                areas
+                    .iter()
+                    .map(|area| (area.abs().min(1.0) * 255.0).round() as u8),
+            );
         }
         pixels
     }
-}
-
-/// Coverage of the pixel square centered on `point`, as the sprite shader
-/// computes it.
-pub(super) fn coverage(edges: &[[f32; 4]], point: [f32; 2]) -> f32 {
-    signed_area(edges, point).abs().min(1.0)
-}
-
-/// The winding number of `edges` integrated over the pixel square centered on
-/// `point`: what each edge adds for the part of the square to its left.
-fn signed_area(edges: &[[f32; 4]], point: [f32; 2]) -> f32 {
-    let (left, top, bottom) = (point[0] - 0.5, point[1] - 0.5, point[1] + 0.5);
-    let mut area = 0.0f32;
-    for &[ax, ay, bx, by] in edges {
-        if ay == by {
-            continue;
-        }
-        // Downward edges add, upward ones subtract.
-        let (sign, x0, y0, x1, y1) = if ay < by {
-            (1.0, ax, ay, bx, by)
-        } else {
-            (-1.0, bx, by, ax, ay)
-        };
-        let (low, high) = (y0.max(top), y1.min(bottom));
-        if low >= high {
-            continue;
-        }
-        let slope = (x1 - x0) / (y1 - y0);
-        let u0 = x0 + (low - y0) * slope - left;
-        let u1 = x0 + (high - y0) * slope - left;
-        area += sign * (high - low) * mean_clamped(u0, u1);
-    }
-    area
 }
 
 /// The mean of `clamp(u, 0, 1)` as `u` runs linearly from `u0` to `u1`.

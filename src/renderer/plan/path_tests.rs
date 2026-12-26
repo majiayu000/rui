@@ -12,6 +12,63 @@ fn geometry(points: &[(f32, f32)], stroke_width: Option<f32>) -> PathGeometry {
     geometry
 }
 
+/// Per-pixel reference for both the atlas masks and the tiled shader.
+fn coverage(edges: &[[f32; 4]], point: [f32; 2]) -> f32 {
+    signed_area(edges, point).abs().min(1.0)
+}
+
+/// The winding number of `edges` integrated over the pixel square centered on
+/// `point`: what each edge adds for the part of the square to its left.
+fn signed_area(edges: &[[f32; 4]], point: [f32; 2]) -> f32 {
+    let (left, top, bottom) = (point[0] - 0.5, point[1] - 0.5, point[1] + 0.5);
+    let mut area = 0.0f32;
+    for &[ax, ay, bx, by] in edges {
+        if ay == by {
+            continue;
+        }
+        // Downward edges add, upward ones subtract.
+        let (sign, x0, y0, x1, y1) = if ay < by {
+            (1.0, ax, ay, bx, by)
+        } else {
+            (-1.0, bx, by, ax, ay)
+        };
+        let (low, high) = (y0.max(top), y1.min(bottom));
+        if low >= high {
+            continue;
+        }
+        let slope = (x1 - x0) / (y1 - y0);
+        let u0 = x0 + (low - y0) * slope - left;
+        let u1 = x0 + (high - y0) * slope - left;
+        area += sign * (high - low) * mean_clamped(u0, u1);
+    }
+    area
+}
+
+#[test]
+fn atlas_rows_match_individual_pixels() {
+    let points = [
+        (-5.25, -1.0),
+        (87.0, 1.25),
+        (2.5, 9.75),
+        (2.50001, -2.0),
+        (-4.0, 4.0),
+    ];
+    for stroke in [None, Some(1.25)] {
+        let path = geometry(&points, stroke);
+        let origin = [-8.0, -4.0];
+        for width in [1, 37, MAX_SPRITE_SIZE as u32] {
+            let mask = path.rasterize(origin, width, 17);
+            assert_eq!(mask.len(), width as usize * 17);
+            for (i, &pixel) in mask.iter().enumerate() {
+                let x = origin[0] + (i as u32 % width) as f32 + 0.5;
+                let y = origin[1] + (i as u32 / width) as f32 + 0.5;
+                let expected = (coverage(&path.edges, [x, y]) * 255.0).round() as u8;
+                assert_eq!(pixel, expected, "{stroke:?} {x} {y}");
+            }
+        }
+    }
+}
+
 #[test]
 fn fill_coverage_is_the_area_inside_and_follows_nonzero() {
     let square = geometry(&[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)], None);
