@@ -1,9 +1,9 @@
 # RUI on wgpu compared with RUI on Metal
 
-Every other comparison in `docs/` draws RUI through its Metal backend, while egui, iced,
-Slint and Vello go through wgpu. This one measures what RUI's own wgpu backend costs on
-the same fixtures, so a lead over a wgpu-based library can be split into "the
-framework" and "no wgpu".
+These macOS measurements compare RUI's native Metal and wgpu backends on
+the same fixtures. The egui figures at the end come from a separate November
+run. For a direct comparison with both renderers using wgpu and one frame
+in flight, see the [egui single-frame results](egui-comparison.md#single-frame-wgpu-comparison).
 
 ```sh
 cargo bench --bench compare_frame --features wgpu -- list_full

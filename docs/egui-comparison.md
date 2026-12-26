@@ -56,11 +56,55 @@ COMPARE_WGPU_SERIAL=1 \
 blocking wait. `completion_ms_p50` and `completion_ms_p95` include the CPU work,
 submission, and device poll until completion. Poll scheduling influences these
 values. `gpu_ms_p50` and `gpu_ms_p95` measure Metal busy time, and `gpu_frames`
-reports the number of captured frames. This is an offscreen run. For a visual
-check, use `RUI_COMPARE_PNG` or `EGUI_COMPARE_PNG` with an existing directory.
-Set `COMPARE_SAMPLES=20` on both to keep selected row 29 visible in the final
-`list_full` frame. The row fixtures use white Arial text centered vertically in
-each row. Layout and rasterization may still differ across the engines.
+reports the number of captured frames. These are offscreen runs.
+
+### Checking the list selection
+
+Both virtual lists start at the middle row and cycle the selection through
+32 fully visible rows. Set item spacing to zero before calling `show_rows`.
+egui 0.37 adds the parent UI's default 3 points to the 28-point row height
+when it chooses the range. Clearing spacing inside the callback was too late.
+At a scroll offset of 1,400,000 points the first row was 45,161, leaving the
+selection at 50,000–50,031 offscreen. The same error affected the 1,000-row
+case. The November 26 and December 2 tables below omit those comparisons.
+
+```sh
+cargo test --locked --release --manifest-path benchmarks/egui_compare/Cargo.toml
+mkdir -p list-captures
+COMPARE_SAMPLES=20 EGUI_COMPARE_PNG=list-captures \
+  cargo run --locked --release --manifest-path benchmarks/egui_compare/Cargo.toml -- \
+  list_virtual_1k list_virtual_100k list_full
+```
+
+After 10 warmup frames and 20 samples, the highlighted task numbers are
+529, 50029 and 29 respectively. In all three 2880×1800 captures the highlight
+spans pixel rows 1624–1679. With 22 and 23 samples the virtual lists show the
+last fully visible row and then wrap to the first. `RUI_COMPARE_PNG` saves
+`list_full` on the RUI side. Both renderers center white Arial text vertically
+in each row. Text rasterization may differ.
+
+### Apple M3 Max, macOS 26.5.1, corrected lists
+
+On 2026-12-26, RUI `a7fcf72` used wgpu 30.0.2 and the corrected egui 0.37.0
+harness used wgpu 30.0.1. Each cell is the median of five single-frame runs
+with 60 samples per process. Each case ran in a fresh process, alternating
+which renderer ran first between rounds. Captures were taken separately.
+The one-minute system load was 27 at the start and 24 at the end.
+[Per-process results](../benchmarks/egui_compare/lists-2026-12-26.csv)
+are in execution order.
+
+| Case | Renderer | CPU instructions (M) | Allocations | CPU submission p95 (ms) | GPU p50 (ms) | Completion p95 (ms) |
+|---|---|---:|---:|---:|---:|---:|
+| list_virtual_1k | RUI | 0.70 | 218 | 0.132 | 0.274 | 0.832 |
+| list_virtual_1k | egui | 0.94 | 306 | 0.205 | 0.337 | 1.108 |
+| list_virtual_100k | RUI | 0.71 | 218 | 0.141 | 0.276 | 1.000 |
+| list_virtual_100k | egui | 0.95 | 306 | 0.192 | 0.343 | 0.954 |
+| list_full | RUI | 15.51 | 4144 | 1.287 | 0.273 | 2.051 |
+| list_full | egui | 15.61 | 12097 | 1.331 | 0.327 | 2.191 |
+
+RUI used fewer instructions and allocations in every virtual-list run.
+The completion p95 ranges overlapped for all three cases. For 100,000 rows
+they were 0.787–1.091 ms for RUI and 0.914–1.274 ms for egui.
 
 ### Apple M2 Max, macOS 27.2.1
 
@@ -73,22 +117,21 @@ has the same source tree as the measured build. It includes the layout and
 renderer changes from #393 and #394. All three were measured with the
 single-frame protocol and matching row styles. See the
 [reproduction steps and per-run results](https://github.com/majiayu000/rui/tree/992d8d7ee0b89b51d68aecfb0bd5d9d4b91cc8f0/benchmarks/parity_evidence).
+Skip the archive's `list_virtual_100k` results. That revision still selected
+an offscreen row in egui.
 
 | Case | Build | CPU instructions (M) | CPU submission p95 (ms) | GPU p50 (ms) | Completion p95 (ms) |
 |---|---|---:|---:|---:|---:|
 | list_full | RUI baseline | 17.12 | 1.197 | 0.285 | 3.647 |
 | list_full | RUI snapshot | 14.49 | 1.131 | 0.284 | 3.400 |
 | list_full | egui | 14.65 | 1.404 | 0.321 | 2.872 |
-| list_virtual_100k | RUI baseline | 0.81 | 0.123 | 0.282 | 2.602 |
-| list_virtual_100k | RUI snapshot | 0.69 | 0.073 | 0.282 | 1.510 |
-| list_virtual_100k | egui | 0.91 | 0.130 | 0.309 | 1.084 |
 | quad_grid | RUI baseline | 7.08 | 0.696 | 0.526 | 3.320 |
 | quad_grid | RUI snapshot | 6.30 | 0.486 | 0.158 | 1.977 |
 | quad_grid | egui | 21.94 | 2.004 | 0.393 | 3.416 |
 
 The full-list GPU median ranged from 0.282 to 0.284 ms on the RUI snapshot and
-0.320 to 0.322 ms on egui. egui still had a lower median completion p95 for
-both list workloads. The completion measurement includes the backend's wait.
+0.320 to 0.322 ms on egui. egui had a lower median completion p95 for the
+full list. The completion measurement includes the backend's wait.
 Full-list captures at 2880×1800 showed the same selection and readable white
 labels on each renderer. The default and single-frame captures were byte
 identical within each renderer, and the two RUI builds produced identical
@@ -104,8 +147,6 @@ between runs and is shown only as a range.
 | Case | egui instructions (M) | RUI instructions (M) | egui allocations | RUI allocations | egui GPU ms p50 | RUI GPU ms p50 |
 |---|---|---|---|---|---|---|
 | list_full | 16.56–16.69 | 16.95–16.96 | 12 097 | 4 077 | 0.32 | 0.15 |
-| list_virtual_1k | 1.39–1.42 | 0.77 | 288 | 151 | 0.13–0.14 | 0.07–0.11 |
-| list_virtual_100k | 1.33–1.66 | 0.77 | 288 | 151 | 0.15–0.27 | 0.10–0.11 |
 | text_paragraphs | 5.44–5.46 | 3.78–3.80 | 941 | 898 | 0.10–0.17 | 0.06–0.13 |
 | quad_grid | 23.08–23.18 | 5.91–5.92 | 101 | 16 | 0.39 | 0.09 |
 
@@ -120,14 +161,14 @@ Startup was not rerun under this load. The last measurement (RUI 27a9be7):
 | five warm runs, interleaved | 35.9–57.6 ms | 60.1–74.8 ms |
 | footprint | 28 MB | 25–30 MB |
 
-## Where each is ahead
+## What the November runs showed
 
 - **`list_full` is level** in instructions (16.6 M against 17.0 M); RUI allocates 3x
   less. At 27a9be7 egui was 1.4x ahead.
 - **RUI is ahead on `text_paragraphs`**, by 1.4x in instructions. At 27a9be7 egui was
   1.9x ahead. GPU time was too noisy in this run to call.
-- **RUI is ahead on the virtual lists** (1.8x fewer instructions) and on `quad_grid`
-  (3.9x fewer instructions): egui tessellates every rectangle into triangles each frame.
+- **RUI used fewer instructions on `quad_grid`** (5.9 M vs 23.1 M). egui
+  tessellates every rectangle into triangles each frame.
 - **egui started faster** at the last startup measurement, about 37 ms against 60 ms.
 
 ## Not compared yet
