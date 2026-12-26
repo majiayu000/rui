@@ -21,16 +21,17 @@ pub(super) type CachedPlan = (
 );
 
 impl TextShapingFont {
-    /// `clusters` shaped with `features`: each glyph's id, cluster (byte
-    /// offset), advance and offsets, in font units.
+    /// Shape `clusters` into `buffer`, keeping its storage for the next run.
     pub(super) fn shape(
         &self,
+        buffer: &mut Buffer,
         features: &[FontFeature],
         clusters: &[ClusterDraft],
         script: RunScript,
         rtl: bool,
-    ) -> Vec<(u32, u32, i32, i32, i32)> {
-        let mut buffer = Buffer::new();
+    ) {
+        buffer.clear();
+        buffer.reserve(clusters.len());
         buffer.set_cluster_level(ClusterLevel::MonotoneGraphemes);
         buffer.set_direction(if rtl {
             Direction::RightToLeft
@@ -46,28 +47,14 @@ impl TextShapingFont {
             }
         }
         buffer.guess_segment_properties();
-        let plan = self.plan_for(&buffer, features);
+        let plan = self.plan_for(buffer, features);
         let features = harfrust_features(features);
         // A plan made for the buffer's own direction and script always applies.
         let _ = harfrust::shape(
             &ShaperFont::new(self.font()),
-            &mut buffer,
+            buffer,
             ShapeOptions::new().plan(Some(&plan)).features(&features),
         );
-        buffer
-            .glyph_infos()
-            .iter()
-            .zip(buffer.glyph_positions())
-            .map(|(info, position)| {
-                (
-                    info.glyph_id,
-                    info.cluster,
-                    position.x_advance,
-                    position.x_offset,
-                    position.y_offset,
-                )
-            })
-            .collect()
     }
 
     /// The plan for `buffer`'s direction, script and language with `features`,

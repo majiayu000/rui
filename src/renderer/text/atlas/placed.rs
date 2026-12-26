@@ -8,6 +8,7 @@ use super::{PlacedGlyph, SUBPIXEL_VARIANTS, ShapedText, TextError, TextGlyphCach
 use crate::renderer::resources::{RendererResourceError, RendererResourceKind};
 use crate::renderer::text_face_size::face_size;
 use crate::renderer::text_shaping::{GlyphDraft, TextShapingFont};
+use smallvec::SmallVec;
 use std::sync::Arc;
 
 /// `glyphs`, each on the requested face's baseline, `ascent` below the line
@@ -17,9 +18,10 @@ pub(super) fn place_glyphs(
     glyphs: &[GlyphDraft],
     ascent: f32,
 ) -> Vec<PlacedGlyph> {
+    // Shaping already indexed this same font set for each glyph. Keep the
+    // exact length so even a long line needs just one allocation.
     glyphs
         .iter()
-        .filter(|glyph| glyph.font_index < fonts.len())
         .map(|glyph| PlacedGlyph {
             font_index: glyph.font_index as u32,
             glyph_id: glyph.glyph_id,
@@ -59,7 +61,7 @@ pub(super) struct PlacedText {
     generation: u64,
     sprites: Vec<GlyphSprite>,
     /// Each atlas page, coverage or color, the sprites are on.
-    pages: Vec<(bool, usize)>,
+    pages: SmallVec<[(bool, usize); 1]>,
 }
 
 impl TextGlyphCache {
@@ -102,7 +104,7 @@ impl TextGlyphCache {
                 scale_factor: 0,
                 generation: 0,
                 sprites: Vec::with_capacity(text.glyphs.len()),
-                pages: Vec::new(),
+                pages: SmallVec::new(),
             });
             self.place_text(&mut placed, origin_x, device_font_size, scale_factor)?;
             self.placed.insert(key, placed);

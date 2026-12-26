@@ -13,6 +13,7 @@
 
 use crate::renderer::text_shaping::{ClusterDraft, TextScript, TextShapingFont, faces_for_weight};
 use harfrust::{Buffer, Direction, Script};
+use smallvec::{SmallVec, smallvec};
 use std::ops::Range;
 
 /// What a run is shaped as.
@@ -95,12 +96,25 @@ fn joins(cluster: &ClusterDraft, neighbour: RunScript) -> bool {
 }
 
 /// Split `clusters` into maximal runs of one script.
-pub(crate) fn script_runs(clusters: &[ClusterDraft]) -> Vec<ScriptRun> {
-    let mut buffer = Buffer::new();
-    let mut scripts: Vec<RunScript> = clusters
+pub(crate) fn script_runs(
+    clusters: &[ClusterDraft],
+    buffer: &mut Buffer,
+) -> SmallVec<[ScriptRun; 1]> {
+    let mut scripts = clusters
         .iter()
-        .map(|cluster| cluster_script(&mut buffer, cluster))
-        .collect();
+        .map(|cluster| cluster_script(buffer, cluster));
+    // In ASCII every shared character joins the one Latin run, or all
+    // characters are shared. No need to store a script for every cluster.
+    if !clusters.is_empty() && clusters.iter().all(|cluster| cluster.text.is_ascii()) {
+        let script = scripts
+            .find(|&script| script != RunScript::Common)
+            .unwrap_or(RunScript::Common);
+        return smallvec![ScriptRun {
+            clusters: 0..clusters.len(),
+            script
+        }];
+    }
+    let mut scripts: Vec<_> = scripts.collect();
 
     let mut previous = None;
     for (index, cluster) in clusters.iter().enumerate() {
@@ -131,7 +145,7 @@ pub(crate) fn script_runs(clusters: &[ClusterDraft]) -> Vec<ScriptRun> {
         }
     }
 
-    let mut runs: Vec<ScriptRun> = Vec::new();
+    let mut runs = SmallVec::<[ScriptRun; 1]>::new();
     for (index, script) in scripts.into_iter().enumerate() {
         match runs.last_mut() {
             Some(run) if run.script == script => run.clusters.end = index + 1,
@@ -243,7 +257,7 @@ mod tests {
     fn runs(content: &str) -> Vec<(String, String)> {
         let request = TextRequest::new(content, 14.0, 400, None, 1.2);
         let clusters = build_cluster_drafts(0, request);
-        script_runs(&clusters)
+        script_runs(&clusters, &mut Buffer::new())
             .into_iter()
             .map(|run| {
                 let start = clusters[run.clusters.start].byte_start;
@@ -283,6 +297,8 @@ mod tests {
         assert_eq!(runs("  (hi)"), pairs(&[("Latn", "  (hi)")]));
         assert_eq!(runs("12 ab"), pairs(&[("Latn", "12 ab")]));
         assert_eq!(runs("..."), pairs(&[("Zyyy", "...")]));
+        assert_eq!(runs("42 [:] _ ~"), pairs(&[("Zyyy", "42 [:] _ ~")]));
+        assert!(runs("\r\n\t").is_empty());
     }
 
     #[test]
