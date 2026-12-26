@@ -440,6 +440,10 @@ where
     fn push_event(&mut self, event: &WindowEvent) {
         self.accessibility
             .process_window_event(&self.window.window, event);
+        if self.input.ignore_file_hover(event) {
+            self.file_drag.finish_drop(&mut self.events);
+            return;
+        }
         if self.file_drag.push(
             event,
             || file_drop_position(&self.window.window),

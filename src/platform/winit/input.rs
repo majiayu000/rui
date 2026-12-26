@@ -43,6 +43,13 @@ impl InputState {
         Size::new(logical.width, logical.height)
     }
 
+    /// A late X11 selection reply must not replace a press that began in
+    /// this window. A native drop still carries its own complete file list.
+    pub(super) fn ignore_file_hover(&self, event: &WindowEvent) -> bool {
+        matches!(event, WindowEvent::HoveredFile(_))
+            && self.held_buttons & button_bit(winit::event::MouseButton::Left) != 0
+    }
+
     /// The platform event `event` is, if it is one the frame driver uses.
     pub(super) fn translate(&mut self, event: &WindowEvent) -> Option<PlatformWindowEvent> {
         let input = |input| Some(PlatformWindowEvent::Input(input));
@@ -415,6 +422,21 @@ mod tests {
             state,
             button: winit::event::MouseButton::Left,
         }
+    }
+
+    #[test]
+    fn a_local_press_ignores_late_file_hovers_but_not_drops() {
+        let mut input = InputState::new(1.0);
+        let hover = WindowEvent::HoveredFile("late".into());
+        assert!(!input.ignore_file_hover(&hover));
+        input.translate(&button(ElementState::Pressed));
+        assert!(input.ignore_file_hover(&hover));
+        assert!(!input.ignore_file_hover(&WindowEvent::DroppedFile("actual".into())));
+        input.translate(&button(ElementState::Released));
+        assert!(!input.ignore_file_hover(&hover));
+        input.translate(&button(ElementState::Pressed));
+        input.translate(&WindowEvent::Focused(false));
+        assert!(!input.ignore_file_hover(&hover));
     }
 
     #[test]
