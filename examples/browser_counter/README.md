@@ -17,11 +17,28 @@ examples/browser_counter/build.sh "$site"
 python3 -m http.server 8039 --bind 127.0.0.1 --directory "$site"
 ```
 
-Open the server's localhost address in a WebGPU-capable browser. Use the
-button, or press Tab to focus the canvas and then press Enter or Space. The example registers
+Open the server's localhost address in a WebGPU-capable browser.
+
+1. Click **Increment**, or press Tab to focus the canvas and then Enter or Space.
+2. Press Tab again to edit **Counter name**. Try typing `Café`, selecting
+   part of the name and pasting over it. Clearing the field restores `Count`.
+   During IME composition the native field shows the draft while the RUI
+   view keeps the last committed name.
+3. Press Shift+Tab to return to the button. The next increment keeps the name.
+
+The canvas has one action. Its button name comes from the RUI accessibility
+tree. A pointer-free click uses the same RUI activation path as Enter. After
+each successful presentation, an HTML `output` announces changes to the RUI
+result. The browser owns selection, composition and clipboard shortcuts in
+the native input. This example provides no general browser runner or bridge
+for arbitrary RUI controls.
+
+The example registers
 [JetBrains Mono v2.304](https://github.com/JetBrains/JetBrainsMono/releases/tag/v2.304)
-font from the example directory under the [SIL Open Font License](OFL.txt). Browser
-WebAssembly has no native system font directories.
+from the example directory under the [SIL Open Font License](OFL.txt).
+Browser WebAssembly has no native system font directories. If the font lacks
+a glyph, the editor keeps the name and the page explains why the canvas
+displays `Count`.
 
 ## Smoke test
 
@@ -35,9 +52,18 @@ node examples/browser_counter/smoke.mjs "http://127.0.0.1:DEBUG_PORT" "$site/evi
 
 The harness uses actual browser pointer and key events. It checks keyboard-only
 activation, outside release, lost pointer capture, touch cancellation, and
-continued input after a 2x backing-buffer resize. It records the text drawn by
-RUI and saves screenshots. To test retry scheduling it skips one presentation
-at the Rust-to-JavaScript boundary before resuming real WebGPU drawing.
-Its scope is a single WebGPU canvas and counter. Native window services
-including IME, system clipboard and an accessibility tree bridge need their
-own browser integration.
+continued input after a 2x backing-buffer resize. To test retry scheduling
+it skips one presentation at the Rust-to-JavaScript boundary before resuming
+real WebGPU drawing.
+
+The test drives composition and cancellation through Chrome DevTools, compares
+canvas screenshots, reads the browser accessibility tree and sends a click
+to the button it finds. It checks that synthetic copy and paste events remain
+uncancelled, then inserts the selected text through DevTools. This leaves the
+system clipboard untouched. Real input methods, screen readers and system
+clipboard transfers still need manual testing.
+
+To exercise the failure message, launch a new headless profile with
+`--disable-gpu --disable-software-rasterizer` and append `--no-webgpu` to the
+Node.js command. The test checks that the unavailable counter exposes no
+button or text field.
