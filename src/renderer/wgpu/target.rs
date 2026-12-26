@@ -192,9 +192,20 @@ impl WgpuRenderer {
         )
     }
 
-    /// Waits for the GPU and reads `texture` back as RGBA rows.
+    /// Waits for the GPU and reads an already rendered target as RGBA rows.
+    /// This does not render the scene again. The target must be a single-sample,
+    /// single-layer [`TARGET_FORMAT`] texture on this device with `COPY_SRC` usage.
     #[cfg(not(target_arch = "wasm32"))]
-    fn read_rgba(&self, texture: &wgpu::Texture) -> Result<Vec<u8>, RendererError> {
+    pub fn read_rgba(&self, texture: &wgpu::Texture) -> Result<Vec<u8>, RendererError> {
+        check_format(texture)?;
+        if !texture.usage().contains(wgpu::TextureUsages::COPY_SRC)
+            || texture.sample_count() != 1
+            || texture.depth_or_array_layers() != 1
+        {
+            return Err(RendererError::render_failed(
+                "readback needs a single-sample, single-layer target with COPY_SRC",
+            ));
+        }
         let (width, height) = (texture.width(), texture.height());
         let row = width * 4;
         let padded_row = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
@@ -247,4 +258,34 @@ impl WgpuRenderer {
         }
         Ok(pixels)
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+fn read_rgba_keeps_the_submitted_pixels_and_skips_row_padding() {
+    let renderer = match WgpuRenderer::new() {
+        Ok(renderer) => renderer,
+        Err(RendererError::BackendUnavailable(_)) => return,
+        Err(err) => panic!("wgpu renderer should initialize: {err}"),
+    };
+    let target = target_texture(
+        renderer.device(),
+        1,
+        2,
+        wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+    );
+    // Supply BGRA pixels directly. A redraw would lose them.
+    renderer.queue().write_texture(
+        target.as_image_copy(),
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        wgpu::TexelCopyBufferLayout {
+            bytes_per_row: Some(4),
+            ..Default::default()
+        },
+        target.size(),
+    );
+    assert_eq!(
+        renderer.read_rgba(&target).unwrap(),
+        [3, 2, 1, 4, 7, 6, 5, 8]
+    );
 }
