@@ -1,6 +1,8 @@
 use super::*;
 use crate::core::drag::ExternalPaths;
-use crate::elements::{div, input};
+use crate::core::event::{Modifiers, MouseButton};
+use crate::elements::element::PointerEvent;
+use crate::elements::{Div, div, input};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -85,7 +87,7 @@ fn a_native_drop_delivers_all_paths_together_to_the_target_at_its_position() {
     let mut presenter = Presenter::with_root(size, root);
     presenter.layout(size).expect("drop targets lay out");
     presenter.paint();
-    let mut dispatch = |events: &mut Vec<QueuedEvent>| {
+    let dispatch = |presenter: &mut Presenter<Div>, events: &mut Vec<QueuedEvent>| {
         for event in events.drain(..) {
             let QueuedEvent::FileDrag(event) = event else {
                 panic!("expected a file drag event");
@@ -95,15 +97,33 @@ fn a_native_drop_delivers_all_paths_together_to_the_target_at_its_position() {
     };
     let mut drag = NativeFileDrag::default();
     let mut events = Vec::new();
-    for path in &paths {
-        drag.push(
-            &WindowEvent::HoveredFile(path.clone()),
-            || Some(Point::new(50.0, 50.0)),
-            &mut events,
-        );
+    let left = Point::new(50.0, 50.0);
+    for cancel in [true, false] {
+        for path in &paths {
+            drag.push(
+                &WindowEvent::HoveredFile(path.clone()),
+                || Some(left),
+                &mut events,
+            );
+        }
+        dispatch(&mut presenter, &mut events);
+        // A normal mouse release at the old target can precede either a
+        // cancellation or the actual native drop at another target.
+        let release = PointerEvent {
+            kind: PointerEventKind::Up,
+            position: left,
+            button: Some(MouseButton::Left),
+        };
+        presenter.dispatch_winit_pointer(&release, Modifiers::none());
+        assert!(presenter.is_dragging());
+        if cancel {
+            drag.push(&WindowEvent::HoveredFileCancelled, || None, &mut events);
+            dispatch(&mut presenter, &mut events);
+            assert!(!presenter.is_dragging());
+            assert!(output.borrow().is_empty());
+        }
     }
-    dispatch(&mut events);
-    assert_eq!(*hover.borrow(), [true]);
+    assert_eq!(*hover.borrow(), [true, false, true]);
 
     let mut location = Some(Point::new(150.0, 50.0));
     for path in &paths {
@@ -114,8 +134,8 @@ fn a_native_drop_delivers_all_paths_together_to_the_target_at_its_position() {
         );
     }
     drag.finish_drop(&mut events);
-    dispatch(&mut events);
-    assert_eq!(*hover.borrow(), [true, false]);
+    dispatch(&mut presenter, &mut events);
+    assert_eq!(*hover.borrow(), [true, false, true, false]);
     assert_eq!(*output.borrow(), [paths]);
 }
 
@@ -180,10 +200,7 @@ fn a_cancelled_hover_cannot_supply_paths_for_the_next_drop() {
 }
 
 #[test]
-fn a_drop_reestablishes_its_payload_if_the_presenter_lost_the_hover() {
-    use crate::core::event::MouseButton;
-    use crate::elements::element::PointerEvent;
-
+fn a_drop_survives_focus_changes_or_an_early_release_outside_the_window() {
     for blur in [true, false] {
         let output = Rc::new(RefCell::new(Vec::new()));
         let root = div().w(100.0).h(100.0).on_drop_files({
@@ -210,13 +227,14 @@ fn a_drop_reestablishes_its_payload_if_the_presenter_lost_the_hover() {
                 presenter.handle_window_focus(focused);
             }
         } else {
-            presenter.dispatch_pointer_event(&PointerEvent {
+            let release = PointerEvent {
                 kind: PointerEventKind::Up,
                 position: Point::new(-1.0, -1.0),
                 button: Some(MouseButton::Left),
-            });
+            };
+            presenter.dispatch_winit_pointer(&release, Modifiers::none());
         }
-        assert!(!presenter.is_dragging());
+        assert_eq!(presenter.is_dragging(), !blur);
         drag.push(&WindowEvent::DroppedFile("a".into()), position, &mut events);
         drag.finish_drop(&mut events);
         for event in events {
