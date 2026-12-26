@@ -361,6 +361,9 @@ pub struct TextGlyphCache {
     glyph_pressure_events: usize,
     /// Sprites of each text last drawn, by the address of its shaped text.
     placed: FastMap<usize, PlacedText>,
+    /// Sprite storage reclaimed by the last shape trim, never atlas contents.
+    spare_sprites: Vec<Vec<GlyphSprite>>,
+    last_sprite_reuse: u64,
     /// Bumped whenever glyphs leave the atlas, which outdates every placement.
     glyph_generation: u64,
 }
@@ -403,16 +406,10 @@ impl TextGlyphCache {
             evicted_glyphs: 0,
             glyph_pressure_events: 0,
             placed: FastMap::default(),
+            spare_sprites: Vec::new(),
+            last_sprite_reuse: 0,
             glyph_generation: 0,
         }
-    }
-
-    pub fn begin_frame(&mut self) {
-        if self.shapes.len() > MAX_RETAINED_SHAPES || self.shape_glyphs > MAX_RETAINED_SHAPE_GLYPHS
-        {
-            self.trim_shapes(MAX_RETAINED_SHAPES * 3 / 4, MAX_RETAINED_SHAPE_GLYPHS * 3 / 4);
-        }
-        self.frame += 1;
     }
 
     pub fn atlas(&self) -> &GlyphAtlas {
@@ -767,6 +764,7 @@ impl TextGlyphCache {
             self.color_atlas.clear();
             self.color_uploads.clear();
             self.placed.clear();
+            self.spare_sprites = Vec::new();
             self.glyph_generation += 1;
             self.epoch += 1;
             self.font_generation = self.measurer.font_generation;
