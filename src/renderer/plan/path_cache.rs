@@ -19,6 +19,7 @@ use crate::core::geometry::{Bounds, Point};
 use crate::renderer::Reach;
 use crate::renderer::primitives::{PathVertex, path_reach};
 use crate::renderer::text::AtlasSlot;
+use smallvec::SmallVec;
 use std::sync::{Arc, Weak};
 
 /// Kept paths unused for this many frames are dropped.
@@ -119,7 +120,8 @@ pub(super) struct PathCache {
     pub kept: HashKeyed<Vec<KeptPath>>,
     /// Paths drawn once, by key, with their storage, which keeps its address
     /// from being reused, and the frame they were seen.
-    seen: HashKeyed<Vec<SeenPath>>,
+    /// The first entry fits inline. Only a hash collision needs a separate allocation.
+    seen: HashKeyed<SmallVec<[SeenPath; 1]>>,
     scratch: TileScratch,
     pub arena: PathArena,
 }
