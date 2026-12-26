@@ -1,3 +1,5 @@
+#![cfg(all(target_os = "macos", feature = "metal"))]
+
 //! Frames drawn through a `RetainedTarget`, which redraws only the damage, must
 //! be pixel for pixel the frames a full redraw draws.
 

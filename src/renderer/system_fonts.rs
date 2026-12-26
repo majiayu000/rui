@@ -437,6 +437,7 @@ unsafe extern "C" {
 }
 
 /// A read-only private mapping of a whole file.
+#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct MappedFile {
     ptr: *const u8,
@@ -444,7 +445,9 @@ pub(crate) struct MappedFile {
 }
 
 // SAFETY: the mapping is read-only and owned by this value alone.
+#[cfg(unix)]
 unsafe impl Send for MappedFile {}
+#[cfg(unix)]
 unsafe impl Sync for MappedFile {}
 
 #[cfg(unix)]
@@ -486,9 +489,7 @@ impl MappedFile {
             len,
         })
     }
-}
 
-impl MappedFile {
     pub(crate) fn as_slice(&self) -> &[u8] {
         // SAFETY: `ptr` maps `len` readable bytes until `drop`.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }

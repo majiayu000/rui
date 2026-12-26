@@ -1,4 +1,4 @@
-#![cfg(target_os = "macos")]
+#![cfg(all(target_os = "macos", feature = "metal"))]
 
 //! Captures for draw batching: quads, shadows, text and paths share one draw,
 //! images split only what they overlap, and clips hold inside a shared draw.

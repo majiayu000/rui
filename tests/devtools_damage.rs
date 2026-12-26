@@ -1,8 +1,7 @@
 //! The damage and replay visualizer: replayed subtrees filled, repainted ones
 //! outlined, the damage outlined, and nothing left behind on screen.
 
-use rui::renderer::metal::{MetalRenderer, RetainedTarget};
-use rui::renderer::{Primitive, RendererError, Scene};
+use rui::renderer::{Primitive, Scene};
 use rui::testing::mount;
 use rui::{AppContext, Bounds, Color, Div, Rgba, Size, div, text};
 use std::cell::Cell;
@@ -119,8 +118,12 @@ fn the_visualizer_tints_replayed_and_repainted_subtrees_and_the_damage() {
     assert!(tints(session.scene()).is_empty());
 }
 
+#[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn retained_frames_with_the_visualizer_match_full_redraws() {
+    use rui::renderer::RendererError;
+    use rui::renderer::metal::{MetalRenderer, RetainedTarget};
+
     let mut renderer = match MetalRenderer::new() {
         Ok(renderer) => renderer,
         Err(RendererError::BackendUnavailable(_)) => return,

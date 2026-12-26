@@ -1,4 +1,4 @@
-#![cfg(target_os = "macos")]
+#![cfg(all(target_os = "macos", feature = "metal"))]
 
 use rui::core::color::Rgba;
 use rui::core::geometry::{Bounds, Size};

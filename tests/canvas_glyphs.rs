@@ -1,4 +1,4 @@
-#![cfg(target_os = "macos")]
+#![cfg(all(target_os = "macos", feature = "metal"))]
 //! Glyphs resolved once and drawn by a canvas at pen positions of its choosing.
 
 use rui::core::color::{Color, Rgba};

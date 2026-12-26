@@ -177,6 +177,7 @@ pub(super) const KEPT_QUAD: u32 = 1 << 28;
 
 impl<T> FrameData<T> {
     /// Every quad of the frame in buffer order: its own, then the kept ones.
+    #[cfg(all(target_os = "macos", feature = "metal"))]
     pub(crate) fn quad_parts(&self) -> impl Iterator<Item = &[GpuQuad]> {
         std::iter::once(self.quads.as_slice()).chain(self.kept_quads.iter().map(|quads| &quads[..]))
     }
@@ -188,7 +189,7 @@ impl<T> FrameData<T> {
         self.arena
     }
 
-    /// How many quads [`Self::quad_parts`] holds.
+    /// Total number of quads in the frame, including kept quads.
     pub(crate) fn quad_count(&self) -> usize {
         self.quads.len() + self.kept_quad_count as usize
     }
@@ -308,7 +309,7 @@ impl<T: Clone> FramePlanner<T> {
     }
 
     /// How many paths are drawn from the atlas.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos", feature = "metal"))]
     pub(crate) fn placed_path_sprites(&self) -> usize {
         self.path_sprites.placed()
     }

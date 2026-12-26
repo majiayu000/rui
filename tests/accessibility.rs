@@ -4,10 +4,9 @@ use rui::advanced_ui::{
 };
 use rui::core::ElementId;
 use rui::core::accessibility::{
-    AccessibilityAction, AccessibilityAnnouncement, AccessibilityAnnouncementKind,
-    AccessibilityBridge, AccessibilityContext, AccessibilityError, AccessibilityNode,
-    AccessibilityRole, AccessibilityScrollPosition, AccessibilityTextRange, AccessibilityTree,
-    UnsupportedAccessibilityBridge,
+    AccessibilityAction, AccessibilityAnnouncementKind, AccessibilityBridge, AccessibilityContext,
+    AccessibilityError, AccessibilityNode, AccessibilityRole, AccessibilityScrollPosition,
+    AccessibilityTextRange, AccessibilityTree, UnsupportedAccessibilityBridge,
 };
 use rui::core::event::{KeyCode, KeyEvent, Modifiers, MouseButton, ScrollEvent};
 use rui::core::geometry::{Bounds, Point, Size};
@@ -767,6 +766,8 @@ fn accessibility_macos_bridge_maps_semantic_tree_to_native_snapshot() {
 #[cfg(all(target_os = "macos", feature = "metal"))]
 #[test]
 fn accessibility_macos_bridge_maps_announcements_and_fails_without_host() {
+    use rui::core::accessibility::AccessibilityAnnouncement;
+
     let id = ElementId::new();
     let announcement =
         AccessibilityAnnouncement::new(id, AccessibilityAnnouncementKind::FocusChanged, "Focused");

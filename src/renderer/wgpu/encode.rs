@@ -75,7 +75,7 @@ impl PathBuffer {
         self.idle_frames < PATH_BUFFER_IDLE_FRAMES
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos", feature = "metal"))]
     pub(super) fn size(&self) -> u64 {
         self.buffer.size()
     }

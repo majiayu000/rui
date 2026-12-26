@@ -13,7 +13,7 @@ use rui::core::geometry::{Bounds, Edges, Point, Size};
 use rui::core::presenter::Presenter;
 use rui::core::{ElementId, View, ViewContext};
 use rui::elements::element::{PointerEvent, PointerEventKind};
-use rui::elements::{Element, Image, ScrollView, div, scroll_view, text};
+use rui::elements::{Element, ScrollView, div, scroll_view, text};
 use rui::renderer::{Primitive, Scene};
 use rui::testing::{mount, mount_view};
 use std::cell::{Cell, RefCell};
@@ -610,6 +610,7 @@ fn scene_push_layer_intersects_nested_clips_and_missing_markdown_image_renders_g
     // Direct Image::from_file missing file must not fail frame capture on Metal
     #[cfg(all(target_os = "macos", feature = "metal"))]
     {
+        use rui::elements::Image;
         use rui::testing::{FrameCaptureBackend, MetalFrameCaptureBackend};
         if let Ok(mut backend) = MetalFrameCaptureBackend::new() {
             let session = mount(Size::new(120.0, 80.0), |_| {

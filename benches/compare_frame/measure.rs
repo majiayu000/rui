@@ -62,7 +62,7 @@ pub(super) fn measure(
     let mut redrawn = Vec::new();
     // One process-wide CPU/wall interval around steady sampling, not a timer
     // per frame. Serial mode includes its fence waits in this wall time.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let (wall_start, cpu_start) = (Instant::now(), process_counters::process_cpu_time());
     for turn in warmup..warmup + samples {
         gpu_time::set_frame(turn);
@@ -88,7 +88,7 @@ pub(super) fn measure(
             harness.redraw(turn, redraws)?;
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     let cpu = {
         let cpu_end = process_counters::process_cpu_time();
         let wall = wall_start.elapsed();
@@ -101,7 +101,7 @@ pub(super) fn measure(
             });
         format!(" process_cpu_percent={percent:.2}")
     };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let cpu = "";
     gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
     let memory = process_counters::memory_mb();

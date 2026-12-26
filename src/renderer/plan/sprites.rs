@@ -150,7 +150,7 @@ impl PathSprites {
     }
 
     /// How many paths have a slot.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos", feature = "metal"))]
     pub(crate) fn placed(&self) -> usize {
         self.entries
             .values()

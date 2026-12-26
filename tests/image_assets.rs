@@ -1,3 +1,5 @@
+#![cfg(all(target_os = "macos", feature = "metal"))]
+
 //! Images decoded off the UI thread draw like the same pixels given as data,
 //! and the renderer lets go of their textures once nothing shows them.
 

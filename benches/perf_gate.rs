@@ -304,7 +304,7 @@ fn pixel_checksum(scene: &Scene) -> Result<String, String> {
     Ok(format!("{hash:016x}"))
 }
 
-fn main() -> ExitCode {
+pub(crate) fn main() -> ExitCode {
     // The budgets are release instruction counts; `cargo test --all-targets` runs
     // this unoptimized, where they cannot hold.
     if cfg!(debug_assertions) {

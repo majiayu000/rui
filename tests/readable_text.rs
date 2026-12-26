@@ -5,7 +5,9 @@
 use rui::advanced_ui::button;
 use rui::core::accessibility::{AccessibilityNode, AccessibilityRole, AccessibilityTree};
 use rui::core::geometry::{Bounds, Size};
-use rui::elements::{div, markdown, span, styled_text, text};
+#[cfg(feature = "markdown")]
+use rui::elements::markdown;
+use rui::elements::{div, span, styled_text, text};
 use rui::testing::mount;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -70,16 +72,21 @@ fn a_button_does_not_repeat_its_own_text() {
 #[test]
 fn styled_text_and_markdown_are_read_as_their_characters() {
     let mut session = mount(VIEWPORT, |_| {
-        div()
+        let content = div()
             .flex_col()
-            .child(styled_text([span("Hello "), span("world").bold()]))
-            .child(markdown("# Title\n\nSome *emphasis* here."))
+            .child(styled_text([span("Hello "), span("world").bold()]));
+        #[cfg(feature = "markdown")]
+        let content = content.child(markdown("# Title\n\nSome *emphasis* here."));
+        content
     })
     .expect("mount");
     session.frame().expect("frame");
     let tree = session.accessibility_tree().expect("tree");
     let labels: Vec<String> = read(&tree).into_iter().map(|(label, _)| label).collect();
+    #[cfg(feature = "markdown")]
     assert_eq!(labels, ["Hello world", "Title", "Some emphasis here."]);
+    #[cfg(not(feature = "markdown"))]
+    assert_eq!(labels, ["Hello world"]);
 }
 
 #[test]
@@ -95,6 +102,7 @@ fn hidden_text_is_left_out() {
     assert!(read(&tree).is_empty());
 }
 
+#[cfg(feature = "markdown")]
 #[test]
 fn markdown_lists_read_their_numbers_but_not_their_bullets() {
     let mut session = mount(VIEWPORT, |_| {

@@ -365,32 +365,38 @@ fn shaping_reports_missing_glyph_and_required_fallback() {
 
 #[test]
 fn shaping_surfaces_font_fallback_when_primary_lacks_a_cluster() {
-    let mut cache = TextMeasureCache::new();
-    let families = cache
-        .fonts
-        .iter()
-        .map(|font| font.family.clone())
-        .collect::<Vec<_>>();
+    use crate::renderer::text_shaping::FontBytes;
 
-    let fallback_plan = families.into_iter().find_map(|family| {
-        let plan = shape(
-            &mut cache,
-            TextRequest::new("A界", 20.0, 400, Some(&family), 1.2),
-        );
-        plan.diagnostics()
-            .iter()
-            .any(|diagnostic| matches!(diagnostic, TextShapeDiagnostic::FallbackApplied { .. }))
-            .then_some(plan)
-    });
+    // The subset has 0 but neither 界 nor A. Only this cache sees it first.
+    let bytes = include_bytes!("../../../tests/fonts/JetBrainsMono-subset.ttf");
+    let primary = TextShapingFont::new("JetBrains Mono", 0, Arc::new(FontBytes::Static(bytes)))
+        .expect("fixture face");
+    let mut fonts = TextMeasureCache::new().fonts;
+    let (text, script) = if fonts.iter().any(|font| font.supports_cluster("界")) {
+        ("0界", TextScript::Cjk)
+    } else {
+        ("0A", TextScript::Latin)
+    };
+    Arc::make_mut(&mut fonts).insert(0, primary);
+    let mut cache = TextMeasureCache::with_fonts(fonts, false, false);
+    let plan = shape(&mut cache, request(text));
 
-    let plan = match fallback_plan {
-        Some(plan) => plan,
-        None => panic!("expected an installed primary font to need deterministic CJK fallback"),
+    assert_eq!(plan.clusters()[0].font_family, "JetBrains Mono");
+    let fallback = &plan.clusters()[1];
+    assert_eq!(fallback.script, script);
+    assert!(!fallback.font_family.is_empty());
+    assert_ne!(fallback.font_family, "JetBrains Mono");
+    let applied = TextShapeDiagnostic::FallbackApplied {
+        byte_start: 1,
+        byte_end: text.len(),
+        cluster: text[1..].into(),
+        requested_family: "JetBrains Mono".into(),
+        fallback_family: fallback.font_family.clone(),
     };
     assert!(
-        plan.clusters().iter().any(|cluster| {
-            cluster.script == TextScript::Cjk && !cluster.font_family.is_empty()
-        })
+        plan.diagnostics().contains(&applied),
+        "{:?}",
+        plan.diagnostics()
     );
 }
 
@@ -636,6 +642,7 @@ fn text_scrolled_out_and_back_is_shaped_once() {
 }
 
 /// Mixed Latin, CJK, Arabic, Hebrew, Korean and emoji.
+#[cfg(target_os = "macos")]
 const MIXED: &str = "Text 中文かな 한국어 مرحبا بالعالم שלום 👋🏽 🧑‍💻 ❤️ done";
 
 #[cfg(target_os = "macos")]
