@@ -1,6 +1,6 @@
-//! A stroked path as polygon edges: a rectangle per segment and a miter join
-//! at each vertex between two segments, all wound the same way, so where they
-//! overlap the nonzero coverage counts the stroke once.
+//! A stroked path as polygon edges. Each segment is a rectangle, with a
+//! miter or bevel filling the wedge on the outside of each turn. All are
+//! wound the same way, so where they overlap the stroke is covered once.
 
 /// Miters longer than this many stroke widths are cut to bevels, as SVG's
 /// default `stroke-miterlimit` cuts them.
@@ -17,37 +17,41 @@ pub(super) fn stroke_edges(
     let Some(mut from) = points.next() else {
         return;
     };
-    // The previous segment's end and direction.
-    let mut previous: Option<([f32; 2], [f32; 2])> = None;
+    let mut previous = None;
     for to in points {
         let ([x0, y0], [x1, y1]) = (from, to);
         let length = ((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)).sqrt();
         if length <= f32::EPSILON {
             continue;
         }
-        from = to;
         let direction = [(x1 - x0) / length, (y1 - y0) / length];
-        if let Some((corner, before)) = previous {
-            push_join(corner, before, direction, half_width, edges);
+        let [nx, ny] = normal(direction, half_width);
+        if let Some(before) = previous {
+            push_join(from, before, direction, half_width, edges);
+        } else {
+            push_edge([x0 - nx, y0 - ny], [x0 + nx, y0 + ny], edges);
         }
-        // The segment's rectangle: the normal turns with the segment, so every
-        // rectangle is wound the same way, negatively.
-        let (nx, ny) = (-direction[1] * half_width, direction[0] * half_width);
-        push_polygon(
-            &[
-                [x0 + nx, y0 + ny],
-                [x1 + nx, y1 + ny],
-                [x1 - nx, y1 - ny],
-                [x0 - nx, y0 - ny],
-            ],
-            edges,
-        );
-        previous = Some(([x1, y1], direction));
+        // The two long sides of the rectangle, wound negatively. Its end
+        // cap depends on the next segment, if any.
+        push_edge([x0 + nx, y0 + ny], [x1 + nx, y1 + ny], edges);
+        push_edge([x1 - nx, y1 - ny], [x0 - nx, y0 - ny], edges);
+        previous = Some(direction);
+        from = to;
+    }
+    if let Some(direction) = previous {
+        let [x, y] = from;
+        let [nx, ny] = normal(direction, half_width);
+        push_edge([x + nx, y + ny], [x - nx, y - ny], edges);
     }
 }
 
-/// The wedge the two rectangles meeting at `corner` leave open on the outside
-/// of the turn: a miter, or a bevel past [`MITER_LIMIT`].
+fn normal([dx, dy]: [f32; 2], half_width: f32) -> [f32; 2] {
+    [-dy * half_width, dx * half_width]
+}
+
+/// Each side of the wedge from the corner to an outer vertex runs along
+/// half a rectangle cap in the opposite direction. Those two halves cancel
+/// exactly. Keep the inner halves, including their overlap on sharp turns.
 fn push_join(
     corner: [f32; 2],
     before: [f32; 2],
@@ -55,46 +59,45 @@ fn push_join(
     half_width: f32,
     edges: &mut Vec<[f32; 4]>,
 ) {
+    let [x, y] = corner;
+    let [ax, ay] = normal(before, half_width);
+    let [bx, by] = normal(after, half_width);
+    let (a0, a1) = ([x + ax, y + ay], [x - ax, y - ay]);
+    let (b0, b1) = ([x + bx, y + by], [x - bx, y - by]);
     let turn = before[0] * after[1] - before[1] * after[0];
     if turn.abs() < 1e-6 {
-        // Straight on leaves no gap; a full reversal has no outside.
+        // No wedge on a straight line or reversal: keep both caps.
+        push_edge(a0, a1, edges);
+        push_edge(b1, b0, edges);
         return;
     }
-    // The outer side is away from the turn.
-    let side = if turn > 0.0 { -half_width } else { half_width };
-    let n0 = [-before[1] * side, before[0] * side];
-    let n1 = [-after[1] * side, after[0] * side];
-    let o0 = [corner[0] + n0[0], corner[1] + n0[1]];
-    let o1 = [corner[0] + n1[0], corner[1] + n1[1]];
+    let (outer_start, outer_end, side) = if turn > 0.0 {
+        push_edge(a0, corner, edges);
+        push_edge(corner, b0, edges);
+        (b1, a1, -1.0)
+    } else {
+        push_edge(corner, a1, edges);
+        push_edge(b1, corner, edges);
+        (a0, b0, 1.0)
+    };
     // The miter is 1 / sin(half the angle between the segments) widths long.
     let cos_angle = -(before[0] * after[0] + before[1] * after[1]);
     let sin_half = ((1.0 - cos_angle) * 0.5).max(0.0).sqrt();
-    let bisector = [n0[0] + n1[0], n0[1] + n1[1]];
+    let bisector = [(ax + bx) * side, (ay + by) * side];
     let bisector_length = (bisector[0] * bisector[0] + bisector[1] * bisector[1]).sqrt();
     if sin_half > 1e-6 && 1.0 / sin_half <= MITER_LIMIT && bisector_length > 0.0 {
         let reach = half_width / (bisector_length * sin_half);
-        let tip = [
-            corner[0] + bisector[0] * reach,
-            corner[1] + bisector[1] * reach,
-        ];
-        push_polygon(&[corner, o0, tip, o1], edges);
+        let tip = [x + bisector[0] * reach, y + bisector[1] * reach];
+        push_edge(outer_start, tip, edges);
+        push_edge(tip, outer_end, edges);
     } else {
-        push_polygon(&[corner, o0, o1], edges);
+        push_edge(outer_start, outer_end, edges);
     }
 }
 
-/// Appends the closed polygon's edges, wound negatively like the rectangles.
-/// The polygon is convex, so its first three points tell its winding.
-fn push_polygon(points: &[[f32; 2]], edges: &mut Vec<[f32; 4]>) {
-    let ([ax, ay], [bx, by], [cx, cy]) = (points[0], points[1], points[2]);
-    let reversed = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) > 0.0;
-    let count = points.len();
-    for index in 0..count {
-        let (a, b) = (points[index], points[(index + 1) % count]);
-        let (a, b) = if reversed { (b, a) } else { (a, b) };
-        if a != b {
-            edges.push([a[0], a[1], b[0], b[1]]);
-        }
+fn push_edge(a: [f32; 2], b: [f32; 2], edges: &mut Vec<[f32; 4]>) {
+    if a != b {
+        edges.push([a[0], a[1], b[0], b[1]]);
     }
 }
 
@@ -138,5 +141,23 @@ mod tests {
         // Past both segments' ends, between them: only the bevel covers it.
         assert_ne!(winding(&edges, [20.05, 0.3]), 0);
         assert_eq!(winding(&edges, [23.0, 0.0]), 0, "no miter spike");
+    }
+
+    #[test]
+    fn both_turn_directions_bevel_only_past_the_miter_limit() {
+        // The miter length reaches four half-widths at dot = -7/8.
+        let [x, y] = [20.375, 40.625];
+        for sign in [-1.0, 1.0] {
+            for (dot, miter) in [(-0.8749_f32, true), (-0.8751_f32, false)] {
+                let dy = (1.0 - dot * dot).sqrt() * sign;
+                let points = [[x - 10.0, y], [x, y], [x + 10.0 * dot, y + 10.0 * dy]];
+                let mut edges = Vec::new();
+                stroke_edges(points, 1.0, &mut edges);
+                let inside = winding(&edges, [x - 8.0, y]);
+                let tip = winding(&edges, [x + 2.5, y - sign * 0.625]);
+                assert_ne!(inside, 0);
+                assert_eq!(tip, if miter { inside } else { 0 }, "{points:?}");
+            }
+        }
     }
 }
