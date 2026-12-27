@@ -347,6 +347,44 @@ fn tiles_cut_by_the_visible_area_keep_what_is_inside() {
     }
 }
 
+/// The shader adds signed edge areas in list order. A new band's edges
+/// follow the ones from above, even when all enter and leave the same column.
+#[test]
+fn one_column_keeps_the_order_of_starting_and_continuing_edges() {
+    let path = geometry(
+        &[
+            (3.25, 0.0),
+            (4.5, 95.5),
+            (8.5, 17.25),
+            (12.5, 67.5),
+            (12.0, 0.0),
+        ],
+        None,
+    );
+    let mut scratch = TileScratch::default();
+    let mut check = |clip_top: f32, band: f32, indices: &[usize]| {
+        let (tiles, edges) = tiled_with(&path, [0.0, clip_top, 16.0, 96.0], &mut scratch);
+        let tile = tiles.iter().find(|tile| tile.top == band).unwrap();
+        let [first, count] = tile.edges;
+        let expected: Vec<_> = indices.iter().map(|&i| path.edges[i]).collect();
+        assert_eq!(&edges[first as usize..(first + count) as usize], expected);
+    };
+    check(0.0, 0.0, &[0, 3]);
+    check(0.0, 16.0, &[0, 3, 1, 2]);
+    check(0.0, 80.0, &[0, 1]);
+    // When clipped, all four start in the first visible band.
+    check(17.5, 16.0, &[0, 1, 2, 3]);
+}
+
+#[test]
+fn a_vertical_edge_rounding_to_a_column_boundary_only_leaves() {
+    let x = f32::from_bits(1);
+    let path = geometry(&[(x, 1.0), (x, 14.0), (106.5, 14.0), (106.5, 1.0)], None);
+    let (tiles, edges) = tiled(&path, [-16.0, 0.0, 112.0, 16.0]);
+    assert_eq!(edges, [path.edges[2]]);
+    assert_eq!(tile_coverage(&tiles, &edges, [0.5, 8.5]), 1.0);
+}
+
 /// Tiling leaves nothing behind in its scratch: any path after any other, cut
 /// on any side, gets the tiles it gets alone, and they cover what it covers.
 #[test]
