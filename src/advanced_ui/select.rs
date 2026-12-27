@@ -49,6 +49,7 @@ pub struct Select {
     menu: Option<Menu>,
     picked: Rc<RefCell<Option<String>>>,
     slot: OverlaySlot,
+    replaced_item_ids: Vec<ElementId>,
     type_ahead: String,
     typed_at: Option<Instant>,
 }
@@ -79,6 +80,7 @@ impl Select {
             menu: None,
             picked: Rc::default(),
             slot: OverlaySlot::default(),
+            replaced_item_ids: Vec::new(),
             type_ahead: String::new(),
             typed_at: None,
         }
@@ -156,12 +158,13 @@ impl Select {
         let same = self.id.is_explicit() == previous.id.is_explicit()
             && (!self.id.is_explicit() || self.id == previous.id);
         if same && self.state.can_activate() && previous.selected == self.selected {
-            if previous.menu.is_some()
+            if let Some(menu) = &previous.menu
                 && (self.items != previous.items || self.label != previous.label)
             {
                 // Rows are indexed. Keep the popup open, but never transfer a
                 // press, highlight or type-ahead prefix to a different list.
                 // The next unkeyed select adopts its stable ID at layout.
+                self.replaced_item_ids = menu.replaced_item_ids(&self.items);
                 self.menu = Some(self.build_menu(previous.id.get()));
                 return;
             }
@@ -405,6 +408,11 @@ impl Element for Select {
         let mut trigger = taffy::Style::default();
         trigger.size.width = Dimension::Length(self.trigger_width(cx));
         trigger.size.height = Dimension::Length(self.theme.control_height(self.size));
+        // Row IDs follow positions. Do not transfer focus to a replacement command.
+        let replaced = std::mem::take(&mut self.replaced_item_ids);
+        if cx.focused.is_some_and(|id| replaced.contains(&id)) {
+            cx.focused = Some(self.id.get());
+        }
         match self.menu.as_mut() {
             Some(menu) => self.slot.layout_with(cx, |cx| menu.layout(cx)),
             None => self.slot.clear(),

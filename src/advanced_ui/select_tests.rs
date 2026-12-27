@@ -251,3 +251,39 @@ fn advanced_ui_select_keyboard_follows_the_focused_menu_item() {
         assert_eq!(*changes.borrow(), expected.as_slice(), "{keys:?}");
     }
 }
+
+#[test]
+fn select_does_not_activate_a_replacement_at_the_focused_row() {
+    use crate::testing::mount;
+    use std::cell::Cell;
+
+    for code in [KeyCode::Space, KeyCode::Enter] {
+        let id = ElementId::new();
+        let (changes, handler) = changes();
+        let replace = Cell::new(false);
+        let mut session = mount(Size::new(320.0, 280.0), |_| {
+            let second = if replace.get() { FRUIT[3] } else { FRUIT[1] };
+            Select::new("Fruit", [FRUIT[0], second], "apple")
+                .id(id)
+                .on_change(handler.clone())
+        })
+        .expect("mount select");
+        session.request_focus(Some(id));
+        assert!(session.dispatch_key_event(&key(KeyCode::Enter, None)));
+        session.frame().unwrap();
+        let tree = session.accessibility_tree().unwrap();
+        let list = &tree.find(id).unwrap().a11y_children()[0];
+        session.request_focus(Some(list.a11y_children()[1].a11y_id()));
+
+        replace.set(true);
+        session.app_context_mut().request_rebuild();
+        session.frame().unwrap();
+        assert!(session.dispatch_key_event(&key(code, None)));
+        assert!(changes.borrow().is_empty(), "{code:?}");
+        assert_eq!(session.focused_element(), Some(id));
+
+        assert!(session.dispatch_key_event(&key(KeyCode::End, None)));
+        assert!(session.dispatch_key_event(&key(code, None)));
+        assert_eq!(*changes.borrow(), ["cherry"]);
+    }
+}

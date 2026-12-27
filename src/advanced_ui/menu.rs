@@ -246,6 +246,15 @@ impl Menu {
         self.indexed_state.update_hover(index, cx, self.state);
     }
 
+    pub(super) fn replaced_item_ids(&self, items: &[MenuItem]) -> Vec<ElementId> {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| items.get(*index) != Some(*item))
+            .map(|(index, _)| self.item_ids[index])
+            .collect()
+    }
+
     pub(super) fn focused_item_index(&self, cx: &EventContext) -> Option<usize> {
         let focused = cx.focused_id()?;
         self.item_ids.iter().position(|id| *id == focused)
