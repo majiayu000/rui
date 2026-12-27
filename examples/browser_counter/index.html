@@ -19,8 +19,6 @@
 <p id="font-note" role="status" hidden>The canvas font can’t display this name. Showing “Count” instead.</p>
 <p role="alert" hidden></p>
 <script type="module">
-  import init, { CounterCanvas } from "./rui_browser_counter.js";
-
   const canvas = document.querySelector("canvas");
   const result = document.querySelector("output");
   const name = document.querySelector("input");
@@ -47,6 +45,10 @@
 
   async function start() {
     if (!navigator.gpu) throw new Error("WebGPU is unavailable in this browser.");
+    // A failed static import would prevent even the error handler from running.
+    const { default: init, CounterCanvas } = await import("./rui_browser_counter.js").catch((cause) => {
+      throw new Error("Unable to load the counter module. Reload the page to try again.", { cause });
+    });
     await init();
     const response = await fetch("./JetBrainsMono-Regular.ttf");
     if (!response.ok) throw new Error("Unable to load the counter font.");

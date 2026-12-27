@@ -50,7 +50,9 @@ localhost example address. With Node.js 22 or later, run:
 node examples/browser_counter/smoke.mjs "http://127.0.0.1:DEBUG_PORT" "$site/evidence"
 ```
 
-The harness uses actual browser pointer and key events. It checks keyboard-only
+After the first frame the harness blocks the counter module on reload,
+checks the accessible error message, then restores the module and reloads
+again. It uses actual browser pointer and key events to check keyboard-only
 activation, outside release, lost pointer capture, touch cancellation, and
 continued input after a 2x backing-buffer resize. To test retry scheduling
 it skips one presentation at the Rust-to-JavaScript boundary before resuming
