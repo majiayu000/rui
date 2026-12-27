@@ -84,15 +84,15 @@ styling should come from the theme contract.
 
 ### App
 
-Application entry point and lifecycle management.
+For a complete program and the dependency for your platform, see the
+[desktop quick start](../README.md#build-your-own-desktop-app).
 
 ```rust
 use rui::prelude::*;
 
-// Create and run application
-App::new().run(|cx: &mut AppContext| {
-    div().child(text("Hello"))
-});
+fn main() {
+    App::new().run(|_| div().bg(Color::WHITE).child(text("Hello").color(Color::BLACK)));
+}
 ```
 
 #### Methods
@@ -100,7 +100,8 @@ App::new().run(|cx: &mut AppContext| {
 | Method | Description |
 |--------|-------------|
 | `new()` | Create new application instance |
-| `run(callback)` | Start the application with a root view builder |
+| `run(callback)` | Build the root element with a closure that receives `&mut AppContext` |
+| `run_view(view)` | Keep state in a `View` across renders, as in the [counter](getting-started.md#build-your-own-view) |
 
 #### Clipboard
 
@@ -497,8 +498,9 @@ markdown(reply)
     .on_link(|url| println!("open {url}"))
 ```
 
-Each source is parsed once and kept by source; a source that extends a kept
-one, as a streamed reply does, is parsed again only from its last block.
+RUI caches parsed Markdown by source. Appending text can reparse several
+trailing blocks, including a preceding list. Link reference definitions in
+the cached source or the appended text trigger a full parse.
 
 Quotes and lists nest 16 deep. One nested deeper is drawn as part of the one
 at that depth, with its text, so a source from elsewhere cannot nest elements

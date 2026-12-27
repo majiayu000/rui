@@ -32,83 +32,67 @@ RUI is an early-stage, pre-1.0 framework. APIs, component behavior, and renderer
 
 ### Build your own desktop app
 
-Start with a Rust binary project:
+With a current Rust toolchain and a desktop session, create a binary project.
 
 ```bash
 cargo new rui-hello
 cd rui-hello
 ```
 
-On macOS, add the `ruikit` package to `Cargo.toml`:
+Run the command for your platform. Cargo adds the package to the existing
+`[dependencies]` section of `Cargo.toml`. Install `ruikit` and import it as
+`rui`. The `rui` package on crates.io belongs to another project.
 
-```toml
-[dependencies]
-ruikit = "0.3.0-rc.2"
+| Platform | Command |
+| --- | --- |
+| macOS (Metal) | `cargo add ruikit@0.3.0-rc.2` |
+| Linux or Windows (experimental) | `cargo add ruikit@0.3.0-rc.2 --features winit` |
+
+Replace `src/main.rs` with this program.
+
+```rust
+use rui::prelude::*;
+
+fn main() {
+    App::new().run(|_| {
+        div()
+            .w_full()
+            .h_full()
+            .bg(Color::hex(0x1a1a2e))
+            .items_center()
+            .justify_center()
+            .child(text("Hello, RUI!").size(32.0).color(Color::WHITE))
+    });
+}
 ```
 
-On Linux or Windows, add the experimental `winit` runner. You can keep the
-default Markdown support.
-
-```toml
-[dependencies]
-ruikit = { version = "0.3.0-rc.2", features = ["winit"] }
-```
+In `rui-hello`, run `cargo run` and resize the window. The dark background
+should fill it and “Hello, RUI!” should stay centered. To add a button and update
+the label, try the [standalone counter](docs/getting-started.md#build-your-own-view).
 
 The Linux runner needs a graphical session and a Vulkan driver. On Debian or
 Ubuntu, `fonts-dejavu-core` supplies the default text and Markdown code fonts.
 The X11 runner also uses the `libxkbcommon-x11-0`, `libxcursor1`, `libxrandr2`
 and `libxi6` packages. On Windows, use a driver with DX12 or Vulkan support.
 
-The package is called `ruikit` because the `rui` name on crates.io belongs to
-another project; your code still writes `use rui::prelude::*`. To follow `main`
-with the macOS defaults, use `ruikit = { git = "https://github.com/majiayu000/rui" }`.
-
-Use the same `src/main.rs` on all three platforms:
-
-```rust
-use rui::prelude::*;
-
-fn main() {
-    App::new().run(|_cx| {
-        div()
-            .w(400.0)
-            .h(300.0)
-            .bg(Color::hex(0x1a1a2e))
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .child(
-                text("Hello, RUI!")
-                    .size(32.0)
-                    .bold()
-                    .color(Color::WHITE)
-            )
-    });
-}
-```
-
-Run your application from the `rui-hello` directory:
-
-```bash
-cargo run
-```
-
 ### Try the repository examples
 
-The example targets belong to the RUI repository, so clone it first:
+To try the examples from `main`, clone the repository and run a target from its root.
 
 ```bash
 git clone https://github.com/majiayu000/rui.git
 cd rui
-cargo run --example hello_world
 ```
+
+On macOS, run `cargo run --example hello_world`. On Linux or Windows, run
+`cargo run --example hello_world --features winit`.
 
 Continue with the [examples guide](docs/EXAMPLES.md) for component demos and the [API reference](docs/API.md) for builders.
 
 ### First-run questions
 
 - **`no example target named hello_world`?** Run the example command inside the cloned RUI repository. In your own project, use `cargo run` for `src/main.rs`.
-- **How do I try a repository example with winit?** Run `cargo run --example hello_world --no-default-features --features winit` from the RUI checkout. This opens a window through wgpu. CI on Linux provides a virtual display and compares the output using [the X11 window test](scripts/linux_window_pixels.sh). The [X11](scripts/linux_atspi_tree.sh), [Wayland](scripts/wayland_atspi_tree.sh), and [Windows](scripts/windows_uia_tree.ps1) accessibility tests drive native controls through the OS.
+- **How do I try winit on macOS?** Run `cargo run --example hello_world --no-default-features --features winit` from the RUI checkout. This opens a window through wgpu. CI on Linux provides a virtual display and compares the output using [the X11 window test](scripts/linux_window_pixels.sh). The [X11](scripts/linux_atspi_tree.sh), [Wayland](scripts/wayland_atspi_tree.sh), and [Windows](scripts/windows_uia_tree.ps1) accessibility tests drive native controls through the OS.
 - **Can I test state without a display?** The [state and events guide](docs/getting-started.md#check-the-update-path) shows how to exercise callbacks and accessibility output in a headless test. Running `App::run` or `App::run_view` requires a window backend and a display session.
 - **Does a successful compile prove the UI works?** It checks types and dependencies. Inspect the actual window and interactions separately; [status and limitations](#status-and-limitations) explains the current scope.
 
@@ -148,7 +132,7 @@ fn main() {
 
 ### Counter with Buttons
 
-Run the stateful [counter example](examples/counter.rs):
+Run the stateful [counter example](examples/counter.rs) from the RUI checkout. On Linux or Windows, append `--features winit`.
 
 ```bash
 cargo run --example counter
@@ -322,11 +306,12 @@ Color::hsla(180.0, 0.5, 0.5, 0.8)
 ## Release Status
 
 - Check [`ruikit` on crates.io](https://crates.io/crates/ruikit) for published versions. The default branch can include changes that have not shipped yet.
+- To track `main` on macOS, use `ruikit = { git = "https://github.com/majiayu000/rui" }` in place of the versioned dependency.
 - See [CHANGELOG.md](CHANGELOG.md) for what each release changes.
 
 ## Running Examples
 
-Build the project with `cargo build`, then run examples with `cargo run --example <name>` from the repository root on macOS.
+Run these commands from the repository root on macOS. On Linux or Windows, append `--features winit` to each command.
 
 ```bash
 # Hello World - Basic layout
