@@ -246,6 +246,11 @@ impl Menu {
         self.indexed_state.update_hover(index, cx, self.state);
     }
 
+    pub(super) fn focused_item_index(&self, cx: &EventContext) -> Option<usize> {
+        let focused = cx.focused_id()?;
+        self.item_ids.iter().position(|id| *id == focused)
+    }
+
     pub(crate) fn next_enabled_index(
         &self,
         from: Option<usize>,
@@ -535,9 +540,7 @@ impl Element for Menu {
             return ActionOutcome::Ignored;
         }
         if matches!(action, ActionId::Standard(StandardAction::Activate))
-            && let Some(index) = cx
-                .focused_id()
-                .and_then(|focused| self.item_ids.iter().position(|id| *id == focused))
+            && let Some(index) = self.focused_item_index(cx)
         {
             return if self.activate_index(index, cx) {
                 ActionOutcome::handled("advanced_ui.menu")

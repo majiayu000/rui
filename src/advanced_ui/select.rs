@@ -226,15 +226,34 @@ impl Select {
         true
     }
 
-    fn move_highlight(&mut self, direction: MenuDirection, cx: &EventContext) {
-        let Some(menu) = self.menu.as_mut() else {
-            return self.open(Some(self.selected_index()), cx);
-        };
-        let next = menu.next_enabled_index(menu.hovered_index(), direction);
-        menu.highlight(next, cx);
+    /// Assistive technology can focus an item other than the highlighted one.
+    fn current_index(&self, cx: &EventContext) -> Option<usize> {
+        let menu = self.menu.as_ref()?;
+        if !cx.is_focused(Some(self.id.get()))
+            && let Some(index) = menu.focused_item_index(cx)
+        {
+            return Some(index);
+        }
+        menu.hovered_index()
     }
 
-    fn highlight_end(&mut self, last: bool, cx: &EventContext) {
+    /// Once the keyboard moves, Enter should pick the new highlight.
+    fn highlight(&mut self, index: Option<usize>, cx: &mut EventContext) {
+        if let Some(menu) = self.menu.as_mut() {
+            menu.highlight(index, cx);
+            cx.request_focus(Some(self.id.get()));
+        }
+    }
+
+    fn move_highlight(&mut self, direction: MenuDirection, cx: &mut EventContext) {
+        let Some(menu) = self.menu.as_ref() else {
+            return self.open(Some(self.selected_index()), cx);
+        };
+        let next = menu.next_enabled_index(self.current_index(cx), direction);
+        self.highlight(next, cx);
+    }
+
+    fn highlight_end(&mut self, last: bool, cx: &mut EventContext) {
         let direction = if last {
             MenuDirection::Backward
         } else {
@@ -243,25 +262,28 @@ impl Select {
         if self.menu.is_none() {
             self.open(None, cx);
         }
-        if let Some(menu) = self.menu.as_mut() {
+        if let Some(menu) = self.menu.as_ref() {
             let index = menu.next_enabled_index(None, direction);
-            menu.highlight(index, cx);
+            self.highlight(index, cx);
         }
     }
 
     /// Enter and Space: open the list, or choose its highlighted item.
     fn activate(&mut self, cx: &mut EventContext) -> bool {
+        let index = self.current_index(cx);
         let Some(menu) = self.menu.as_mut() else {
             self.open(Some(self.selected_index()), cx);
             return self.menu.is_some();
         };
-        match menu.hovered_index() {
-            Some(index) => {
-                menu.activate_index(index, cx);
-                self.commit_picked(cx);
+        if let Some(index) = index {
+            if !menu.activate_index(index, cx) {
+                // The trigger still consumes Enter when its current value is disabled.
+                return cx.is_focused(Some(self.id.get()));
             }
-            None => self.close(cx),
+            return self.commit_picked(cx);
         }
+        self.close(cx);
+        cx.request_focus(Some(self.id.get()));
         true
     }
 
@@ -271,7 +293,7 @@ impl Select {
             .is_some_and(|at| at.elapsed() <= TYPE_AHEAD_TIMEOUT)
     }
 
-    fn type_ahead(&mut self, ch: char, cx: &EventContext) -> bool {
+    fn type_ahead(&mut self, ch: char, cx: &mut EventContext) -> bool {
         if !self.typing() {
             self.type_ahead.clear();
         }
@@ -280,9 +302,7 @@ impl Select {
         if self.menu.is_none() {
             self.open(Some(self.selected_index()), cx);
         }
-        let Some(menu) = self.menu.as_mut() else {
-            return false;
-        };
+        let current = self.current_index(cx);
         let len = self.items.len();
         let find_prefix = |prefix: &str, start: usize| {
             (0..len)
@@ -298,7 +318,7 @@ impl Select {
         let all_same_char = single_char_count > 1
             && first_char.is_some_and(|first| self.type_ahead.chars().all(|c| c == first));
 
-        let start = menu.hovered_index().map_or(0, |index| {
+        let start = current.map_or(0, |index| {
             if single_char_count == 1 {
                 index + 1
             } else {
@@ -309,14 +329,14 @@ impl Select {
             if all_same_char {
                 let single: String = ch.to_lowercase().collect();
                 self.type_ahead = single;
-                let cycle_start = menu.hovered_index().map_or(0, |index| index + 1);
+                let cycle_start = current.map_or(0, |index| index + 1);
                 find_prefix(&self.type_ahead, cycle_start)
             } else {
                 None
             }
         });
         if found.is_some() {
-            menu.highlight(found, cx);
+            self.highlight(found, cx);
         }
         true
     }
@@ -595,18 +615,6 @@ impl Element for Select {
         if !self.state.can_activate() || !self.has_focus(cx) {
             return ActionOutcome::Ignored;
         }
-        // Assistive technology activates a list item directly.
-        if !cx.is_focused(Some(self.id.get())) {
-            let handled = self
-                .menu
-                .as_mut()
-                .is_some_and(|menu| menu.handle_action(cx, action).is_handled());
-            return if handled && self.commit_picked(cx) {
-                ActionOutcome::handled("advanced_ui.select")
-            } else {
-                ActionOutcome::Ignored
-            };
-        }
         match action {
             ActionId::Standard(StandardAction::MoveDown) => {
                 self.move_highlight(MenuDirection::Forward, cx)
@@ -615,9 +623,14 @@ impl Element for Select {
                 self.move_highlight(MenuDirection::Backward, cx)
             }
             ActionId::Standard(StandardAction::Activate) => {
-                self.activate(cx);
+                if !self.activate(cx) {
+                    return ActionOutcome::Ignored;
+                }
             }
-            ActionId::Standard(StandardAction::Cancel) if self.menu.is_some() => self.close(cx),
+            ActionId::Standard(StandardAction::Cancel) if self.menu.is_some() => {
+                self.close(cx);
+                cx.request_focus(Some(self.id.get()));
+            }
             _ => return ActionOutcome::Ignored,
         }
         ActionOutcome::handled("advanced_ui.select")

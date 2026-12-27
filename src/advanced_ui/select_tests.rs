@@ -14,7 +14,7 @@ fn key(key: KeyCode, ch: Option<char>) -> KeyEvent {
     event
 }
 
-fn changes() -> (Rc<RefCell<Vec<String>>>, impl Fn(&str) + 'static) {
+fn changes() -> (Rc<RefCell<Vec<String>>>, impl Fn(&str) + Clone + 'static) {
     let changes = Rc::new(RefCell::new(Vec::new()));
     let sink = Rc::clone(&changes);
     (changes, move |value: &str| {
@@ -183,4 +183,71 @@ fn advanced_ui_select_skips_disabled_items() {
     assert!(select.handle_action(&mut cx, &down).is_handled());
     assert!(select.handle_action(&mut cx, &down).is_handled());
     assert_eq!(select.highlighted_index(), Some(2));
+
+    // Direct focus on a disabled item must not activate the old highlight.
+    let open = select
+        .accessibility(&AccessibilityContext::default())
+        .expect("select tree")
+        .expect("open select");
+    let disabled = open.a11y_children()[0].a11y_children()[1].a11y_id();
+    cx.request_focus(Some(disabled));
+    let enter = ActionId::Standard(StandardAction::Activate);
+    assert!(!select.handle_action(&mut cx, &enter).is_handled());
+    assert!(!select.handle_key_event(&mut cx, &key(KeyCode::Space, None)));
+    assert!(select.is_open());
+    assert_eq!(select.selected_value(), "a");
+}
+
+#[test]
+fn advanced_ui_select_keyboard_follows_the_focused_menu_item() {
+    use crate::testing::mount;
+
+    for (keys, expected) in [
+        (&[KeyCode::Escape][..], None),
+        (&[KeyCode::ArrowDown, KeyCode::Enter], Some("cherry")),
+        (&[KeyCode::ArrowUp, KeyCode::Enter], None),
+        (&[KeyCode::End, KeyCode::Enter], Some("cherry")),
+        (&[KeyCode::C, KeyCode::Enter], Some("cherry")),
+        (&[KeyCode::Space], Some("banana")),
+        (&[KeyCode::Enter], Some("banana")),
+    ] {
+        let id = ElementId::new();
+        let (changes, handler) = changes();
+        let mut session = mount(Size::new(320.0, 280.0), |_| {
+            Select::new(
+                "Fruit",
+                FRUIT.map(|(value, label)| {
+                    MenuItem::new(value, label).disabled(value == "blueberry")
+                }),
+                "apple",
+            )
+            .id(id)
+            .on_change(handler.clone())
+        })
+        .expect("mount select");
+        assert!(session.dispatch_key_event(&key(KeyCode::Tab, None)));
+        assert!(session.dispatch_key_event(&key(KeyCode::Enter, None)));
+        session.frame().expect("layout open menu");
+        let tree = session.accessibility_tree().expect("open select");
+        let list = &tree.find(id).expect("select").a11y_children()[0];
+        let banana = list.a11y_children()[1].a11y_id();
+        session.request_focus(Some(banana));
+        assert_eq!(session.focused_element(), Some(banana));
+        for &code in keys {
+            let ch = (code == KeyCode::C).then_some('c');
+            assert!(session.dispatch_key_event(&key(code, ch)), "{keys:?}");
+        }
+        let tree = session.accessibility_tree().expect("after key");
+        let node = tree.find(id).expect("select");
+        assert_eq!(node.a11y_expanded(), Some(false), "{keys:?}");
+        assert_eq!(session.focused_element(), Some(id), "{keys:?}");
+        let selected = expected.unwrap_or("apple");
+        let label = FRUIT
+            .iter()
+            .find(|(value, _)| *value == selected)
+            .unwrap()
+            .1;
+        assert_eq!(node.a11y_value(), Some(label), "{keys:?}");
+        assert_eq!(*changes.borrow(), expected.as_slice(), "{keys:?}");
+    }
 }
