@@ -545,6 +545,39 @@ fn solid_runs_stop_at_column_boundaries_with_only_leaving_edges() {
 }
 
 #[test]
+fn a_column_can_finish_a_long_edge_a_local_edge_and_a_boundary_together() {
+    // The diagonal enters from the right. It and the short vertical edge
+    // are listed in [80, 96); the edge at 80 only changes the backdrop.
+    let path = geometry(
+        &[
+            (0.0, 0.0),
+            (126.0, 0.0),
+            (84.0, 4.25),
+            (84.0, 9.75),
+            (80.0, 9.75),
+            (80.0, 16.0),
+            (0.0, 16.0),
+        ],
+        None,
+    );
+    let (tiles, edges) = tiled(&path, [0.0, 0.0, 112.0, 16.0]);
+    let column = tiles.iter().find(|t| t.bounds[0] == 80.0).unwrap();
+    assert_eq!(column.edges[1], 2);
+    assert_eq!(column.backdrop, [0.0; TILE]);
+    let inside = tiles.last().unwrap();
+    assert_eq!(inside.bounds, [0.0, 0.0, 80.0, 16.0]);
+    assert_eq!(inside.backdrop, [1.0; TILE]);
+    for y in 0..16 {
+        for x in 0..112 {
+            let point = [x as f32 + 0.5, y as f32 + 0.5];
+            let actual = tile_coverage(&tiles, &edges, point);
+            let expected = coverage(&path.edges, point);
+            assert!((actual - expected).abs() < 1e-3, "{point:?}");
+        }
+    }
+}
+
+#[test]
 fn a_bands_last_event_can_leave_without_entering_or_lie_beyond_the_clip() {
     // The top half reaches exactly to a tile side. The bottom half extends
     // beyond the visible area. Neither right edge crosses any visible tile.
