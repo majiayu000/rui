@@ -54,7 +54,7 @@ async function canvasState() {
                 width: canvas.width, height: canvas.height, deviceScale: devicePixelRatio, label: canvas.dataset.countLabel}
     })()`)
 }
-async function checkUnavailable() {
+async function checkUnavailable(expected, capture) {
     let failure
     for (let attempt = 0; attempt < 60; attempt++) {
         failure = await evaluate(`(() => {
@@ -64,12 +64,14 @@ async function checkUnavailable() {
         if (failure) break
         await sleep(250)
     }
-    assert.match(failure, /WebGPU is unavailable|no wgpu adapter/i)
+    assert.match(failure, expected)
     const {nodes} = await send('Accessibility.getFullAXTree')
-    assert(!nodes.some(node => ['button', 'textbox'].includes(node.role.value)),
-        'A failed renderer must not expose usable controls')
-    await screenshot('webgpu-unavailable')
-    await writeFile(join(output, 'observation.json'), JSON.stringify({failure}, null, 2) + '\n')
+    assert(nodes.some(node => node.role.value === 'alert'))
+    assert(nodes.some(node => node.role.value === 'StaticText' && node.name.value === failure))
+    assert(!nodes.some(node => ['Canvas', 'button', 'textbox'].includes(node.role.value)),
+        'A failed startup must hide the canvas and its controls')
+    await screenshot(capture)
+    return failure
 }
 
 async function key(key, code, windowsVirtualKeyCode) {
@@ -207,7 +209,7 @@ async function checkAccessibility() {
         value: editor.value.value, activated, refocused}
 }
 
-async function checkCounter() {
+async function waitForCounter() {
     let initial
     for (let attempt = 0; attempt < 60; attempt++) {
         initial = await canvasState()
@@ -215,6 +217,11 @@ async function checkCounter() {
         await sleep(250)
     }
     assert.equal(initial?.label, 'Count 0', 'The RUI frame should build the initial counter')
+    return initial
+}
+
+async function checkCounter() {
+    const initial = await waitForCounter()
     assert(!initial.focus, 'The fresh page starts without Canvas focus')
     assert(initial.rect.x > 0 && initial.rect.y > 0, 'Canvas has a real viewport offset')
     const firstScreenshot = await screenshot('01-initial')
@@ -349,8 +356,20 @@ try {
     await send('Runtime.enable')
     await send('Accessibility.enable')
     if (xRatio === '--no-webgpu') {
-        await checkUnavailable()
+        const failure = await checkUnavailable(/WebGPU is unavailable|no wgpu adapter/i, 'webgpu-unavailable')
+        await writeFile(join(output, 'observation.json'), JSON.stringify({failure}, null, 2) + '\n')
     } else {
+        // Let the initial WASM download finish before forcing a reload.
+        await waitForCounter()
+        await send('Network.enable')
+        await send('Network.setBlockedURLs', {urls: ['*/rui_browser_counter.js']})
+        try {
+            await send('Page.reload', {ignoreCache: true})
+            await checkUnavailable(/Unable to load the counter module/, '00-missing-module')
+        } finally {
+            await send('Network.setBlockedURLs', {urls: []})
+            await send('Page.reload', {ignoreCache: true})
+        }
         await checkCounter()
     }
 } finally {
