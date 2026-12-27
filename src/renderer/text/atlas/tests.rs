@@ -314,7 +314,7 @@ fn bitmap_emoji_become_color_glyphs() {
         return;
     }
     let emoji = cache
-        .glyph(&glyph, 28.0, 0)
+        .glyph(&glyph, 28.0, 2)
         .expect("glyph")
         .expect("an emoji has pixels");
     assert!(emoji.color, "{emoji:?}");
@@ -348,7 +348,25 @@ fn bitmap_emoji_become_color_glyphs() {
         cache.take_uploads().is_empty(),
         "nothing in the coverage atlas"
     );
-    assert_eq!(cache.glyph(&glyph, 28.0, 0).expect("glyph"), Some(emoji));
+    for phase in 0..SUBPIXEL_VARIANTS {
+        assert_eq!(
+            cache.glyph(&glyph, 28.0, phase).expect("glyph"),
+            Some(emoji)
+        );
+    }
+    assert!(cache.take_color_uploads().is_empty());
+    let small = cache.glyph(&glyph, 14.0, 2).expect("glyph").expect("ink");
+    assert_ne!(small.slot, emoji.slot);
+
+    // A color page must not make outline variants share their coverage.
+    let letter = cache
+        .shape(request("l"))
+        .expect("shape")
+        .expect("ink")
+        .glyphs[0];
+    let a = cache.glyph(&letter, 28.0, 0).expect("glyph").expect("ink");
+    let b = cache.glyph(&letter, 28.0, 2).expect("glyph").expect("ink");
+    assert_ne!(a.slot, b.slot);
 }
 
 #[test]

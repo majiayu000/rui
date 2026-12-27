@@ -589,7 +589,7 @@ impl TextGlyphCache {
             size_bits: device_font_size.to_bits(),
             subpixel,
         };
-        if let Some(entry) = self.glyphs.get(&key) {
+        if let Some(&entry) = self.glyphs.get(&key).or_else(|| self.cached_bitmap(key)) {
             self.glyph_hits += 1;
             if let Some(glyph) = entry {
                 let atlas = if glyph.color {
@@ -599,7 +599,7 @@ impl TextGlyphCache {
                 };
                 atlas.touch(glyph.slot.page, self.frame);
             }
-            return Ok(*entry);
+            return Ok(entry);
         }
         self.glyph_misses += 1;
 
@@ -613,7 +613,7 @@ impl TextGlyphCache {
         if let Some((left, top, width, height, pixels)) =
             color_bitmap(font, glyph.glyph_id, device_font_size)?
         {
-            return self.insert_glyph(key, true, left, top, width, height, pixels);
+            return self.insert_glyph(key.for_bitmap(), true, left, top, width, height, pixels);
         }
         let position = Vec2::new(f32::from(subpixel) / f32::from(SUBPIXEL_VARIANTS), 0.0);
         let Some((bounds, pixels)) = coverage(font, glyph.glyph_id, device_font_size, position)

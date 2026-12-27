@@ -1,9 +1,31 @@
 //! Glyphs of bitmap color fonts, such as emoji.
 
-use super::TextError;
+use super::{AtlasGlyph, GlyphKey, TextError, TextGlyphCache};
 use crate::renderer::resources::{RendererResourceError, RendererResourceKind};
 use skrifa::GlyphId;
 use skrifa::font::glyph::bitmap::{Origin, Pixels};
+
+impl GlyphKey {
+    /// The image of a bitmap strike does not depend on the pen's subpixel offset.
+    pub(super) fn for_bitmap(self) -> Self {
+        Self {
+            subpixel: 0,
+            ..self
+        }
+    }
+}
+
+impl TextGlyphCache {
+    /// After an exact miss, reuse a zero-offset bitmap but never an outline.
+    pub(super) fn cached_bitmap(&self, key: GlyphKey) -> Option<&Option<AtlasGlyph>> {
+        if key.subpixel == 0 || self.color_atlas.pages.is_empty() {
+            return None;
+        }
+        self.glyphs
+            .get(&key.for_bitmap())
+            .filter(|entry| entry.is_some_and(|glyph| glyph.color))
+    }
+}
 
 /// The bitmap of `glyph_id` at `device_font_size`, for fonts whose glyphs are
 /// images (`sbix`, `CBDT`): its offset from the pen position

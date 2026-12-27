@@ -55,16 +55,6 @@ impl FontBytes {
     }
 }
 
-/// Faces of `family`, best first for `weight`: upright before italic, then the
-/// closest weight, then load order.
-pub(crate) fn faces_for_weight(fonts: &[TextShapingFont], family: &str, weight: u16) -> Vec<usize> {
-    let mut faces: Vec<usize> = (0..fonts.len())
-        .filter(|&index| fonts[index].family.eq_ignore_ascii_case(family))
-        .collect();
-    faces.sort_by_key(|&index| (fonts[index].italic, fonts[index].weight.abs_diff(weight)));
-    faces
-}
-
 #[derive(Clone)]
 pub(crate) struct TextShapingFont {
     pub family: String,

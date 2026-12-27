@@ -125,7 +125,7 @@ impl<T> WrapResult<T> {
 /// What one text keeps across wraps: its paragraphs' clusters, shaped when a
 /// wrap first reaches them, and its most recent results.
 struct WrapEntry {
-    paragraphs: Vec<Option<BreakParagraph>>,
+    paragraphs: Vec<BreakParagraph>,
     results: Vec<WrapResult<PlainWrap>>,
 }
 
@@ -139,7 +139,6 @@ impl WrapEntry {
         let paragraphs: usize = self
             .paragraphs
             .iter()
-            .flatten()
             .map(BreakParagraph::retained_bytes)
             .sum();
         let lines: usize = self
@@ -276,7 +275,7 @@ impl TextMeasureCache {
             .entries
             .remove(hash, |stored| *stored == key)
             .unwrap_or_else(|| WrapEntry {
-                paragraphs: request.content.split('\n').map(|_| None).collect(),
+                paragraphs: Vec::new(),
                 results: Vec::new(),
             });
         let result = self.wrap_uncached(
@@ -307,49 +306,50 @@ impl TextMeasureCache {
         include_lines: bool,
     ) -> WrapResult<PlainWrap> {
         let line_limit = max_lines.unwrap_or(usize::MAX);
-        let paragraphs: Vec<&str> = request.content.split('\n').collect();
-        let directions: SmallVec<[BaseDirection; 8]> = paragraphs
-            .iter()
-            .map(|paragraph| request.direction.resolve(paragraph))
-            .collect();
+        let mut remaining = request.content.split('\n');
+        let mut paragraphs = SmallVec::<[(&str, BaseDirection); 8]>::new();
         let mut fits = WidthRange::ANY;
         let mut spans = Vec::new();
-        for (index, paragraph) in paragraphs.iter().enumerate() {
-            if spans.len() > line_limit {
-                break;
-            }
-            if entry.paragraphs[index].is_none() {
+        // Each paragraph contributes at least one line, even an empty one.
+        // Once the limit is full, the next paragraph only implies truncation.
+        while spans.len() < line_limit
+            && let Some(paragraph) = remaining.next()
+        {
+            let index = paragraphs.len();
+            let direction = request.direction.resolve(paragraph);
+            paragraphs.push((paragraph, direction));
+            if index == entry.paragraphs.len() {
                 let parts = self.shape_counted(
                     TextRequest {
                         content: paragraph,
-                        direction: directions[index],
+                        direction,
                         ..request
                     },
                     primary_index,
                 );
-                entry.paragraphs[index] = Some(BreakParagraph::new(
+                entry.paragraphs.push(BreakParagraph::new(
                     parts.clusters.iter().map(Into::into).collect(),
                     paragraph,
                 ));
             }
-            let layout = entry.paragraphs[index]
-                .as_ref()
-                .expect("paragraph clusters are shaped above");
-            break_paragraph(index, layout, max_width, &mut fits, &mut spans);
+            break_paragraph(
+                index,
+                &entry.paragraphs[index],
+                max_width,
+                &mut fits,
+                &mut spans,
+            );
         }
 
-        let truncated = spans.len() > line_limit;
+        let truncated = spans.len() > line_limit || remaining.next().is_some();
         spans.truncate(line_limit);
         let (clipped, ellipsis) = if let Some(span) = spans.last().filter(|_| truncated) {
-            let clusters = &entry.paragraphs[span.paragraph]
-                .as_ref()
-                .expect("a paragraph with lines was shaped")
-                .clusters;
+            let (paragraph, direction) = paragraphs[span.paragraph];
             let (cut, room) = self.ellipsize(
-                request.with_direction(directions[span.paragraph]),
+                request.with_direction(direction),
                 primary_index,
-                paragraphs[span.paragraph],
-                clusters,
+                paragraph,
+                &entry.paragraphs[span.paragraph].clusters,
                 span,
                 max_width,
             );
@@ -368,20 +368,23 @@ impl TextMeasureCache {
         // Layout queries only need the dimensions. In particular, a min-content
         // query can produce a line per cluster that will never be painted.
         let lines = include_lines.then(|| {
-            let text: Arc<str> = Arc::from(request.content);
-            let lines = whole
-                .iter()
-                .map(|span| {
-                    let start = paragraphs[span.paragraph].as_ptr() as usize
-                        - request.content.as_ptr() as usize;
-                    TextLine {
+            let mut lines = Vec::with_capacity(spans.len());
+            if let Some(last) = whole.last() {
+                let offset = |span: &LineSpan| {
+                    paragraphs[span.paragraph].0.as_ptr() as usize
+                        - request.content.as_ptr() as usize
+                };
+                let text: Arc<str> = Arc::from(&request.content[..offset(last) + last.end]);
+                for span in whole {
+                    let start = offset(span);
+                    lines.push(TextLine {
                         content: SharedStr::slice(&text, start + span.start..start + span.end),
                         width: span.width.ceil(),
-                        direction: directions[span.paragraph],
-                    }
-                })
-                .chain(clipped)
-                .collect();
+                        direction: paragraphs[span.paragraph].1,
+                    });
+                }
+            }
+            lines.extend(clipped);
             Arc::new(WrappedText { lines, size })
         });
         WrapResult {
@@ -602,12 +605,51 @@ mod tests {
         TextRequest::new(content, 20.0, 400, None, 1.2)
     }
 
-    #[test]
-    fn a_size_only_wrap_materializes_lines_from_kept_clusters() {
+    fn fixture_cache() -> TextMeasureCache {
         let bytes = include_bytes!("../../../tests/fonts/JetBrainsMono-subset.ttf");
         let font = TextShapingFont::new("JetBrains Mono", 0, Arc::new(FontBytes::Static(bytes)))
             .expect("fixture face");
-        let mut cache = TextMeasureCache::with_fonts(Arc::new(vec![font]), false, false);
+        TextMeasureCache::with_fonts(Arc::new(vec![font]), false, false)
+    }
+
+    #[test]
+    fn hidden_paragraphs_do_not_shape_or_narrow_the_cached_width_range() {
+        let mut cache = fixture_cache();
+        let content = format!("שלום 42\n{}", "long hidden text ".repeat(32));
+        let first = cache
+            .wrap_shared(request(&content), f32::INFINITY, Some(1))
+            .unwrap();
+        assert_eq!(first.lines.len(), 1);
+        assert_eq!(first.lines[0].content, "שלום 42…");
+        assert_eq!(first.lines[0].direction, BaseDirection::RightToLeft);
+        let stats = cache.stats();
+        assert_eq!(stats.shapes - stats.measure_misses, 1);
+
+        let narrower = cache
+            .wrap_shared(request(&content), 256.0, Some(1))
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &narrower));
+    }
+
+    #[test]
+    fn widening_a_capped_wrap_reaches_the_next_paragraph_and_counts_a_final_newline() {
+        let mut cache = fixture_cache();
+        let text = request("ab\nשלום\n");
+        let narrow = cache.wrap_shared(text, 0.0, Some(2)).unwrap();
+        assert_eq!(narrow.lines[0].content, "a");
+        assert_eq!(narrow.lines[1].content, "…");
+
+        let wide = cache.wrap_shared(text, f32::INFINITY, Some(2)).unwrap();
+        assert_eq!(wide.lines.len(), 2);
+        assert_eq!(wide.lines[0].content, "ab");
+        assert_eq!(wide.lines[0].content.shared_range(), Some(0..2));
+        assert_eq!(wide.lines[1].content, "שלום…");
+        assert_eq!(wide.lines[1].direction, BaseDirection::RightToLeft);
+    }
+
+    #[test]
+    fn a_size_only_wrap_materializes_lines_from_kept_clusters() {
+        let mut cache = fixture_cache();
         let width = 0.0;
         let size = cache.wrapped_size(request(PARAGRAPH), width, None).unwrap();
         let mut measured = 0;
