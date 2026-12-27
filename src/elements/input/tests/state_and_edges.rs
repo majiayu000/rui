@@ -220,6 +220,62 @@ fn input_key_events_edit_grapheme_clusters_and_selection_ranges() {
 }
 
 #[test]
+fn parent_rebuild_retains_drag_only_for_unchanged_or_uncontrolled_values() {
+    use crate::testing::mount;
+    use std::cell::Cell;
+
+    for (next, expected) in [
+        (Some("旧正文"), "x"),
+        (None, "x"),
+        (Some("新内容"), "新内容x"),
+    ] {
+        let id = ElementId::new();
+        let value = Cell::new(Some("旧正文"));
+        let mut session = mount(Size::new(280.0, 40.0), |_| {
+            let input = Input::new().id(id).accessibility_label("Name").w(260.0);
+            match value.get() {
+                Some(text) => input.value(text),
+                None => input,
+            }
+        })
+        .expect("mount input");
+
+        assert!(session.pointer_down(Point::new(INPUT_HORIZONTAL_PADDING, 20.0)));
+        value.set(next);
+        session.app_context_mut().request_rebuild();
+        session.frame().expect("rebuild during selection");
+        let end = Point::new(240.0, 20.0);
+        session.pointer_move(end);
+        session.pointer_up(end);
+        assert!(session.dispatch_key_event(&typed_char_event('x')));
+
+        let tree = session.accessibility_tree().expect("input tree");
+        let node = tree.find(id).expect("rebuilt input");
+        assert_eq!(node.a11y_value(), Some(expected), "next value: {next:?}");
+    }
+}
+
+#[test]
+fn setting_value_on_the_existing_input_resets_drag_even_for_identical_text() {
+    let mut input = Input::new().value("旧正文").w(260.0);
+    let (_, bounds) = layout_input(&mut input, Size::new(280.0, 40.0));
+    let start = Point::new(INPUT_HORIZONTAL_PADDING, 20.0);
+    assert!(
+        input
+            .pointer_down_from_shaped_point(start, bounds, false)
+            .expect("begin drag")
+    );
+    let mut input = input.value("旧正文");
+    input
+        .extend_selection_from_shaped_point(Point::new(240.0, 20.0), bounds)
+        .expect("move after reset");
+    input
+        .apply_key_event(&typed_char_event('x'))
+        .expect("type after reset");
+    assert_eq!(input.get_value(), "旧正文x");
+}
+
+#[test]
 fn input_ime_composition_exposes_marked_text_and_replacement_range() {
     let mut inp = Input::new().value("hello");
     inp.state.selection_start = Some(0);

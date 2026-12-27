@@ -390,14 +390,89 @@ impl TextArea {
             self.state.hovered = previous.state.hovered;
             self.scroll_x = previous.scroll_x;
             self.scroll_y = previous.scroll_y;
-            self.pointer_selection
-                .reconcile_from(&previous.pointer_selection);
-            self.visual_caret = previous.visual_caret;
         }
         if same_identity && (!self.value_supplied || self.editor.text() == previous.editor.text()) {
             std::mem::swap(&mut self.editor, &mut previous.editor);
             self.sync_state_from_editor();
-            self.wheel_scrolled = !self.state.disabled && previous.wheel_scrolled;
+            // Drag anchors and visual caret positions refer to this editor's text.
+            if !self.state.disabled {
+                self.pointer_selection
+                    .reconcile_from(&previous.pointer_selection);
+                self.visual_caret = previous.visual_caret;
+                self.wheel_scrolled = previous.wheel_scrolled;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ElementId;
+    use crate::core::accessibility::AccessibilityTextRange;
+    use crate::core::event::Modifiers;
+    use crate::core::geometry::Size;
+    use crate::testing::mount;
+    use std::cell::Cell;
+
+    #[test]
+    fn drag_selection_survives_rebuild_only_for_the_same_document() {
+        let original = "first\nsecond";
+        let all = Some(AccessibilityTextRange::new(0, original.len()));
+        for (next, expected_selection, expected) in [
+            (Some(original), all, "x"),
+            (None, all, "x"),
+            (Some("new\nnotes"), None, "new\nnotesx"),
+        ] {
+            let id = ElementId::new();
+            let value = Cell::new(Some(original));
+            let mut session = mount(Size::new(240.0, 96.0), |_| {
+                let area = TextArea::new().id(id).accessibility_label("Notes").w(240.0);
+                match value.get() {
+                    Some(text) => area.value(text),
+                    None => area,
+                }
+            })
+            .unwrap();
+
+            assert!(session.pointer_down(Point::new(12.0, 20.0)));
+            value.set(next);
+            session.app_context_mut().request_rebuild();
+            session.frame().unwrap();
+            assert_eq!(session.focused_element(), Some(id));
+
+            let end = Point::new(220.0, 40.0);
+            session.pointer_move(end);
+            session.pointer_up(end);
+            let before = session.accessibility_tree().unwrap();
+            let selection = before.find(id).unwrap().a11y_text_selection();
+            let key = KeyEvent::new(KeyCode::X, Modifiers::none()).with_char('x');
+            assert!(session.dispatch_key_event(&key));
+            let tree = session.accessibility_tree().unwrap();
+            let edited = tree.find(id).unwrap();
+            assert_eq!(edited.a11y_value(), Some(expected), "{next:?}");
+            assert_eq!(selection, expected_selection);
+            assert_eq!(edited.a11y_text_caret(), Some(expected.len()));
+        }
+    }
+
+    #[test]
+    fn assigning_value_directly_starts_a_fresh_editor_even_for_the_same_text() {
+        let text = "first\nsecond";
+        let bounds = Bounds::from_xywh(0.0, 0.0, 240.0, 96.0);
+        let mut area = TextArea::new().value(text);
+        area.update_text_layout(&mut TextMeasureCache::new());
+        assert!(
+            area.pointer_down_from_shaped_point(Point::new(12.0, 20.0), bounds, false)
+                .unwrap()
+        );
+        let mut area = area.value(text);
+        assert!(
+            !area
+                .extend_selection_from_shaped_point(Point::new(220.0, 40.0), bounds)
+                .unwrap()
+        );
+        assert_eq!(area.selection_range(), None);
+        assert_eq!(area.cursor_position(), text.len());
     }
 }
