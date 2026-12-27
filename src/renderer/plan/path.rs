@@ -400,7 +400,7 @@ impl PathGeometry {
         } else {
             columns[..count]
                 .iter()
-                .rposition(|c| c.entering != 0 || c.leaving != 0)
+                .rposition(|c| *c != ColumnEdges::default())
                 .map_or(0, |i| i + 1)
         };
 
@@ -418,10 +418,10 @@ impl PathGeometry {
         active.clear();
         // A run of tiles crossed by no edge, all with one backdrop: `x0..x1`.
         let mut solid: Option<(f32, f32, [f32; TILE])> = None;
-        // The column to the right had no crossings and the same backdrop.
-        let mut uncrossed = false;
         let leftmost = (leftmost.max(first) - first) as usize;
-        for offset in (leftmost..end).rev() {
+        let mut offset = end;
+        while offset > leftmost {
+            offset -= 1;
             let x = (first + offset as i64) as f32 * size;
             let (x0, x1) = (x.max(band.area[0]), (x + size).min(band.area[2]));
             let ColumnEdges {
@@ -429,7 +429,6 @@ impl PathGeometry {
                 leaving,
             } = std::mem::take(&mut columns[offset]);
             if !active.is_empty() || entering != 0 {
-                uncrossed = false;
                 if let Some((run_x0, run_x1, rows)) = solid.take() {
                     tiles.push(tile(run_x0, run_x1, [0, 0], rows));
                 }
@@ -455,14 +454,15 @@ impl PathGeometry {
                 }
                 let crossing = (edges.len() - listed) as u32;
                 tiles.push(tile(x0, x1, [listed as u32, crossing], *backdrop.rows()));
-            } else if uncrossed {
-                // Crossed by nothing, with the backdrop of the column to its
-                // right: the same as that column.
-                if let Some(run) = solid.as_mut() {
-                    run.0 = x0;
-                }
             } else {
-                uncrossed = true;
+                // No entering or leaving edges means the backdrop stays unchanged.
+                while leaving == 0
+                    && offset > leftmost
+                    && columns[offset - 1] == ColumnEdges::default()
+                {
+                    offset -= 1;
+                }
+                let x0 = ((first + offset as i64) as f32 * size).max(band.area[0]);
                 let rows = backdrop.rows();
                 if let Some(run) = solid.as_mut().filter(|run| run.2 == *rows) {
                     run.0 = x0;
@@ -479,7 +479,6 @@ impl PathGeometry {
             // Edges starting in this column are wholly right of the next one.
             if offset > leftmost && leaving != 0 {
                 backdrop.add_list(leaving, crossings, &self.edges, top);
-                uncrossed = false;
             }
         }
         if let Some((run_x0, run_x1, rows)) = solid {
@@ -656,7 +655,7 @@ struct Crossing {
 }
 
 /// The crossings whose right end is in a column, and those whose left end is.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct ColumnEdges {
     entering: u32,
     leaving: u32,
