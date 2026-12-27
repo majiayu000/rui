@@ -545,7 +545,7 @@ impl<V: View> RuntimeView<V> {
     pub(crate) fn render(&mut self, app: &mut AppContext) -> V::Element {
         self.apply_updates(app);
         let mut view_cx = self.context(app);
-        // Under `dx serve --hotpatch` this calls the latest patched `render`.
+        // Under `dx serve --hot-patch` this calls the latest patched `render`.
         #[cfg(feature = "hot-reload")]
         return subsecond::HotFn::current(V::render).call((&mut self.view, &mut view_cx));
         #[cfg(not(feature = "hot-reload"))]

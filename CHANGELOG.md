@@ -2,7 +2,16 @@
 
 All notable project changes should be recorded here.
 
-## Unreleased
+## 0.3.0-rc.2
+
+### Installation
+
+- Apple framework dependencies now apply only on macOS. On Linux and Windows,
+  enable `winit` to open windows. You can keep the default features.
+- The hosted API reference targets macOS to include AppKit and Metal.
+- Linux and Windows can compile examples, tests and benchmarks with
+  `cargo check --locked --features winit --all-targets`. The Metal benchmarks
+  still require macOS and the `metal` feature.
 
 ### Interaction and platform support
 
@@ -10,11 +19,19 @@ All notable project changes should be recorded here.
   now respect grapheme boundaries when an edit joins adjacent characters.
 - Navigate data controls by keyboard and expand or collapse tree rows. Disabled
   controls ignore keyboard activation even when wrapped in a tooltip.
+- On Linux, inline and fenced Markdown code request DejaVu Sans Mono.
 - Streaming Markdown keeps the visible history in place while new chunks arrive.
   The streaming reply example shows how to update just the active reply.
 - Try the optional `hot-reload` feature on macOS with `dx serve --hot-patch`.
-  The standalone browser counter in the repository demonstrates a single WebGPU
-  canvas. Browser text input, clipboard access and accessibility are still pending.
+- On X11, a late file hover no longer swallows the next click or interrupts an
+  in-app drag. The winit runner delivers a multi-file drop to one target even
+  when focus changes. Wayland file drops still need upstream support.
+- The standalone WebGPU counter now lets you edit the label in a native HTML
+  input. The input handles composition and clipboard shortcuts. The canvas
+  exposes a button name and the result through an HTML output. When the
+  bundled font lacks a glyph, the editor keeps the name and the canvas
+  uses `Count`. This example covers one view. RUI has no general browser
+  runner yet.
 
 ### Rendering
 
@@ -29,11 +46,34 @@ All notable project changes should be recorded here.
   frame no longer sleeps in steps of about a millisecond (#389), and wgpu
   sets a window layer's sRGB color space itself instead of leaving it to macOS.
 - The wgpu backend gives back a path buffer over 1 MiB once 60 frames in a row
-  need at most a quarter of it. It kept the largest one a scene had needed (#413).
+  need at most a quarter of it. Returning paths also keep a compact copy of
+  their tiles and edges. The process can still retain memory after a heavy
+  scene (#413).
 - A clip that starts left of or above the window ends where its bounds do. It kept
   its full width and height from the window's edge, so its content showed past its
   right or bottom side by as much as was cut off. Images fitted to their bounds
   are clipped the same way.
+- Reuse shaping buffers and write glyphs directly into the line. When the
+  shape cache discards old lines, reuse sprite and unshared glyph buffers
+  whose capacity matches the new line's glyph count. This reduces allocations
+  during sustained text updates. A paused window can keep spare storage until
+  rendering resumes.
+- Skip empty path columns and combine opposing stroke edges. Accumulate row
+  coverage in double precision to preserve thin spans in complex paths.
+- Clip each edge once per row when drawing small paths into the atlas. Keep
+  only the tile and edge ranges used by returning paths, and start each
+  retained path bucket with a single slot.
+
+### Measurement
+
+- On Windows, `compare_frame` reports process age, CPU utilization and working
+  set size. Retired instructions are unavailable.
+- The egui comparison now shows the intended selected row in virtual lists.
+  The wgpu capture option reads the final submitted frame, including the
+  last deformation of an animated path.
+- The [grid measurements](docs/wgpu-grid-presentation.md) separate submission,
+  completion and display time. The [AppKit study](docs/appkit-presentation.md)
+  checks the first visible scene after launch and after uncovering a window.
 
 ## 0.3.0-rc.1
 

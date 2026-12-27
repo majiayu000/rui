@@ -43,11 +43,14 @@ impl View for Counter {
 
     fn render(&mut self, cx: &mut ViewContext<Self>) -> Div {
         div()
-            .w(320.0)
-            .h(180.0)
+            .w_full()
+            .h_full()
+            .bg(Color::hex(0x102028))
             .flex_col()
+            .items_center()
+            .justify_center()
             .gap(12.0)
-            .child(text(format!("Count: {}", self.count)))
+            .child(text(format!("Count: {}", self.count)).size(28.0).color(Color::WHITE))
             .child(button("+").on_click(cx.listener(|this, _| this.count += 1)))
     }
 }
@@ -57,14 +60,14 @@ fn main() {
 }
 ```
 
-With `ruikit 0.3.0-rc.1` installed from crates.io in fresh projects, this
-program built on macOS with the default Metal features. On Linux X11 under
-Xvfb and Mesa lavapipe, and on a
-[Windows hosted desktop](https://github.com/majiayu000/rui/actions/runs/47802524779),
-clicking `+` changed the window text from `Count: 0` to `Count: 1`. The macOS
-check for this exact published example covered compilation. The checkout's
-[native interaction tests](native-interaction-acceptance.md) cover other
-desktop paths, including Wayland and assistive technology.
+Click `+` twice. The centered label should change from `Count: 0` to
+`Count: 1` and then `Count: 2`. The dark background and white label keep the
+text visible regardless of the platform window's default background.
+
+The [native interaction tests](native-interaction-acceptance.md) exercise
+other controls, window events and assistive technology. The
+[Windows desktop check for rc.1](https://github.com/majiayu000/rui/actions/runs/47802524779)
+used the earlier layout.
 
 `render` builds an element tree from the view's current state. `cx.listener`
 returns the callback expected by `on_click`. When the event fires, it queues your
@@ -188,14 +191,13 @@ Your application chooses how to handle RUI's `log` output. To enable
 ## Hot reload
 
 On macOS, the opt-in `hot-reload` feature patches a `View::render` body while
-the app is running, keeping the view's state. The crates.io release
-`ruikit 0.3.0-rc.1` predates this feature. To try it from the standalone
-counter above, replace its RUI dependency and add a feature that forwards
-to the library:
+the app is running, keeping the view's state. For the standalone counter
+above, replace the existing `ruikit` dependency in `Cargo.toml` with the
+`rui` entry below and add the feature that forwards hot reload to RUI.
 
 ```toml
 [dependencies]
-rui = { package = "ruikit", git = "https://github.com/majiayu000/rui.git", rev = "a238962c33af879f556b691a1d006d1c4593b699" }
+rui = { package = "ruikit", version = "0.3.0-rc.2" }
 
 [features]
 hot-reload = ["rui/hot-reload"]

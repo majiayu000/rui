@@ -1,4 +1,4 @@
-//! Hot patching under `dx serve --hotpatch` (feature `hot-reload`, ADR 0003).
+//! Hot patching under `dx serve --hot-patch` (feature `hot-reload`, ADR 0003).
 //!
 //! The dx devserver rebuilds the edited binary crate, links only the changed
 //! functions against the running process, and sends the new jump table over a

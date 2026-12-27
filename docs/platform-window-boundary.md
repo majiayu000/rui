@@ -62,8 +62,8 @@ an explicit error where exposed through `PlatformWindow`.
 | macOS/AppKit + Metal | Active default runtime backend | Keep lifecycle, input, DPI, resize, focus, clipboard, renderer attachment, redraw, and multi-window tests green. |
 | Headless | Active deterministic test backend | Keep layout, input dispatch, accessibility extraction, snapshots, frame recording, and explicit missing-capture errors green. |
 | Windows/winit + wgpu | Experimental | Exercise desktop interactions, including IME, menus and file drops. |
-| Linux/winit + wgpu | Experimental on X11 and Wayland | Exercise desktop interactions on both display servers, including IME, menus and file drops. |
-| Web/WASM | Experimental [WebGPU counter](https://github.com/majiayu000/rui/tree/main/examples/browser_counter), verified in Chrome on macOS. Covers one canvas, pointer and activation keys, focus, resize, text rendering and an adapter failure message. | Add a general browser runner with text entry and IME, browser clipboard permissions and an accessibility bridge. Verify additional browsers, GPU recovery and a wider set of rendering primitives. |
+| Linux/winit + wgpu | Experimental on X11 and Wayland. X11 receives file drops. | Verify more desktop interactions. Stable winit still lacks [Wayland file drops](https://github.com/majiayu000/rui/issues/345) and loses [IME on pointer removal](https://github.com/majiayu000/rui/issues/403). |
+| Web/WASM | Experimental [WebGPU counter](https://github.com/majiayu000/rui/tree/main/examples/browser_counter), tested in Chrome on macOS and Chromium on Linux. One canvas handles pointer, activation keys, focus and resize. A native HTML input handles composition and clipboard shortcuts. The page exposes one button and a live result. | Add a general runner for arbitrary RUI views, including text input, clipboard access and accessibility. Verify other browsers, GPU recovery and more rendering primitives. |
 
 Unsupported backends must stay explicit. `UnsupportedPlatformWindow` is valid
 for diagnostics and tests, but it is not a product backend and must not be used

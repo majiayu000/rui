@@ -23,7 +23,7 @@ RUI is an early-stage, pre-1.0 framework. APIs, component behavior, and renderer
 
 - macOS is the supported runtime platform today, using the Metal renderer.
 - Linux and Windows have an experimental winit runner with the wgpu backend. The main window and every window opened through `AppContext::open_window` support pointer, keyboard, scroll, resize and DPI input. Copy and paste use the system clipboard, and IME composition goes to the focused text field. Each window publishes its accessibility tree and accepts screen reader actions through AccessKit (UI Automation on Windows, AT-SPI on Linux). File drops arrive on X11 and Windows. [In-window menus](docs/API.md#menus) serve app commands. The system menu bar uses AppKit.
-- The [standalone browser counter](https://github.com/majiayu000/rui/tree/main/examples/browser_counter) exercises a single WebGPU canvas with pointer and keyboard input, resize and focus. See the [platform matrix](docs/platform-window-boundary.md#backend-readiness-matrix) for browser and native service limits.
+- The [standalone browser counter](https://github.com/majiayu000/rui/tree/main/examples/browser_counter) shows one WebGPU canvas with an accessible button and a native HTML input for its label. The browser handles text composition and clipboard shortcuts in that field. See the [platform matrix](docs/platform-window-boundary.md#backend-readiness-matrix) for browser and native service limits.
 - Accessibility semantics and advanced component interactions are still active development areas.
 - Visual behavior should be verified on a local macOS desktop session; CI covers compile and automated tests, but not full end-to-end visual QA.
 - The package is published on crates.io as `ruikit`; code imports it as `rui`.
@@ -43,20 +43,21 @@ On macOS, add the `ruikit` package to `Cargo.toml`:
 
 ```toml
 [dependencies]
-ruikit = "0.3.0-rc.1"
+ruikit = "0.3.0-rc.2"
 ```
 
-On Linux or Windows, enable the experimental `winit` runner instead:
+On Linux or Windows, add the experimental `winit` runner. You can keep the
+default Markdown support.
 
 ```toml
 [dependencies]
-ruikit = { version = "0.3.0-rc.1", default-features = false, features = ["winit"] }
+ruikit = { version = "0.3.0-rc.2", features = ["winit"] }
 ```
 
 The Linux runner needs a graphical session and a Vulkan driver. On Debian or
-Ubuntu, the X11 runner also uses the `libxkbcommon-x11-0`, `libxcursor1`,
-`libxrandr2`, and `libxi6` packages. On Windows, use a driver with DX12 or Vulkan
-support.
+Ubuntu, `fonts-dejavu-core` supplies the default text and Markdown code fonts.
+The X11 runner also uses the `libxkbcommon-x11-0`, `libxcursor1`, `libxrandr2`
+and `libxi6` packages. On Windows, use a driver with DX12 or Vulkan support.
 
 The package is called `ruikit` because the `rui` name on crates.io belongs to
 another project; your code still writes `use rui::prelude::*`. To follow `main`
