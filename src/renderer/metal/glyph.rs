@@ -1,8 +1,8 @@
 //! Glyph sprites and the atlas page textures they sample.
 
-use super::batch::InstancePool;
+use super::batch::{InstanceBuffer, InstancePool};
 use super::capture::new_texture;
-use super::{Buffer, CommandBuffer, Device, Texture};
+use super::{CommandBuffer, Device, Texture};
 use crate::renderer::text::{GlyphAtlas, GlyphUpload};
 use objc2::rc::Retained;
 use objc2_metal::{
@@ -60,7 +60,7 @@ impl GlyphPages {
         uploads: Vec<GlyphUpload>,
         command_buffer: &CommandBuffer,
         staging: &mut InstancePool,
-    ) -> Option<Retained<Buffer>> {
+    ) -> Option<InstanceBuffer> {
         if epoch != self.epoch {
             self.textures.clear();
             self.epoch = epoch;
@@ -102,7 +102,8 @@ impl GlyphPages {
             .iter()
             .map(|upload| row_bytes(upload.slot.rect.width) * upload.slot.rect.height as usize)
             .sum();
-        let buffer = staging.acquire(device, zero_bytes + upload_bytes);
+        let mut entry = staging.acquire(device, zero_bytes + upload_bytes);
+        let buffer = entry.staging();
         let contents = buffer.contents().cast::<u8>().as_ptr();
         // SAFETY: `acquire` returned a buffer of at least `zero_bytes +
         // upload_bytes`, no command buffer the GPU has not finished reads it,
@@ -126,7 +127,7 @@ impl GlyphPages {
         // and writes within its page, which the atlas placed the glyph in.
         let copy = |offset: usize, row: usize, size: MTLSize, page: usize, origin: MTLOrigin| unsafe {
             blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin_options(
-                &buffer,
+                buffer,
                 offset,
                 row,
                 0,
@@ -181,7 +182,7 @@ impl GlyphPages {
             offset += row_bytes(rect.width) * rect.height as usize;
         }
         blit.endEncoding();
-        Some(buffer)
+        Some(entry)
     }
 
     pub(super) fn page(&self, page: usize) -> Option<&Texture> {

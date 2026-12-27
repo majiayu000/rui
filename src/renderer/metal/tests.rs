@@ -505,6 +505,21 @@ fn a_retained_frame_copied_into_a_kept_larger_texture_matches_an_exact_capture()
     assert!(drawn == expected, "the retained copy drew different pixels");
 }
 
+fn label(content: &str) -> Primitive {
+    Primitive::Text {
+        bounds: Bounds::from_xywh(4.0, 4.0, 88.0, 20.0),
+        content: content.to_string().into(),
+        color: Rgba::new(1.0, 1.0, 1.0, 1.0),
+        font_size: 16.0,
+        font_weight: 400,
+        font_family: None,
+        font_features: Default::default(),
+        line_height: 1.2,
+        align: TextAlign::Left,
+        direction: BaseDirection::Auto,
+    }
+}
+
 #[test]
 fn kept_paths_drawn_from_the_arena_match_a_fresh_renderer() {
     use std::sync::Arc;
@@ -538,6 +553,13 @@ fn kept_paths_drawn_from_the_arena_match_a_fresh_renderer() {
     let viewport = Size::new(300.0, 300.0);
     for (index, paths) in frames.iter().enumerate() {
         let mut scene = Scene::new();
+        // The first draw of each label borrows a buffer for glyph staging.
+        // Adding and removing labels can shift the packed edge offset.
+        if (4..6).contains(&index) {
+            scene.insert(label("Layer 1"));
+        } else if (7..9).contains(&index) {
+            scene.insert(label("updated"));
+        }
         for (vertices, color) in paths {
             scene.insert(Primitive::Path {
                 vertices: Arc::clone(vertices),
@@ -576,18 +598,7 @@ fn a_path_kept_in_the_atlas_is_drawn_after_the_fonts_change() {
         .collect();
     let scene = |content: &str| {
         let mut scene = Scene::new();
-        scene.insert(Primitive::Text {
-            bounds: Bounds::from_xywh(4.0, 4.0, 88.0, 20.0),
-            content: content.to_string().into(),
-            color: Rgba::new(1.0, 1.0, 1.0, 1.0),
-            font_size: 16.0,
-            font_weight: 400,
-            font_family: None,
-            font_features: Default::default(),
-            line_height: 1.2,
-            align: TextAlign::Left,
-            direction: BaseDirection::Auto,
-        });
+        scene.insert(label(content));
         scene.insert(Primitive::Path {
             vertices: Arc::clone(&square),
             offset: Default::default(),

@@ -170,6 +170,9 @@ impl MetalRenderer {
 
         // All instance data of the frame goes in one buffer from the pool.
         let mut layout = BufferLayout::default();
+        // The kept tiles stay put even when a label or a quad is added.
+        let paths_at = layout.reserve(&frame.path_tiles);
+        assert_eq!(paths_at, 0);
         let refs_at = layout.reserve(&frame.plan.refs);
         let sprite_data = [
             (
@@ -180,27 +183,26 @@ impl MetalRenderer {
             (4, layout.reserve(&frame.glyphs)),
             (5, layout.reserve(&frame.clip_edges)),
         ];
-        let paths_at = layout.reserve(&frame.path_tiles);
-        let edges_at = layout.reserve(&frame.path_edges);
-        let instances = self.instances.acquire(&self.device, layout.bytes());
-        write_slice(&instances, refs_at, &frame.plan.refs);
+        let first_edge = layout.reserve(&frame.path_edges);
+        let mut entry = self.instances.acquire(&self.device, layout.bytes());
+        let edges_at = entry.write_paths(frame, first_edge);
+        let instances = &entry.buffer;
+        write_slice(instances, refs_at, &frame.plan.refs);
         let mut at = sprite_data[0].1;
         for quads in frame.quad_parts() {
-            write_slice(&instances, at, quads);
+            write_slice(instances, at, quads);
             at += std::mem::size_of_val(quads);
         }
-        write_slice(&instances, sprite_data[1].1, &frame.shadows);
-        write_slice(&instances, sprite_data[2].1, &frame.glyphs);
-        write_slice(&instances, sprite_data[3].1, &frame.clip_edges);
-        write_slice(&instances, paths_at, &frame.path_tiles);
-        write_slice(&instances, edges_at, &frame.path_edges);
-        // SAFETY: every offset was reserved within the instance buffer, which
-        // holds the data the shaders read at these indices.
+        write_slice(instances, sprite_data[1].1, &frame.shadows);
+        write_slice(instances, sprite_data[2].1, &frame.glyphs);
+        write_slice(instances, sprite_data[3].1, &frame.clip_edges);
+        // SAFETY: the packed layout and write_paths place each bound
+        // slice inside this buffer, at a Metal-aligned offset.
         let bind = |stage_vertex: bool, index: usize, offset: usize| unsafe {
             if stage_vertex {
-                encoder.setVertexBuffer_offset_atIndex(Some(&instances), offset, index);
+                encoder.setVertexBuffer_offset_atIndex(Some(instances), offset, index);
             } else {
-                encoder.setFragmentBuffer_offset_atIndex(Some(&instances), offset, index);
+                encoder.setFragmentBuffer_offset_atIndex(Some(instances), offset, index);
             }
         };
         // Fragments read quads, shadows and clips by the index their vertices pass.
@@ -345,7 +347,7 @@ impl MetalRenderer {
             self.scheduled_wait = waited_at.map(|waited_at| waited_at.elapsed());
             drawable.present();
         }
-        self.instances.retire(command_buffer, instances);
+        self.instances.retire(command_buffer, entry);
         for staging in [staging, color_staging].into_iter().flatten() {
             self.instances.retire(command_buffer, staging);
         }
