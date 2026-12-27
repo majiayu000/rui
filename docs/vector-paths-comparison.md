@@ -1,8 +1,7 @@
 # Vector Paths: RUI vs egui vs Vello
 
-RUI's other comparison fixtures have no vector paths. These two do, and they are
-where Vello, which flattens and rasterizes paths in GPU compute shaders, should be
-strong.
+The three renderers share two scenes. RUI and Vello also have a third case,
+`paths_deformed`, where the geometry changes every frame.
 
 ```sh
 cargo bench --bench compare_frame -- paths paths_icons
@@ -10,17 +9,40 @@ cargo run --release --manifest-path benchmarks/egui_compare/Cargo.toml -- paths 
 cargo run --release --manifest-path benchmarks/vello_compare/Cargo.toml -- paths paths_icons
 ```
 
-`COMPARE_PNG=<dir>` makes each side also save frame 0 as `<dir>/<side>_<case>.png`.
+`COMPARE_PNG=<dir>` saves a reference at `<dir>/<side>_<case>.png`. It uses turn
+17 for `paths_deformed` and turn 0 for the other two cases.
+
+## Compare one frame in flight on macOS
+
+The default native Metal and Vello runs allow different amounts of queued
+work. To compare frame completion, use wgpu on both sides and wait for each
+frame before starting the next. Both programs warm up for 10 frames and then
+measure `COMPARE_SAMPLES` frames (60 by default).
+
+```sh
+COMPARE_WGPU_SERIAL=1 COMPARE_SAMPLES=60 RUI_COMPARE_BACKEND=wgpu \
+  cargo bench --locked --features wgpu --bench compare_frame -- paths paths_deformed paths_icons
+COMPARE_WGPU_SERIAL=1 COMPARE_SAMPLES=60 \
+  cargo run --locked --release --manifest-path benchmarks/vello_compare/Cargo.toml -- paths paths_deformed paths_icons
+```
+
+`ms_p95` covers scene construction through submission. `completion_ms_p95`
+starts at the same point and includes the blocking device poll.
+`gpu_ms_p95` measures GPU busy time from Metal command buffers. All three
+measurements are offscreen. Check that `gpu_queue=single` appears and that
+`gpu_frames` matches the requested sample count for every case.
 
 ## Fixtures
 
-Both scenes come from `benchmarks/paths_scene.rs`, which every side includes, so
+The scenes come from `benchmarks/paths_scene.rs`, which every side includes, so
 the shapes are generated from one seed and are the same everywhere. The window is
 1440x900 at scale 2 and every side clears to `#101418`.
 
 - **`paths`**: 2 000 translucent fills (stars, self-crossing pentagrams, cubic
   blobs, two-cubic leaves), then 500 polylines of 20–50 segments, 0.75–6 px wide,
   miter joins (limit 4) and butt caps, then 200 circles. Each frame one fill turns.
+- **`paths_deformed`**: the same shapes, with a moving horizontal displacement
+  applied to all outlines and circle centers each frame.
 - **`paths_icons`**: 300 icons of 48 px in a 20x15 grid, each one of 12 designs of
   20 paths (fills, stars, strokes, circles) in a 24 px view box. Each frame one
   icon moves.

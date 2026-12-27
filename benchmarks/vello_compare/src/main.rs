@@ -1,16 +1,15 @@
 //! Vello side of the vector comparison. Prints one line per case, in the format of
-//! RUI's `benches/compare_frame.rs` and `benchmarks/egui_compare`, whose `paths` and
-//! `paths_icons` cases these match: the scenes of `benchmarks/paths_scene.rs` in a
-//! 1440x900 window at scale 2. Each frame changes one shape, encodes a `vello::Scene`
-//! of kurbo shapes, and renders it with `vello::Renderer` (area antialiasing) into an
-//! offscreen `Rgba8Unorm` texture without waiting for the GPU.
+//! RUI's `benches/compare_frame.rs`. Each frame encodes shapes from
+//! `benchmarks/paths_scene.rs` and draws them with Vello's area antialiasing
+//! into an offscreen `Rgba8Unorm` texture at 1440x900, scale 2.
+//! `COMPARE_WGPU_SERIAL=1` waits for each frame and reports completion separately.
 //!
 //! `cargo run --release -- <case>...` runs the named cases, `--list` lists them.
 //! Instructions are the whole process's retired instructions; allocations are counted
 //! by this binary's allocator; GPU time comes from the same Metal hook RUI and egui
 //! use, `benchmarks/gpui_compare/gpu_time.rs`, summed over the command buffers wgpu
-//! commits for a frame. `COMPARE_PNG=<dir>` also saves frame 0 of each case as
-//! `<dir>/vello_<case>.png`.
+//! commits for a frame. `COMPARE_PNG=<dir>` saves the reference frame as
+//! `<dir>/vello_<case>.png` (turn 17 for `paths_deformed`, otherwise 0).
 
 #[path = "../../gpui_compare/gpu_time.rs"]
 mod gpu_time;
@@ -27,9 +26,7 @@ use vello::wgpu;
 use vello::{AaConfig, AaSupport, RenderParams, Renderer, RendererOptions, Scene};
 
 const CASES: [&str; 3] = ["paths", "paths_deformed", "paths_icons"];
-const WARMUP: usize = 10;
 const GPU_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
-const SAMPLES: usize = 60;
 const VIEWPORT: (f32, f32) = (1440.0, 900.0);
 const SCALE_FACTOR: f64 = 2.0;
 const WIDTH: u32 = (VIEWPORT.0 as f64 * SCALE_FACTOR) as u32;
@@ -261,17 +258,32 @@ fn measure(
     harness: &mut Harness,
     mut frame: impl FnMut(&mut Harness, usize) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let serial = std::env::var("COMPARE_WGPU_SERIAL").as_deref() == Ok("1");
+    if serial && gpu_time::redraws() > 0 {
+        return Err("COMPARE_WGPU_SERIAL and COMPARE_GPU_REDRAWS cannot be combined".into());
+    }
+    let warmup = gpu_time::WARMUP_FRAMES;
+    let samples = gpu_time::sample_count();
     gpu_time::install();
     gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
-    for turn in 0..WARMUP {
-        frame(harness, turn)?;
+    if serial {
+        // The reference frame may still be in flight.
+        harness.device.poll(wgpu::PollType::wait_indefinitely())?;
     }
-    // Drain only between windows. The CPU timer still ends at submission.
-    harness.device.poll(wgpu::PollType::wait_indefinitely())?;
-    std::thread::sleep(GPU_SETTLE);
+    for turn in 0..warmup {
+        frame(harness, turn)?;
+        if serial {
+            harness.device.poll(wgpu::PollType::wait_indefinitely())?;
+        }
+    }
+    if !serial {
+        harness.device.poll(wgpu::PollType::wait_indefinitely())?;
+        std::thread::sleep(GPU_SETTLE);
+    }
     gpu_time::take();
     let (mut ms, mut instructions, mut allocations) = (Vec::new(), Vec::new(), Vec::new());
-    for turn in WARMUP..WARMUP + SAMPLES {
+    let mut completion_ms = Vec::new();
+    for turn in warmup..warmup + samples {
         gpu_time::set_frame(turn);
         let (i0, a0) = (rusage()[31], ALLOCATIONS.load(Ordering::Relaxed));
         let t0 = Instant::now();
@@ -279,18 +291,31 @@ fn measure(
         ms.push(t0.elapsed().as_secs_f64() * 1e3);
         instructions.push(rusage()[31].saturating_sub(i0) as f64 / 1e6);
         allocations.push(ALLOCATIONS.load(Ordering::Relaxed).saturating_sub(a0) as f64);
+        if serial {
+            harness.device.poll(wgpu::PollType::wait_indefinitely())?;
+            completion_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
     }
     gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
     let footprint = footprint_mb();
     harness.device.poll(wgpu::PollType::wait_indefinitely())?;
     std::thread::sleep(GPU_SETTLE);
     // wgpu can commit different numbers of buffers for different frames.
-    let mut gpu_ms = gpu_time::take_frames(WARMUP..WARMUP + SAMPLES)
+    let mut gpu_ms = gpu_time::take_frames(warmup..warmup + samples)
         .ok_or_else(|| format!("{case}: a sampled frame completed no command buffer"))?;
     let gpu_p50 = percentile(&mut gpu_ms, 0.5);
     let gpu_p95 = percentile(&mut gpu_ms, 0.95);
+    let queue = if serial {
+        format!(
+            " gpu_queue=single completion_ms_p50={:.3} completion_ms_p95={:.3}",
+            percentile(&mut completion_ms, 0.5),
+            percentile(&mut completion_ms, 0.95),
+        )
+    } else {
+        String::new()
+    };
     println!(
-        "vello {case} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} footprint_mb={footprint:.1} gpu_ms_p50={gpu_p50:.3} gpu_ms_p95={gpu_p95:.3} gpu_frames={SAMPLES}",
+        "vello {case} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} footprint_mb={footprint:.1} gpu_ms_p50={gpu_p50:.3} gpu_ms_p95={gpu_p95:.3} gpu_frames={samples}{queue}",
         percentile(&mut instructions, 0.5),
         percentile(&mut ms, 0.5),
         percentile(&mut ms, 0.95),
