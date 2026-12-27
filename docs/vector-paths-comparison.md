@@ -51,13 +51,13 @@ Each side uses its own idiomatic API:
 
 | | RUI | egui 0.37 | Vello 0.12.0 |
 |---|---|---|---|
-| `paths` | one `canvas` painting `Primitive::Path`s every frame from vertices flattened to 0.125 px once and kept in `Arc`s (the turning fill is flattened again each frame); circles are round `Quad`s | `Painter` with `PathShape`s, curves flattened by `CubicBezierShape::flatten`; `circle_filled` | a `Scene` of kurbo `BezPath`s and `Circle`s, encoded again each frame |
+| `paths` | one `canvas` painting `Primitive::Path`s every frame from vertices flattened to 0.125 px once and kept in `Arc`s (the turning fill is flattened again each frame); circles are round `Quad`s | `Painter` with `PathShape`s, curves flattened by `CubicBezierShape::flatten`; `circle_filled` | two pre-encoded scenes appended around the moving shape, which is encoded each frame |
 | `paths_icons` | 300 `svg` elements of the designs' markup, each painting one `Picture` of its paths | the same paths through `Painter`, every frame | each design encoded once into a `Scene`, `append`ed 300 times with a transform |
 | Target | Metal, offscreen | `egui_wgpu` into `Bgra8UnormSrgb` | `Renderer::render_to_texture`, `Rgba8Unorm`, area antialiasing |
 
 Instructions are the whole process's, allocations are counted by each binary's
 allocator, GPU time is `benchmarks/gpui_compare/gpu_time.rs` summed over a frame's
-command buffers. No side waits for its frames.
+command buffers. The historical runs below used the default asynchronous mode.
 
 ## Correctness
 
@@ -85,6 +85,9 @@ Frame 0 of each side was saved and compared side by side and pixel by pixel.
   sRGB target lands between the two.
 
 ## Results
+
+These figures describe the original two-scene comparison. They do not measure
+serial completion or the fully changing scene.
 
 Apple M2 Max, macOS 26.5, load average 13–44 (1 min). Three runs per side,
 interleaved; ranges are over the runs. RUI before is this document's first
