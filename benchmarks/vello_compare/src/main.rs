@@ -262,13 +262,17 @@ fn measure(
     mut frame: impl FnMut(&mut Harness, usize) -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     gpu_time::install();
+    gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
     for turn in 0..WARMUP {
         frame(harness, turn)?;
     }
+    // Drain only between windows. The CPU timer still ends at submission.
+    harness.device.poll(wgpu::PollType::wait_indefinitely())?;
     std::thread::sleep(GPU_SETTLE);
     gpu_time::take();
     let (mut ms, mut instructions, mut allocations) = (Vec::new(), Vec::new(), Vec::new());
     for turn in WARMUP..WARMUP + SAMPLES {
+        gpu_time::set_frame(turn);
         let (i0, a0) = (rusage()[31], ALLOCATIONS.load(Ordering::Relaxed));
         let t0 = Instant::now();
         frame(harness, turn)?;
@@ -276,29 +280,17 @@ fn measure(
         instructions.push(rusage()[31].saturating_sub(i0) as f64 / 1e6);
         allocations.push(ALLOCATIONS.load(Ordering::Relaxed).saturating_sub(a0) as f64);
     }
+    gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
     let footprint = footprint_mb();
+    harness.device.poll(wgpu::PollType::wait_indefinitely())?;
     std::thread::sleep(GPU_SETTLE);
-    // wgpu may commit several command buffers a frame, the same number each frame:
-    // a frame's GPU time is the busy time they add together.
-    let buffers = gpu_time::take();
-    let mut gpu_ms: Vec<f64> = match buffers.len() / SAMPLES {
-        per_frame if per_frame > 0 && buffers.len() % SAMPLES == 0 => buffers
-            .chunks(per_frame)
-            .map(|frame| frame.iter().sum())
-            .collect(),
-        _ => Vec::new(),
-    };
-    let (gpu_p50, gpu_p95) = if gpu_ms.len() == SAMPLES {
-        (percentile(&mut gpu_ms, 0.5), percentile(&mut gpu_ms, 0.95))
-    } else {
-        eprintln!(
-            "vello {case}: {} command buffers completed for {SAMPLES} frames; GPU time not reported",
-            buffers.len()
-        );
-        (f64::NAN, f64::NAN)
-    };
+    // wgpu can commit different numbers of buffers for different frames.
+    let mut gpu_ms = gpu_time::take_frames(WARMUP..WARMUP + SAMPLES)
+        .ok_or_else(|| format!("{case}: a sampled frame completed no command buffer"))?;
+    let gpu_p50 = percentile(&mut gpu_ms, 0.5);
+    let gpu_p95 = percentile(&mut gpu_ms, 0.95);
     println!(
-        "vello {case} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} footprint_mb={footprint:.1} gpu_ms_p50={gpu_p50:.3} gpu_ms_p95={gpu_p95:.3}",
+        "vello {case} instructions_m={:.2} ms_p50={:.3} ms_p95={:.3} allocations={:.0} footprint_mb={footprint:.1} gpu_ms_p50={gpu_p50:.3} gpu_ms_p95={gpu_p95:.3} gpu_frames={SAMPLES}",
         percentile(&mut instructions, 0.5),
         percentile(&mut ms, 0.5),
         percentile(&mut ms, 0.95),
