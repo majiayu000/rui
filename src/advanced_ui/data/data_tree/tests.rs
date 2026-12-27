@@ -56,6 +56,49 @@ fn horizontal_arrows_navigate_one_level_and_toggle_only_when_needed() {
 }
 
 #[test]
+fn tree_navigation_and_enter_follow_the_focused_row() {
+    use KeyCode::{ArrowLeft, ArrowRight, End, Enter, Home};
+
+    let tree = ElementId::named("files");
+    let root = ElementId::named("root");
+    let leaf = ElementId::named("leaf");
+    let mut session = mount(Size::new(240.0, 160.0), |_| {
+        data_tree([DataTreeItem::new("root", "Root")
+            .id(root)
+            .child(DataTreeItem::new("leaf", "Leaf").id(leaf))])
+        .id(tree)
+        .accessibility_label("Files")
+        .selected("root")
+    })
+    .expect("mount");
+
+    session.request_focus(Some(root));
+    for (key, expected, value) in [
+        (ArrowRight, leaf, "leaf"),
+        (Enter, leaf, "leaf"),
+        (ArrowLeft, root, "root"),
+        (End, leaf, "leaf"),
+        (Home, root, "root"),
+    ] {
+        assert!(session.dispatch_key_event(&KeyEvent::new(key, Modifiers::none())));
+        let nodes = session.accessibility_tree().unwrap();
+        assert_eq!(
+            nodes.find(tree).unwrap().a11y_value(),
+            Some(value),
+            "{key:?}"
+        );
+        assert_eq!(session.focused_element(), Some(expected), "{key:?}");
+    }
+
+    // The platform can move focus independently of selection.
+    session.request_focus(Some(leaf));
+    assert!(session.dispatch_key_event(&KeyEvent::new(ArrowLeft, Modifiers::none())));
+    assert_eq!(session.focused_element(), Some(root));
+    let nodes = session.accessibility_tree().unwrap();
+    assert_eq!(nodes.find(root).unwrap().a11y_expanded(), Some(true));
+}
+
+#[test]
 fn horizontal_arrows_stay_within_the_branch_and_skip_inactive_children() {
     use StandardAction::{MoveDown, MoveLeft, MoveRight, MoveUp};
 

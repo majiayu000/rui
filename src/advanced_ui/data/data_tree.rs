@@ -390,6 +390,15 @@ impl DataTree {
         cx.request_redraw();
         ActionOutcome::handled("advanced_ui.data_tree")
     }
+
+    fn navigate_to(&mut self, id: ElementId, cx: &mut EventContext) -> ActionOutcome {
+        let outcome = self.select_item_id(id, cx);
+        // Keep Tab on the tree, but move direct row focus so Enter follows it.
+        if outcome.is_handled() && !cx.is_focused(Some(self.id.get())) {
+            cx.request_focus(Some(id));
+        }
+        outcome
+    }
 }
 
 impl crate::advanced_ui::transient::PressState for DataTree {
@@ -598,26 +607,27 @@ impl Element for DataTree {
             _ => return false,
         };
         let Some(row) = target else { return false };
-        self.select_item_id(row.item.id.get(), cx).is_handled()
+        self.navigate_to(row.item.id.get(), cx).is_handled()
     }
 
     fn handle_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
         if !self.state.can_activate() {
             return ActionOutcome::Ignored;
         }
-        if matches!(action, ActionId::Standard(StandardAction::Activate))
-            && let Some(id) = cx.focused_id()
-            && id != self.id.get()
-        {
-            return self.select_item_id(id, cx);
-        }
-        if !cx.focused_id().is_some_and(|id| self.contains_id(id)) {
+        let Some(focus) = cx.focused_id().filter(|&id| self.contains_id(id)) else {
             return ActionOutcome::Ignored;
+        };
+        if focus != self.id.get() && matches!(action, ActionId::Standard(StandardAction::Activate))
+        {
+            return self.select_item_id(focus, cx);
         }
         let visible = self.visible_items();
-        let current = self
-            .selected_value()
-            .and_then(|value| visible.iter().position(|row| row.item.value() == value));
+        let current = if focus == self.id.get() {
+            self.selected_value()
+                .and_then(|value| visible.iter().position(|row| row.item.value() == value))
+        } else {
+            visible.iter().position(|row| row.item.id.get() == focus)
+        };
         let target = match action {
             ActionId::Standard(StandardAction::MoveDown) => {
                 let start = current.map_or(0, |i| i + 1);
@@ -665,7 +675,7 @@ impl Element for DataTree {
         let Some(item) = target else {
             return ActionOutcome::Ignored;
         };
-        self.select_item_id(item.id.get(), cx)
+        self.navigate_to(item.id.get(), cx)
     }
 
     fn contains_id(&self, id: ElementId) -> bool {
