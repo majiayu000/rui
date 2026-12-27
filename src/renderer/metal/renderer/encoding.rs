@@ -163,11 +163,6 @@ impl MetalRenderer {
             }
             self.count_draw(1);
         }
-        let mut scissor = 0;
-        // Sprite references live at buffer 0, which image draws rebind. The
-        // pipeline bound for sprites: `Some(simple)`, or `None` after an image.
-        let mut sprites_bound: Option<bool> = None;
-
         // All instance data of the frame goes in one buffer from the pool.
         let mut layout = BufferLayout::default();
         // The kept tiles stay put even when a label or a quad is added.
@@ -214,6 +209,22 @@ impl MetalRenderer {
         bind(false, 0, edges_at);
         bind(false, 1, paths_at);
 
+        // Images and sprites share these bindings for the whole pass. The
+        // opaque base, if any, was already drawn by the attachment clear.
+        if !frame.images.is_empty() || frame.plan.refs.len() > usize::from(base.is_some()) {
+            bind_vertex_value(encoder, 1, &uniforms);
+            // SAFETY: both pipelines sample with sampler 0.
+            unsafe { encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0) };
+        }
+
+        #[derive(PartialEq)]
+        enum Pipeline {
+            Unset,
+            Sprites(bool),
+            Image,
+        }
+        let mut pipeline = Pipeline::Unset;
+        let mut scissor = 0;
         for &draw in &frame.plan.draws {
             match draw {
                 Draw::Sprites {
@@ -228,19 +239,17 @@ impl MetalRenderer {
                     if count == 0 {
                         continue;
                     }
-                    if sprites_bound.is_none() {
+                    // Buffer 0 switches between sprite references and image instances.
+                    if !matches!(pipeline, Pipeline::Sprites(_)) {
                         bind(true, 0, refs_at);
-                        bind_vertex_value(encoder, 1, &uniforms);
-                        // SAFETY: the sprite shaders sample with sampler 0.
-                        unsafe { encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0) };
                     }
-                    if sprites_bound != Some(simple) {
+                    if pipeline != Pipeline::Sprites(simple) {
                         encoder.setRenderPipelineState(if simple {
                             &self.simple_pipeline
                         } else {
                             &self.sprite_pipeline
                         });
-                        sprites_bound = Some(simple);
+                        pipeline = Pipeline::Sprites(simple);
                     }
                     if scissor != 0 {
                         encoder.setScissorRect(full);
@@ -279,14 +288,15 @@ impl MetalRenderer {
                         encoder.setScissorRect(frame.scissors[image.clip as usize].into());
                         scissor = image.clip;
                     }
-                    encoder.setRenderPipelineState(&self.image_pipeline);
+                    if pipeline != Pipeline::Image {
+                        encoder.setRenderPipelineState(&self.image_pipeline);
+                        pipeline = Pipeline::Image;
+                    }
                     bind_vertex_value(encoder, 0, &image.instance);
-                    bind_vertex_value(encoder, 1, &uniforms);
                     // SAFETY: the image shader samples texture 0 with sampler 0
                     // and draws one quad from the instance bound at 0.
                     unsafe {
                         encoder.setFragmentTexture_atIndex(Some(&image.texture), 0);
-                        encoder.setFragmentSamplerState_atIndex(Some(&self.sampler), 0);
                         encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
                             MTLPrimitiveType::Triangle,
                             0,
@@ -295,7 +305,6 @@ impl MetalRenderer {
                         );
                     }
                     self.count_draw(1);
-                    sprites_bound = None;
                 }
             }
         }

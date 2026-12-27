@@ -208,6 +208,64 @@ fn overlap_order_draws_what_scene_order_draws() {
 }
 
 #[test]
+fn consecutive_images_and_sprites_keep_their_textures_and_clips() {
+    let mut renderer = match MetalRenderer::new() {
+        Ok(renderer) => renderer,
+        Err(RendererError::BackendUnavailable(_)) => return,
+        Err(err) => panic!("metal renderer should initialize: {err}"),
+    };
+    let mut scene = Scene::new();
+    let colors = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [255; 4],
+        [0, 0, 255, 255],
+        [255; 4],
+        [255, 255, 0, 255],
+    ];
+    // The overlap forces this order. The first two images share the pipeline,
+    // then each image switches to or from a simple or rounded sprite.
+    for (i, color) in colors.iter().enumerate() {
+        let bounds = Bounds::from_xywh(i as f32 * 8.0, 0.0, 10.0, 10.0);
+        scene.insert(if i == 2 || i == 4 {
+            Primitive::Quad {
+                bounds,
+                background: Rgba::WHITE,
+                border_color: Rgba::TRANSPARENT,
+                border_widths: Edges::ZERO,
+                corner_radii: if i == 2 {
+                    Corners::ZERO
+                } else {
+                    Corners::all(2.0)
+                },
+            }
+        } else {
+            Primitive::Image {
+                bounds,
+                source: ImageSource::Data {
+                    data: color.to_vec(),
+                    width: 1,
+                    height: 1,
+                },
+                fit: ImageFit::Fill,
+                corner_radii: Corners::ZERO,
+                opacity: 1.0,
+            }
+        });
+    }
+
+    for scale in [1, 2] {
+        let pixels = renderer
+            .capture_frame_pixels_at_scale(&scene, Size::new(50.0, 10.0), scale as f32)
+            .unwrap();
+        for (i, color) in colors.iter().enumerate() {
+            let at = (5 * scale * 50 * scale + (i * 8 + 4) * scale) * 4;
+            assert_eq!(&pixels[at..at + 4], color, "draw {i} at {scale}x");
+        }
+    }
+}
+
+#[test]
 fn opaque_attachment_clear_matches_an_equivalent_drawn_background() {
     let mut renderer = match MetalRenderer::new() {
         Ok(renderer) => renderer,

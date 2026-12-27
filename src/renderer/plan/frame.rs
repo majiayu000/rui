@@ -218,13 +218,22 @@ impl FramePlan {
             pending.extend_from_slice(
                 &self.by_order[starts[level] as usize..starts[level + 1] as usize],
             );
-            loop {
-                pending.retain(|&index| !self.join(index as usize));
-                let Some(&first) = pending.first() else {
-                    break;
-                };
-                pending.remove(0);
-                self.append(first as usize);
+            // An open sprite draw may take sprites from the next level.
+            // An image cannot take anything, so emit consecutive images in
+            // one pass before opening the next sprite draw.
+            while !pending.is_empty() {
+                if matches!(self.draws.last(), Some(Draw::Sprites { .. })) {
+                    pending.retain(|&index| !self.join(index as usize));
+                }
+                let mut taken = 0;
+                for &index in &pending {
+                    self.append(index as usize);
+                    taken += 1;
+                    if matches!(self.draws.last(), Some(Draw::Sprites { .. })) {
+                        break;
+                    }
+                }
+                pending.drain(..taken);
             }
         }
         self.pending = pending;
@@ -387,6 +396,43 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn image_runs_preserve_sprite_joins_across_and_within_levels() {
+        let mut plan = FramePlan::default();
+        glyphs(&mut plan, 0, 1, 0, rect(0.0, 0.0, 60.0, 10.0));
+        let cell = |x| rect(x, 0.0, 10.0, 10.0);
+        plan.push(ItemKind::Image(0), 0, Some(cell(0.0)));
+        plan.push(ItemKind::Image(1), 0, Some(cell(10.0)));
+        glyphs(&mut plan, 1, 1, 1, cell(20.0));
+        glyphs(&mut plan, 2, 1, 0, cell(30.0));
+        plan.push(ItemKind::Image(2), 0, Some(cell(40.0)));
+        glyphs(&mut plan, 3, 1, 1, cell(50.0));
+        plan.plan(60.0, 10.0, |_, _| None);
+
+        assert_eq!(
+            plan.draws,
+            [
+                Draw::Sprites {
+                    pages: Pages::coverage(0),
+                    start: 0,
+                    count: 2,
+                    simple: false
+                },
+                Draw::Image(0),
+                Draw::Image(1),
+                Draw::Sprites {
+                    pages: Pages::coverage(1),
+                    start: 2,
+                    count: 2,
+                    simple: false
+                },
+                Draw::Image(2),
+            ]
+        );
+        let order: Vec<_> = plan.refs.iter().map(|r| r.index & 0x1fff_ffff).collect();
+        assert_eq!(order, [0, 2, 1, 3]);
     }
 
     #[test]
