@@ -390,6 +390,15 @@ impl DataTree {
         cx.request_redraw();
         ActionOutcome::handled("advanced_ui.data_tree")
     }
+
+    fn navigate_to(&mut self, id: ElementId, cx: &mut EventContext) -> ActionOutcome {
+        let outcome = self.select_item_id(id, cx);
+        // Keep Tab on the tree, but move direct row focus so Enter follows it.
+        if outcome.is_handled() && !cx.is_focused(Some(self.id.get())) {
+            cx.request_focus(Some(id));
+        }
+        outcome
+    }
 }
 
 impl crate::advanced_ui::transient::PressState for DataTree {
@@ -579,122 +588,94 @@ impl Element for DataTree {
         cx: &mut EventContext,
         event: &crate::core::event::KeyEvent,
     ) -> bool {
+        use crate::core::event::KeyCode;
         if !self.state.can_activate()
             || event.modifiers != crate::core::event::Modifiers::none()
             || !cx.focused_id().is_some_and(|id| self.contains_id(id))
         {
             return false;
         }
-        let visible_info: Vec<(ElementId, String, bool, bool, bool)> = self
-            .visible_items()
-            .into_iter()
-            .map(|row| {
-                (
-                    row.item.id.get(),
-                    row.item.value.clone(),
-                    !row.item.children.is_empty(),
-                    row.item.expanded,
-                    row.item.can_activate(),
-                )
-            })
-            .collect();
-        let current = self
-            .selected_value
-            .as_deref()
-            .and_then(|val| visible_info.iter().position(|(_, v, _, _, _)| v == val));
-        match event.key {
-            crate::core::event::KeyCode::Home => visible_info
-                .iter()
-                .find(|(_, _, _, _, active)| *active)
-                .is_some_and(|(id, _, _, _, _)| self.select_item_id(*id, cx).is_handled()),
-            crate::core::event::KeyCode::End => visible_info
-                .iter()
-                .rev()
-                .find(|(_, _, _, _, active)| *active)
-                .is_some_and(|(id, _, _, _, _)| self.select_item_id(*id, cx).is_handled()),
-            _ => {
-                let _ = current;
-                false
-            }
-        }
+        let target = match event.key {
+            KeyCode::Home => self
+                .visible_items()
+                .into_iter()
+                .find(|row| row.item.can_activate()),
+            KeyCode::End => self
+                .visible_items()
+                .into_iter()
+                .rfind(|row| row.item.can_activate()),
+            _ => return false,
+        };
+        let Some(row) = target else { return false };
+        self.navigate_to(row.item.id.get(), cx).is_handled()
     }
 
     fn handle_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
         if !self.state.can_activate() {
             return ActionOutcome::Ignored;
         }
-        if matches!(action, ActionId::Standard(StandardAction::Activate))
-            && let Some(id) = cx.focused_id()
-            && id != self.id.get()
-        {
-            return self.select_item_id(id, cx);
-        }
-        if !cx.focused_id().is_some_and(|id| self.contains_id(id)) {
+        let Some(focus) = cx.focused_id().filter(|&id| self.contains_id(id)) else {
             return ActionOutcome::Ignored;
+        };
+        if focus != self.id.get() && matches!(action, ActionId::Standard(StandardAction::Activate))
+        {
+            return self.select_item_id(focus, cx);
         }
-        let visible_info: Vec<(ElementId, String, bool, bool, bool)> = self
-            .visible_items()
-            .into_iter()
-            .map(|row| {
-                (
-                    row.item.id.get(),
-                    row.item.value.clone(),
-                    !row.item.children.is_empty(),
-                    row.item.expanded,
-                    row.item.can_activate(),
-                )
-            })
-            .collect();
-        let current = self
-            .selected_value
-            .as_deref()
-            .and_then(|val| visible_info.iter().position(|(_, v, _, _, _)| v == val));
-        match action {
+        let visible = self.visible_items();
+        let current = if focus == self.id.get() {
+            self.selected_value()
+                .and_then(|value| visible.iter().position(|row| row.item.value() == value))
+        } else {
+            visible.iter().position(|row| row.item.id.get() == focus)
+        };
+        let target = match action {
             ActionId::Standard(StandardAction::MoveDown) => {
                 let start = current.map_or(0, |i| i + 1);
-                visible_info[start..]
+                visible[start..]
                     .iter()
-                    .find(|(_, _, _, _, active)| *active)
-                    .map(|(id, _, _, _, _)| self.select_item_id(*id, cx))
-                    .unwrap_or(ActionOutcome::Ignored)
+                    .find(|row| row.item.can_activate())
+                    .map(|row| row.item)
             }
             ActionId::Standard(StandardAction::MoveUp) => {
-                let end = current.unwrap_or(visible_info.len());
-                visible_info[..end]
+                let end = current.unwrap_or(visible.len());
+                visible[..end]
                     .iter()
-                    .rev()
-                    .find(|(_, _, _, _, active)| *active)
-                    .map(|(id, _, _, _, _)| self.select_item_id(*id, cx))
-                    .unwrap_or(ActionOutcome::Ignored)
+                    .rfind(|row| row.item.can_activate())
+                    .map(|row| row.item)
             }
-            ActionId::Standard(StandardAction::MoveRight) => {
-                if let Some(idx) = current {
-                    let (_, ref val, has_children, expanded, active) = visible_info[idx];
-                    if active
-                        && has_children
-                        && !expanded
-                        && self.set_item_expanded(idx, val, true, cx)
-                    {
-                        return ActionOutcome::handled("advanced_ui.data_tree");
-                    }
+            ActionId::Standard(StandardAction::MoveRight | StandardAction::MoveLeft) => {
+                let Some(index) = current else {
+                    return ActionOutcome::Ignored;
+                };
+                let row = &visible[index];
+                if !row.item.can_activate() {
+                    return ActionOutcome::Ignored;
                 }
-                ActionOutcome::Ignored
-            }
-            ActionId::Standard(StandardAction::MoveLeft) => {
-                if let Some(idx) = current {
-                    let (_, ref val, has_children, expanded, active) = visible_info[idx];
-                    if active
-                        && has_children
-                        && expanded
-                        && self.set_item_expanded(idx, val, false, cx)
-                    {
-                        return ActionOutcome::handled("advanced_ui.data_tree");
-                    }
+                let right = matches!(action, ActionId::Standard(StandardAction::MoveRight));
+                if !row.item.children.is_empty() && row.item.expanded != right {
+                    let value = row.item.value.clone();
+                    return if self.set_item_expanded(index, &value, right, cx) {
+                        ActionOutcome::handled("advanced_ui.data_tree")
+                    } else {
+                        ActionOutcome::Ignored
+                    };
                 }
-                ActionOutcome::Ignored
+                if right {
+                    row.item.children.iter().find(|child| child.can_activate())
+                } else {
+                    // In preorder, the nearest shallower row is the direct parent.
+                    visible[..index]
+                        .iter()
+                        .rfind(|ancestor| ancestor.depth < row.depth)
+                        .map(|ancestor| ancestor.item)
+                }
             }
-            _ => ActionOutcome::Ignored,
-        }
+            _ => None,
+        };
+        let Some(item) = target else {
+            return ActionOutcome::Ignored;
+        };
+        self.navigate_to(item.id.get(), cx)
     }
 
     fn contains_id(&self, id: ElementId) -> bool {
@@ -813,3 +794,6 @@ where
 {
     DataTree::new(roots)
 }
+
+#[cfg(test)]
+mod tests;
