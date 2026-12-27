@@ -252,7 +252,7 @@ impl PathGeometry {
                     next = std::mem::replace(head, index as u32 + 1);
                 }
             }
-            slot.next_entering = next;
+            slot.next = next;
         }
         scratch.reaching.clear();
         for row in 0..band_count {
@@ -299,12 +299,12 @@ impl PathGeometry {
         let (first, last) = (band.first, band.last);
         let count = (last - first + 1) as usize;
 
-        // Each edge crossing the band's rows enters the sweep at the column of
-        // its right end and is wholly right of every column left of its left
-        // end. Edges are visited last first and put at the front of the lists
-        // of those two columns, which so keep the path's order.
+        // Link each edge once, at its rightmost visible column. The tile
+        // that lists it last also adds it to the backdrop for columns to the
+        // left. Only edges that cross no visible column need a separate list.
         continuing.clear();
         let mut leftmost = i64::MAX;
+        let mut end = 0;
         let crossings = &mut crossings[..self.edges.len()];
         let mut starting = std::mem::take(&mut bands[row]);
         let mut from_above = reaching.iter();
@@ -318,7 +318,7 @@ impl PathGeometry {
             };
             let slot = &mut crossings[index as usize];
             if starting != 0 {
-                starting = slot.next_entering;
+                starting = slot.next;
             }
             let id = index + 1;
             let edge = self.edges[index as usize];
@@ -344,20 +344,18 @@ impl PathGeometry {
             // column boundary it can just leave, handled with clipping below.
             if (left >= first) & (left <= right) & (right <= last) {
                 let enter = (right - first) as usize;
-                let leave = (left - first) as usize;
+                end = end.max(enter + 1);
                 leftmost = leftmost.min(left);
                 *slot = Crossing {
-                    leave: leave as u32,
-                    next_entering: std::mem::replace(&mut columns[enter].entering, id),
-                    next_leaving: std::mem::replace(&mut columns[leave].leaving, id),
+                    leave: (left - first) as u32,
+                    next: std::mem::replace(&mut columns[enter].entering, id),
                 };
                 continue;
             }
             if left > last {
                 *slot = Crossing {
                     leave: count as u32,
-                    next_entering: 0,
-                    next_leaving: std::mem::replace(&mut columns[count].leaving, id),
+                    next: std::mem::replace(&mut columns[count].leaving, id),
                 };
                 continue;
             }
@@ -367,22 +365,24 @@ impl PathGeometry {
                 // right of it may be inside up to the area's left side.
                 continue;
             }
-            let mut crossing = Crossing {
-                leave: u32::MAX,
-                next_entering: 0,
-                next_leaving: 0,
+            let leave = if left < first {
+                u32::MAX
+            } else {
+                (left - first) as u32
             };
-            // An edge crossing no column only leaves, into the backdrop.
-            if right >= left {
-                let entering = &mut columns[(right.min(last) - first) as usize].entering;
-                crossing.next_entering = std::mem::replace(entering, id);
-            }
-            if left >= first {
-                crossing.leave = (left - first) as u32;
-                let leaving = &mut columns[crossing.leave as usize].leaving;
-                crossing.next_leaving = std::mem::replace(leaving, id);
-            }
-            *slot = crossing;
+            // A vertical edge on a column boundary only leaves. Its event
+            // still sets the right limit of the sweep, even at the clip.
+            let enter = (right.max(left).min(last) - first) as usize;
+            end = end.max(enter + 1);
+            let head = if right < left {
+                &mut columns[enter].leaving
+            } else {
+                &mut columns[enter].entering
+            };
+            *slot = Crossing {
+                leave,
+                next: std::mem::replace(head, id),
+            };
         }
         std::mem::swap(reaching, continuing);
 
@@ -394,15 +394,10 @@ impl PathGeometry {
         let mut backdrop = Backdrop::default();
         // Skip the empty columns to the right of this band's edges. Edges
         // beyond the clip can already cover the rightmost visible column.
-        let end = if outside != 0 {
+        if outside != 0 {
             backdrop.add_list(outside, crossings, &self.edges, top);
-            count
-        } else {
-            columns[..count]
-                .iter()
-                .rposition(|c| *c != ColumnEdges::default())
-                .map_or(0, |i| i + 1)
-        };
+            end = count;
+        }
 
         let (y0, y1) = (top.max(band.area[1]), bottom.min(band.area[3]));
         let scale = band.scale_factor;
@@ -432,16 +427,21 @@ impl PathGeometry {
                 if let Some((run_x0, run_x1, rows)) = solid.take() {
                     tiles.push(tile(run_x0, run_x1, [0, 0], rows));
                 }
-                // List the edges crossing the column, and keep those that
-                // cross the next one too.
+                // Save this column's backdrop before folding in the edges
+                // that finish here. Keep only those crossing the next column.
+                let rows = *backdrop.rows();
                 let listed = edges.len();
                 let mut kept = 0;
                 for at in 0..active.len() {
                     let index = active[at];
                     let crossing = &crossings[index as usize];
                     edges.push(self.edges[index as usize]);
-                    active[kept] = index;
-                    kept += usize::from(crossing.leave != offset as u32);
+                    if crossing.leave != offset as u32 {
+                        active[kept] = index;
+                        kept += 1;
+                    } else if offset > leftmost {
+                        backdrop.add(self.edges[index as usize], top);
+                    }
                 }
                 active.truncate(kept);
                 while entering != 0 {
@@ -449,11 +449,13 @@ impl PathGeometry {
                     edges.push(self.edges[entering as usize - 1]);
                     if crossing.leave != offset as u32 {
                         active.push(entering - 1);
+                    } else if offset > leftmost {
+                        backdrop.add(self.edges[entering as usize - 1], top);
                     }
-                    entering = crossing.next_entering;
+                    entering = crossing.next;
                 }
                 let crossing = (edges.len() - listed) as u32;
-                tiles.push(tile(x0, x1, [listed as u32, crossing], *backdrop.rows()));
+                tiles.push(tile(x0, x1, [listed as u32, crossing], rows));
             } else {
                 // No entering or leaving edges means the backdrop stays unchanged.
                 while leaving == 0
@@ -476,7 +478,7 @@ impl PathGeometry {
                     }
                 }
             }
-            // Edges starting in this column are wholly right of the next one.
+            // A vertical edge on the boundary covers only columns to its left.
             if offset > leftmost && leaving != 0 {
                 backdrop.add_list(leaving, crossings, &self.edges, top);
             }
@@ -559,12 +561,12 @@ struct Backdrop {
 }
 
 impl Backdrop {
-    /// Adds the list of crossings leaving a column, from `id` on.
+    /// Adds the edges that cross no visible column, from `id` on.
     fn add_list(&mut self, mut id: u32, crossings: &[Crossing], edges: &[[f32; 4]], top: f32) {
         while id != 0 {
             let crossing = &crossings[id as usize - 1];
             self.add(edges[id as usize - 1], top);
-            id = crossing.next_leaving;
+            id = crossing.next;
         }
     }
 
@@ -649,12 +651,11 @@ impl TileScratch {
 struct Crossing {
     /// The column of its left end, `u32::MAX` left of the area.
     leave: u32,
-    /// The next edge in the starting band until the edge first enters the sweep.
-    next_entering: u32,
-    next_leaving: u32,
+    /// Next in the starting band, then in one column list for each band.
+    next: u32,
 }
 
-/// The crossings whose right end is in a column, and those whose left end is.
+/// Edges first listed in a column, and those that only update the backdrop.
 #[derive(Clone, Copy, Default, PartialEq)]
 struct ColumnEdges {
     entering: u32,
