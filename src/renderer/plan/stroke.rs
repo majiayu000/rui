@@ -26,15 +26,17 @@ pub(super) fn stroke_edges(
         }
         let direction = [(x1 - x0) / length, (y1 - y0) / length];
         let [nx, ny] = normal(direction, half_width);
-        if let Some(before) = previous {
-            push_join(from, before, direction, half_width, edges);
+        let (left, right) = if let Some(before) = previous {
+            push_join(from, before, direction, half_width, edges)
         } else {
-            push_edge([x0 - nx, y0 - ny], [x0 + nx, y0 + ny], edges);
-        }
-        // The two long sides of the rectangle, wound negatively. Its end
-        // cap depends on the next segment, if any.
-        push_edge([x0 + nx, y0 + ny], [x1 + nx, y1 + ny], edges);
-        push_edge([x1 - nx, y1 - ny], [x0 - nx, y0 - ny], edges);
+            let (left, right) = ([x0 + nx, y0 + ny], [x0 - nx, y0 - ny]);
+            push_edge(right, left, edges);
+            (left, right)
+        };
+        // Keep both sides last, including any that round to a point. The
+        // next miter can extend either side to its tip.
+        edges.push([left[0], left[1], x1 + nx, y1 + ny]);
+        edges.push([x1 - nx, y1 - ny, right[0], right[1]]);
         previous = Some(direction);
         from = to;
     }
@@ -52,13 +54,15 @@ fn normal([dx, dy]: [f32; 2], half_width: f32) -> [f32; 2] {
 /// Each side of the wedge from the corner to an outer vertex runs along
 /// half a rectangle cap in the opposite direction. Those two halves cancel
 /// exactly. Keep the inner halves, including their overlap on sharp turns.
+/// Return where the two sides of the outgoing segment start.
 fn push_join(
     corner: [f32; 2],
     before: [f32; 2],
     after: [f32; 2],
     half_width: f32,
     edges: &mut Vec<[f32; 4]>,
-) {
+) -> ([f32; 2], [f32; 2]) {
+    let incoming = edges.len() - 2;
     let [x, y] = corner;
     let [ax, ay] = normal(before, half_width);
     let [bx, by] = normal(after, half_width);
@@ -69,7 +73,7 @@ fn push_join(
         // No wedge on a straight line or reversal: keep both caps.
         push_edge(a0, a1, edges);
         push_edge(b1, b0, edges);
-        return;
+        return (b0, b1);
     }
     let (outer_start, outer_end, side) = if turn > 0.0 {
         push_edge(a0, corner, edges);
@@ -88,10 +92,18 @@ fn push_join(
     if sin_half > 1e-6 && 1.0 / sin_half <= MITER_LIMIT && bisector_length > 0.0 {
         let reach = half_width / (bisector_length * sin_half);
         let tip = [x + bisector[0] * reach, y + bisector[1] * reach];
-        push_edge(outer_start, tip, edges);
-        push_edge(tip, outer_end, edges);
+        // The two outer sides meet at the tip. Extend them to their
+        // intersection instead of tiling two extra collinear edges.
+        if turn > 0.0 {
+            edges[incoming + 1][..2].copy_from_slice(&tip);
+            (b0, tip)
+        } else {
+            edges[incoming][2..].copy_from_slice(&tip);
+            (tip, b1)
+        }
     } else {
         push_edge(outer_start, outer_end, edges);
+        (b0, b1)
     }
 }
 
@@ -157,6 +169,32 @@ mod tests {
                 let tip = winding(&edges, [x + 2.5, y - sign * 0.625]);
                 assert_ne!(inside, 0);
                 assert_eq!(tip, if miter { inside } else { 0 }, "{points:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn successive_miters_share_their_outer_sides_and_keep_both_inner_caps() {
+        let mut edges = Vec::new();
+        let points = [[1., 1.], [9., 1.], [9., 1.], [9., 9.], [17., 9.]];
+        for reverse in [false, true] {
+            let mut points = points;
+            if reverse {
+                points.reverse();
+            }
+            edges.clear();
+            stroke_edges(points, 1., &mut edges);
+            // Two sides per segment, both end caps and two inner halves
+            // per join. Each miter extends the two incident sides.
+            assert_eq!(edges.len(), 12);
+            for point in [[9.5, 0.5], [8.5, 9.5], [9., 5.]] {
+                assert_eq!(winding(&edges, point), -1, "{point:?}");
+            }
+            for point in [[8.5, 1.5], [9.5, 8.5]] {
+                assert_eq!(winding(&edges, point), -2, "{point:?}");
+            }
+            for point in [[10.5, 0.5], [7.5, 9.5]] {
+                assert_eq!(winding(&edges, point), 0, "{point:?}");
             }
         }
     }
