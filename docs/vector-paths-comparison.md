@@ -126,8 +126,8 @@ instances (5 interleaved runs each, medians 0.940, 0.830, 0.753 ms).
 ### What the original measurements show
 
 - On `paths`, Vello used 7.81–8.52 M instructions per frame and RUI used
-  8.71 M. Both retained the unchanged geometry. Vello made 571 allocations
-  per frame and RUI made 21.
+  8.71–8.73 M. Both retained the unchanged geometry. Vello made 571–572
+  allocations per frame and RUI made 21.
 - On `paths_icons`, RUI used 5.04–5.05 M instructions and Vello used
   5.70–5.99 M. RUI kept each icon in a single `Picture`.
 - Encoding all 2 700 shapes again cost Vello extra work on `paths`, but
