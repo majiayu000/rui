@@ -520,6 +520,31 @@ fn fractional_stroke_join_keeps_the_area_of_both_rectangles_and_the_wedge() {
 }
 
 #[test]
+fn solid_runs_stop_at_column_boundaries_with_only_leaving_edges() {
+    let path = geometry(
+        &[
+            (0.0, 0.0),
+            (64.0, 0.0),
+            (64.0, 16.0),
+            (0.0, 16.0),
+            (0.0, 0.0),
+            (96.0, 0.0),
+            (160.0, 0.0),
+            (160.0, 16.0),
+            (96.0, 16.0),
+            (96.0, 0.0),
+        ],
+        None,
+    );
+    let (tiles, edges) = tiled(&path, [0.0, 0.0, 160.0, 16.0]);
+    assert!(edges.is_empty());
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(tiles[0].bounds, [96.0, 0.0, 64.0, 16.0]);
+    assert_eq!(tiles[1].bounds, [0.0, 0.0, 64.0, 16.0]);
+    assert!(tiles.iter().all(|tile| tile.backdrop == [1.0; TILE]));
+}
+
+#[test]
 fn a_bands_last_event_can_leave_without_entering_or_lie_beyond_the_clip() {
     // The top half reaches exactly to a tile side. The bottom half extends
     // beyond the visible area. Neither right edge crosses any visible tile.
