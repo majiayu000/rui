@@ -1,15 +1,20 @@
 # RUI Examples Guide
 
-This guide walks through the example applications included with RUI.
+For a new project, use the [standalone quick start](../README.md#build-your-own-desktop-app).
+The commands below run examples from a checkout of RUI.
 
 ## Running Examples
 
 ```bash
-# Clone the repository
-git clone https://github.com/majiayu000/rui
+git clone https://github.com/majiayu000/rui.git
 cd rui
+```
 
-# Run an example
+On macOS, run one of the following commands. On Linux or Windows, add
+`--features winit` to enable the experimental runner, for example
+`cargo run --example counter --features winit`.
+
+```bash
 cargo run --example hello_world
 cargo run --example counter
 cargo run --example dashboard
@@ -264,21 +269,23 @@ Animation::new(Duration::from_millis(500))
 
 ## Creating Your Own App
 
+Use the [quick start](../README.md#build-your-own-desktop-app) to create a project
+and add `ruikit`. Put the first two blocks together in `src/main.rs` and run
+`cargo run` to see the header and welcome message.
+
 ### Step 1: Basic Structure
 
 ```rust
 use rui::prelude::*;
 
 fn main() {
-    App::new().run(|cx| {
-        app_root()
-    });
+    App::new().run(|_| app_root());
 }
 
 fn app_root() -> Div {
     div()
-        .w(800.0)
-        .h(600.0)
+        .w_full()
+        .h_full()
         .bg(Color::hex(0x1a1a2e))
         .flex_col()
         .child(header())
@@ -318,6 +325,9 @@ fn content() -> Div {
 
 ### Step 3: Add Interactivity
 
+Add `.child(button_row())` after `.child(content())` in `app_root` and
+append this function. Click either button to see its message in the terminal.
+
 ```rust
 fn button_row() -> Div {
     div()
@@ -338,8 +348,16 @@ fn button_row() -> Div {
 
 ### Step 4: Scroll Long Content
 
+Replace `content` with this function. Each row keeps its height with
+`.flex_shrink(0.0)`. Scroll over the list to reach item 20.
+
 ```rust
-fn activity(rows: Vec<Div>) -> ScrollView {
+fn content() -> ScrollView {
+    let rows = (1..=20).map(|n| {
+        div()
+            .flex_shrink(0.0)
+            .child(text(format!("Item {n}")).size(18.0).color(Color::WHITE))
+    });
     scroll_view()
         .h(300.0)
         .accessibility_label("Activity")
@@ -424,7 +442,7 @@ fn responsive_grid() -> Div {
 ### Common Issues
 
 1. **Black Screen**
-   - Check that you're running on macOS with Metal support
+   - Check the [platform requirements](../README.md#build-your-own-desktop-app) and enable `winit` on Linux or Windows
    - Ensure the app has a root element with dimensions
 
 2. **Layout Issues**
