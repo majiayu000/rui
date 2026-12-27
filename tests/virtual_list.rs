@@ -1,7 +1,10 @@
+use rui::Color;
 use rui::advanced_ui::Button;
 use rui::core::event::{Modifiers, ScrollEvent};
+use rui::core::frame_pipeline::FramePipeline;
 use rui::core::{ElementId, Point, Size, View, ViewContext};
-use rui::elements::{VirtualList, VirtualListHandle, virtual_list};
+use rui::elements::{VirtualList, VirtualListHandle, div, scroll_view, virtual_list};
+use rui::renderer::{Primitive, Scene};
 use rui::testing::mount_view;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -68,6 +71,259 @@ fn has_row(session: &Session, index: usize) -> bool {
         .expect("accessibility tree")
         .find(row_id(index))
         .is_some()
+}
+
+#[test]
+fn overscan_keeps_row_contents_and_clicks_centered_in_a_flex_viewport() {
+    let handle = VirtualListHandle::new();
+    let clicked = Rc::new(Cell::new(None));
+    let mut session = rui::testing::mount(Size::new(100.0, 60.0), |_| {
+        let clicked = Rc::clone(&clicked);
+        div().flex_col().w(100.0).h(60.0).child(
+            virtual_list(&handle, 100, ROW, move |index| {
+                let clicked = Rc::clone(&clicked);
+                let row = div().flex_row().items_center();
+                let row = if index.is_multiple_of(2) {
+                    row.h(ROW)
+                } else {
+                    row
+                };
+                row.child(
+                    div()
+                        .w(10.0)
+                        .h(4.0)
+                        .bg(Color::WHITE)
+                        .on_click(move || clicked.set(Some(index))),
+                )
+            })
+            .w(100.0)
+            .flex_grow(1.0),
+        )
+    })
+    .expect("mount list");
+    for first in [0, 50, 97] {
+        handle.scroll_to(first as f32 * ROW);
+        session.frame().expect("frame");
+        let markers: Vec<_> = session
+            .primitives()
+            .iter()
+            .filter_map(|primitive| match primitive {
+                Primitive::Quad { bounds, .. } if bounds.width() == 10.0 => Some(bounds.y()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(markers, [8.0, 28.0, 48.0], "first visible row {first}");
+        let center = Point::new(5.0, 30.0);
+        session.pointer_down(center);
+        session.pointer_up(center);
+        assert_eq!(clicked.take(), Some(first + 1));
+    }
+}
+
+#[test]
+fn overscan_does_not_add_scroll_range_to_the_parent() {
+    let handle = VirtualListHandle::new();
+    handle.scroll_to(50.0 * ROW);
+    let size = Size::new(100.0, 60.0);
+    for (width, height) in [(100.0, 60.0), (100.0, 80.0), (140.0, 60.0)] {
+        let list = virtual_list(&handle, 100, ROW, |_| div().w(140.0).h(ROW)).w(width);
+        let list = if height > size.height {
+            list.h(height)
+        } else {
+            list.h_full()
+        };
+        let mut parent = scroll_view().both().w(100.0).h(60.0).child(list);
+        let mut tree = taffy::TaffyTree::new();
+        let bounds = FramePipeline::layout_root(&mut parent, &mut tree, size).expect("layout");
+        FramePipeline::paint_root(&mut parent, &tree, &mut Scene::new(), bounds);
+        let metrics = parent.scroll_metrics().expect("measured scroll range");
+        assert_eq!(metrics.max_x, width - size.width);
+        assert_eq!(metrics.max_y, height - size.height);
+    }
+}
+
+#[test]
+fn lists_reach_the_last_row_in_a_parent_taller_than_the_window() {
+    for parent in ["fixed", "scroll", "minimum", "percent", "centered"] {
+        for fill in [false, true] {
+            let handle = VirtualListHandle::new();
+            let clicked = Rc::new(Cell::new(None));
+            let mut session = rui::testing::mount(Size::new(100.0, 60.0), |_| {
+                let clicked = clicked.clone();
+                let list = virtual_list(&handle, 4, ROW, move |index| {
+                    let hit = clicked.clone();
+                    div()
+                        .h(ROW)
+                        .bg(Color::WHITE)
+                        .on_click(move || hit.set(Some(index)))
+                })
+                .w(100.0);
+                let list = if fill { list.h_full() } else { list };
+                let column = div().flex_col().w(100.0);
+                let inner: rui::elements::AnyElement = match parent {
+                    "centered" => column.flex_row().h(80.0).items_center().child(list).into(),
+                    "scroll" => scroll_view().w(100.0).h(80.0).child(list).into(),
+                    "minimum" => column.h_full().min_h(80.0).child(list).into(),
+                    "percent" => column.h_percent(400.0 / 3.0).child(list).into(),
+                    _ => column.h(80.0).child(list).into(),
+                };
+                scroll_view().w(100.0).h(60.0).offset(0.0, ROW).child(inner)
+            })
+            .expect("mount scroll view");
+            assert!(session.primitives().iter().any(|primitive| matches!(
+                primitive, Primitive::Quad { bounds, .. } if bounds.y() == 40.0 && bounds.height() == ROW
+            )), "last row in {parent}, fill={fill}");
+            let bottom = Point::new(5.0, 50.0);
+            session.pointer_down(bottom);
+            session.pointer_up(bottom);
+            assert_eq!(
+                clicked.get(),
+                Some(3),
+                "last click in {parent}, fill={fill}"
+            );
+        }
+    }
+}
+
+#[test]
+fn auto_height_root_does_not_grow_with_its_overscan() {
+    let handle = VirtualListHandle::new();
+    let mut list = virtual_list(&handle, 100_000, ROW, |_| div().h(12.0)).w(100.0);
+    for height in [60.0, 60.0, 60.0, 40.0] {
+        let size = Size::new(100.0, height);
+        let mut tree = taffy::TaffyTree::new();
+        let bounds = FramePipeline::layout_root(&mut list, &mut tree, size).expect("layout");
+        FramePipeline::paint_root(&mut list, &tree, &mut Scene::new(), bounds);
+        assert_eq!(bounds.height(), height);
+        assert!(list.built_rows().len() <= 5);
+    }
+}
+
+#[test]
+fn an_auto_height_column_does_not_expand_with_the_built_rows() {
+    for fill in [false, true] {
+        let handle = VirtualListHandle::new();
+        let mut session = rui::testing::mount(Size::new(100.0, 60.0), |_| {
+            let list = virtual_list(&handle, 100, ROW, |_| div().h(12.0)).w(100.0);
+            div()
+                .flex_col()
+                .w(100.0)
+                .child(if fill { list.h_full() } else { list })
+        })
+        .expect("mount column");
+        for offset in [0.0, 0.0, 241.0, 241.0] {
+            handle.scroll_to(offset);
+            session.frame().expect("frame");
+            assert_eq!(session.root_bounds().height(), 60.0);
+        }
+    }
+}
+
+#[test]
+fn a_growing_parent_does_not_cap_the_list_at_its_initial_height() {
+    for basis in [0.0, ROW] {
+        let handle = VirtualListHandle::new();
+        let session = rui::testing::mount(Size::new(100.0, 60.0), |_| {
+            let list = virtual_list(&handle, 100, ROW, |_| div().h(ROW).bg(Color::WHITE))
+                .w(100.0)
+                .h_full();
+            div().flex_col().w(100.0).h(60.0).child(
+                div()
+                    .flex_col()
+                    .w(100.0)
+                    .h(basis)
+                    .flex_grow(1.0)
+                    .child(list),
+            )
+        })
+        .expect("mount growing column");
+        let rows = session.primitives().iter().filter(|primitive| matches!(
+            primitive, Primitive::Quad { bounds, .. } if bounds.width()==100.0 && bounds.height()==ROW
+        )).count();
+        assert_eq!(rows, 3);
+    }
+}
+
+#[test]
+fn auto_height_lists_stretch_across_a_row_even_when_empty() {
+    for count in [0, 1, 2, 4] {
+        let handle = VirtualListHandle::new();
+        let session = rui::testing::mount(Size::new(100.0, 60.0), |_| {
+            let list = virtual_list(&handle, count, ROW, |_| div().h(ROW))
+                .w(80.0)
+                .bg(Color::WHITE)
+                .scrollbar(rui::elements::ScrollbarVisibility::Always);
+            div().w(100.0).h(120.0).flex_row().child(list)
+        })
+        .expect("mount horizontal list");
+        let quad = |width| {
+            session.primitives().iter().any(|primitive| matches!(
+            primitive, Primitive::Quad { bounds, .. } if bounds.width() == width && bounds.height() == 120.0
+        ))
+        };
+        assert!(quad(80.0), "background for {count} rows");
+        assert!(quad(8.0), "scrollbar for {count} rows");
+    }
+}
+
+#[test]
+fn a_growing_short_list_leaves_room_for_a_shrinkable_header() {
+    let handle = VirtualListHandle::new();
+    let session = rui::testing::mount(Size::new(100.0, 60.0), |_| {
+        div()
+            .w(100.0)
+            .h(60.0)
+            .flex_col()
+            .child(div().h(ROW))
+            .child(virtual_list(&handle, 1, ROW, |_| div().bg(Color::WHITE)).flex_grow(1.0))
+    })
+    .expect("mount short list");
+    assert!(session.primitives().iter().any(|primitive| matches!(
+        primitive, Primitive::Quad { bounds, .. } if bounds.y() == ROW && bounds.height() == ROW
+    )));
+}
+
+#[test]
+fn all_lists_use_the_measured_viewport_on_the_first_resized_frame() {
+    let handles = [VirtualListHandle::new(), VirtualListHandle::new()];
+    for handle in &handles {
+        handle.scroll_to_item(99);
+    }
+    let mut session = rui::testing::mount(Size::new(200.0, 60.0), |cx| {
+        let mut root = div().flex_row().w(200.0).h_full();
+        for handle in &handles {
+            let list = virtual_list(handle, 100, ROW, |_| div().h(ROW).bg(Color::WHITE))
+                .w(100.0)
+                .h_full();
+            root = root.child(
+                div()
+                    .flex_col()
+                    .w(100.0)
+                    .h(cx.viewport_size().height)
+                    .child(div().h(ROW).flex_shrink(0.0))
+                    .child(list),
+            );
+        }
+        root
+    })
+    .expect("mount two lists");
+    for handle in &handles {
+        assert_eq!(handle.offset(), 98.0 * ROW);
+    }
+    session.resize(Size::new(200.0, 120.0));
+    session.frame().expect("first frame after growing");
+    for handle in &handles {
+        assert_eq!(handle.offset(), 95.0 * ROW);
+    }
+    let rows = session
+        .primitives()
+        .iter()
+        .filter(|primitive| {
+            matches!(primitive, Primitive::Quad { bounds, .. }
+            if bounds.width() == 100.0 && bounds.height() == ROW)
+        })
+        .count();
+    assert_eq!(rows, 10);
 }
 
 #[test]
@@ -139,9 +395,7 @@ fn scrollbar(session: &Session) -> Option<(rui::Bounds, rui::Bounds)> {
         .primitives()
         .iter()
         .filter_map(|primitive| match primitive {
-            rui::renderer::Primitive::Quad { bounds, .. }
-                if bounds.x() == 192.0 && bounds.width() == 8.0 =>
-            {
+            Primitive::Quad { bounds, .. } if bounds.x() == 192.0 && bounds.width() == 8.0 => {
                 Some(*bounds)
             }
             _ => None,

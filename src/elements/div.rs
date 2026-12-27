@@ -79,6 +79,12 @@ impl Div {
         self
     }
 
+    pub(super) fn set_fixed_height(&mut self, height: f32) {
+        self.style.set_height_dimension(height);
+        self.style.set_min_height_dimension(height);
+        self.style.set_max_height_dimension(height);
+    }
+
     pub fn h(mut self, height: f32) -> Self {
         self.style.set_height_dimension(height);
         self
