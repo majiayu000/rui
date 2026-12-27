@@ -46,13 +46,14 @@ impl FramePipeline {
         viewport_size: Size,
         focused: &mut Option<ElementId>,
     ) -> Result<Bounds, FramePipelineError> {
-        text_measurer.begin_frame();
-        let mut layout_cx = LayoutContext::retained(taffy, viewport_size, text_measurer, nodes);
-        layout_cx.focused = *focused;
-        let root_node = root.layout(&mut layout_cx);
-        *focused = layout_cx.focused;
-        Self::compute_root_layout(layout_cx, root_node, viewport_size)?;
-        Self::root_bounds(taffy, root_node)
+        Self::layout_root_in(
+            root,
+            taffy,
+            Some(nodes),
+            text_measurer,
+            viewport_size,
+            focused,
+        )
     }
 
     pub fn layout_root_with_text_measurer<E>(
@@ -64,12 +65,46 @@ impl FramePipeline {
     where
         E: Element,
     {
-        taffy.clear();
+        Self::layout_root_in(root, taffy, None, text_measurer, viewport_size, &mut None)
+    }
+
+    fn layout_root_in<E: Element>(
+        root: &mut E,
+        taffy: &mut TaffyTree<ElementId>,
+        mut nodes: Option<&mut LayoutNodes>,
+        text_measurer: &mut TextMeasureCache,
+        viewport_size: Size,
+        focused: &mut Option<ElementId>,
+    ) -> Result<Bounds, FramePipelineError> {
         text_measurer.begin_frame();
-        let mut layout_cx = LayoutContext::with_text_measurer(taffy, viewport_size, text_measurer);
-        let root_node = root.layout(&mut layout_cx);
-        Self::compute_root_layout(layout_cx, root_node, viewport_size)?;
-        Self::root_bounds(taffy, root_node)
+        // A list chooses rows before flex sizing. If the final viewport needs
+        // different rows, correct all affected lists in one more layout pass.
+        let mut retry = false;
+        loop {
+            let mut cx = match nodes.as_deref_mut() {
+                Some(nodes) => LayoutContext::retained(taffy, viewport_size, text_measurer, nodes),
+                None => {
+                    taffy.clear();
+                    LayoutContext::with_text_measurer(taffy, viewport_size, text_measurer)
+                }
+            };
+            cx.focused = *focused;
+            let root_node = root.layout(&mut cx);
+            *focused = cx.focused;
+            let lists = std::mem::take(&mut cx.list_viewports);
+            for list in &lists {
+                list.fit_parent(cx.taffy);
+            }
+            Self::compute_root_layout(cx, root_node, viewport_size)?;
+            let mut changed = false;
+            for list in lists {
+                changed |= list.update(taffy, retry);
+            }
+            if !changed {
+                return Self::root_bounds(taffy, root_node);
+            }
+            retry = true;
+        }
     }
 
     fn compute_root_layout(

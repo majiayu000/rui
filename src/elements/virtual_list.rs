@@ -8,16 +8,17 @@ use crate::core::style::{
     Background, Corners, Dimension as StyleDimension, FlexDirection, Overflow, Style,
 };
 use crate::core::text_editing::{TextInputCommand, TextInputEvent};
-use crate::elements::ScrollbarVisibility;
 use crate::elements::element::{
     AnyElement, Element, EventContext, LayoutContext, PaintContext, PointerEvent, PointerEventKind,
     StableId, dispatch_action_to_children, style_to_taffy,
 };
+use crate::elements::{Div, ScrollbarVisibility};
 use crate::renderer::Primitive;
 use crate::renderer::text::TextMeasureCache;
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+use taffy::TraversePartialTree as _;
 use taffy::prelude::*;
 
 /// Rows built beyond each edge of the view, so a short scroll shows built rows.
@@ -36,6 +37,61 @@ struct ScrollState {
     drag: Option<f32>,
     /// A row to bring into view at the next layout.
     pending_item: Option<usize>,
+}
+
+/// The parent can assign a different height after the list has chosen rows.
+/// Keep the original scroll request until we know which rows are needed.
+pub(crate) struct ListViewport {
+    node: NodeId,
+    handle: VirtualListHandle,
+    estimated: f32,
+    intrinsic_height: Option<f32>,
+    offset: f32,
+    item: Option<usize>,
+}
+
+impl ListViewport {
+    /// A growing or stretched list already gets its height from its parent.
+    /// Other long lists may need more than the window in a scroll container.
+    pub(crate) fn fit_parent(&self, tree: &mut taffy::TaffyTree<ElementId>) {
+        let (Some(height), Some(parent)) = (self.intrinsic_height, tree.parent(self.node)) else {
+            return;
+        };
+        let parent = tree.style(parent).expect("list parent");
+        let style = tree.style(self.node).expect("list viewport");
+        let fills_height = match parent.flex_direction {
+            taffy::FlexDirection::Column | taffy::FlexDirection::ColumnReverse => {
+                style.flex_grow > 0.0
+            }
+            _ => matches!(parent.align_items, None | Some(taffy::AlignItems::Stretch)),
+        };
+        if !fills_height {
+            let mut style = style.clone();
+            style.size.height = Dimension::Percent(1.0);
+            style.max_size.height = Dimension::Length(height);
+            tree.set_style(self.node, style).expect("list viewport");
+        }
+    }
+
+    pub(crate) fn update(self, tree: &taffy::TaffyTree<ElementId>, retry: bool) -> bool {
+        let height = tree
+            .layout(self.node)
+            .expect("virtual list viewport")
+            .size
+            .height;
+        let mut state = self.handle.0.borrow_mut();
+        state.viewport_height = height;
+        if height > 0.0 && (retry || height == self.estimated) {
+            return false;
+        }
+        // A smaller viewport is already covered unless it changes a scroll request.
+        if height < self.estimated && state.offset == self.offset && self.item.is_none() {
+            return false;
+        }
+        state.offset = self.offset;
+        state.pending_item = self.item;
+        height > 0.0
+    }
 }
 
 /// The scroll position of a [`VirtualList`].
@@ -117,9 +173,9 @@ pub fn virtual_list<E: Into<AnyElement>>(
     row_height: f32,
     row: impl Fn(usize) -> E + 'static,
 ) -> VirtualList {
-    // Hidden overflow keeps the rows from growing the list to their total height.
     let style = Style {
         flex_direction: FlexDirection::Column,
+        flex_shrink: 1.0,
         overflow_x: Overflow::Hidden,
         overflow_y: Overflow::Hidden,
         ..Style::default()
@@ -327,13 +383,14 @@ impl Element for VirtualList {
             if state.viewport_height > 0.0 {
                 state.viewport_height
             } else {
-                // Not painted yet: the window bounds how tall the list can be.
-                cx.available_space.height
+                self.style.height.unwrap_or(cx.available_space.height)
             }
         };
-        let offset = {
+        let (offset, requested, item) = {
             let mut state = self.handle.0.borrow_mut();
-            if let Some(index) = state.pending_item.take()
+            let requested = state.offset;
+            let item = state.pending_item.take();
+            if let Some(index) = item
                 && self.count > 0
             {
                 let top = index.min(self.count - 1) as f32 * self.row_height;
@@ -344,7 +401,7 @@ impl Element for VirtualList {
                 }
             }
             state.offset = state.offset.min(self.max_offset(viewport_height)).max(0.0);
-            state.offset
+            (state.offset, requested, item)
         };
 
         let range = self.rows_in_view(offset, viewport_height);
@@ -363,17 +420,79 @@ impl Element for VirtualList {
                 {
                     return row;
                 }
-                (self.row)(index)
+                let mut row = (self.row)(index);
+                // Apply the constraint before layout so rebuilding a container
+                // row can reuse its cached layout, even with an auto height.
+                if let Some(div) = row.downcast_mut::<Div>() {
+                    div.set_fixed_height(self.row_height);
+                }
+                row
             })
             .collect();
         self.first_row = range.start;
         // Rows take their row index as position, so scrolling keeps identities.
         self.row_nodes = (range.start as u64..)
             .zip(self.rows.iter_mut())
-            .map(|(index, row)| cx.layout_child_at(index, row))
+            .map(|(index, row)| {
+                let node = cx.layout_child_at(index, row);
+                // A leaf is painted directly in row_bounds. Only containers
+                // need their descendants laid out at that height.
+                if cx.taffy.child_count(node) == 0 {
+                    return node;
+                }
+                let height = Dimension::Length(self.row_height);
+                let style = cx.taffy.style(node).expect("virtual list row");
+                if style.min_size.height != height || style.max_size.height != height {
+                    let mut style = style.clone();
+                    style.min_size.height = height;
+                    style.max_size.height = height;
+                    cx.taffy.set_style(node, style).expect("virtual list row");
+                }
+                node
+            })
             .collect();
-        cx.new_with_children(style_to_taffy(&self.style), &self.row_nodes)
-            .expect("Failed to create virtual list layout node")
+        // Extra rows scroll inside this viewport, never in its ancestors.
+        let mut style = style_to_taffy(&self.style);
+        style.overflow = taffy::Point {
+            x: taffy::Overflow::Hidden,
+            y: taffy::Overflow::Hidden,
+        };
+        // Fit the parent along either flex axis without shrinking explicit sizes.
+        style.min_size = style.size.map(|size| match size {
+            Dimension::Length(_) => size,
+            _ => Dimension::Auto,
+        });
+        // Keep the natural height independent of the number of prebuilt rows.
+        // A definite height supplied by the parent still sizes the viewport.
+        let content_height = self.count as f32 * self.row_height;
+        let intrinsic_height = (style.size.height == Dimension::Auto
+            && content_height > cx.available_space.height)
+            .then_some(content_height);
+        let rows = taffy::Style {
+            display: taffy::Display::Block,
+            size: taffy::Size {
+                width: Dimension::Percent(1.0),
+                height: Dimension::Length(content_height.min(cx.available_space.height)),
+            },
+            overflow: style.overflow,
+            flex_shrink: 0.0,
+            ..Default::default()
+        };
+        let content = cx
+            .new_with_children(rows, &self.row_nodes)
+            .expect("virtual list content");
+        let node = cx
+            .new_with_children(style, &[content])
+            .expect("Failed to create virtual list layout node");
+        cx.list_viewports.push(ListViewport {
+            node,
+            handle: self.handle.clone(),
+            estimated: viewport_height,
+            intrinsic_height,
+            offset: requested,
+            item,
+        });
+        node
     }
 
     fn paint(&mut self, cx: &mut PaintContext) {
