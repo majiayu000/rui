@@ -142,33 +142,64 @@ impl FramePipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::entity::Entity;
     use crate::core::{View, ViewContext};
-    use crate::elements::{Div, div};
+    use crate::elements::{Div, div, view};
     use crate::testing::mount_view;
 
     #[test]
     fn root_notification_during_rebuild_reaches_the_next_layout() {
-        struct Panel(u32);
+        #[derive(Default)]
+        struct Panel {
+            renders: u32,
+            observed: bool,
+            child: Option<Entity<Child>>,
+        }
+
+        struct Child(Entity<Panel>);
+
+        impl View for Child {
+            type Element = Div;
+
+            fn render(&mut self, cx: &mut ViewContext<Self>) -> Div {
+                let _ = cx.app().get(self.0);
+                div()
+            }
+        }
 
         impl View for Panel {
             type Element = Div;
 
             fn render(&mut self, cx: &mut ViewContext<Self>) -> Div {
-                self.0 += 1;
-                if self.0 == 2 {
+                self.renders += 1;
+                if self.renders == 2 {
                     cx.notify();
                 }
-                div().w(20.0 * self.0 as f32).h(20.0)
+                let panel = div().w(20.0 * self.renders as f32).h(20.0);
+                if !self.observed {
+                    return panel;
+                }
+                let parent = cx.entity();
+                let child = *self
+                    .child
+                    .get_or_insert_with(|| cx.app_mut().new_view(Child(parent)));
+                panel.child(view(child))
             }
         }
 
-        let mut session = mount_view(Size::new(120.0, 80.0), Panel(0)).expect("mount");
-        assert_eq!(session.root_bounds().width(), 20.0);
-        session.app_context_mut().request_rebuild();
-        session.frame().expect("rebuild");
-        assert_eq!(session.root_bounds().width(), 40.0);
-        session.frame().expect("notified frame");
-        assert_eq!(session.root_bounds().width(), 60.0);
-        assert!(!session.app_context().has_frame_work());
+        for observed in [false, true] {
+            let panel = Panel {
+                observed,
+                ..Panel::default()
+            };
+            let mut session = mount_view(Size::new(120.0, 80.0), panel).expect("mount");
+            assert_eq!(session.root_bounds().width(), 20.0);
+            session.app_context_mut().request_rebuild();
+            session.frame().expect("rebuild");
+            assert_eq!(session.root_bounds().width(), 40.0);
+            session.frame().expect("notified frame");
+            assert_eq!(session.root_bounds().width(), 60.0, "observed: {observed}");
+            assert!(!session.app_context().has_frame_work());
+        }
     }
 }

@@ -85,11 +85,12 @@ impl FramePipeline {
         // frame works out what renders, so every view that reads it does.
         context.apply_child_view_updates();
         let notified: Vec<EntityId> = context.frame.pending_updates.drain().collect();
-        // Views render again for what they read. The root is built again only
-        // when asked to, or for an entity it read or no view read.
+        let root_id = context.frame.runtime_view_notifier.as_ref().map(|v| v.0);
         let mut full = std::mem::take(&mut context.frame.explicit_rebuild) || notified.is_empty();
         let mut dirty = DirtyViews::default();
         for entity in notified {
+            // The root must render for its own notification even if a child read it.
+            full |= Some(entity) == root_id;
             match context.views_notified_by(entity) {
                 Some(views) => dirty.extend(views.iter().copied()),
                 None => {
@@ -107,12 +108,10 @@ impl FramePipeline {
             }
             // Children see listener updates below. The root must keep
             // notifications for itself and its reads until the next frame.
-            let root_id = context.frame.runtime_view_notifier.as_ref().map(|v| v.0);
-            let root_reads = &context.frame.root_reads;
             let changed: Vec<EntityId> = context.frame.pending_updates.iter().copied().collect();
             for entity in changed {
                 dirty.extend(context.views_reading(entity));
-                if root_id != Some(entity) && !root_reads.contains(&entity) {
+                if root_id != Some(entity) && !context.frame.root_reads.contains(&entity) {
                     context.frame.pending_updates.remove(&entity);
                 }
             }
