@@ -10,7 +10,7 @@
 
 use super::build::bounds_rect;
 use super::frame::{ItemKind, Pages};
-use super::path::{GpuPathTile, HashKeyed, PathGeometry, TileScratch};
+use super::path::{GpuPathTile, HashKeyed, PathGeometry};
 use super::path_arena::PathArena;
 use super::sprites::{SpriteCell, SpriteLookup};
 use super::*;
@@ -122,7 +122,6 @@ pub(super) struct PathCache {
     /// from being reused, and the frame they were seen.
     /// The first entry fits inline. Only a hash collision needs a separate allocation.
     seen: HashKeyed<SmallVec<[SeenPath; 1]>>,
-    scratch: TileScratch,
     pub arena: PathArena,
 }
 
@@ -307,7 +306,7 @@ impl<T: Clone> FramePlanner<T> {
                 color,
                 scale_factor,
                 visible_edges,
-                &mut cache.scratch,
+                &mut self.path_tiles.scratch,
                 &mut frame.path_tiles,
                 &mut frame.path_edges,
             );
