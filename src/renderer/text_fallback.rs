@@ -11,7 +11,7 @@
 //! A cluster no font has stays in the requested font and shapes to `.notdef`,
 //! which the plan reports as a missing glyph.
 
-use crate::renderer::text_shaping::{ClusterDraft, TextScript, TextShapingFont, faces_for_weight};
+use crate::renderer::text_shaping::{ClusterDraft, TextScript, TextShapingFont};
 use harfrust::{Buffer, Direction, Script};
 use smallvec::{SmallVec, smallvec};
 use std::ops::Range;
@@ -188,32 +188,39 @@ fn preferred_families(script: RunScript) -> &'static [&'static str] {
     }
 }
 
-/// Font indices in the order a run of `script` tries them. Emoji try the
-/// emoji fonts before the requested one, since most text fonts carry plain
-/// glyphs for some emoji characters. A preferred family's faces come closest
-/// to `weight` first.
-pub(crate) fn fallback_chain(
+/// Non-emoji runs have already tried the primary face. Emoji try it after
+/// the preferred families unless it was itself one of their faces.
+fn preferred_faces(
     fonts: &[TextShapingFont],
     primary_index: usize,
     script: RunScript,
     weight: u16,
-) -> Vec<usize> {
-    let preferred: Vec<usize> = preferred_families(script)
-        .iter()
-        .flat_map(|family| faces_for_weight(fonts, family, weight))
-        .collect();
-    let first: Vec<usize> = if script == RunScript::Emoji {
-        preferred.into_iter().chain([primary_index]).collect()
-    } else {
-        [primary_index].into_iter().chain(preferred).collect()
-    };
-    let mut chain = Vec::with_capacity(fonts.len());
-    for index in first.into_iter().chain(0..fonts.len()) {
-        if !chain.contains(&index) {
-            chain.push(index);
-        }
+) -> SmallVec<[usize; 8]> {
+    let mut faces = SmallVec::<[usize; 8]>::new();
+    for family in preferred_families(script) {
+        let start = faces.len();
+        faces.extend((0..fonts.len()).filter(|&index| {
+            (script == RunScript::Emoji || index != primary_index)
+                && fonts[index].family.eq_ignore_ascii_case(family)
+        }));
+        // Stable for equally close weights, keeping load order.
+        faces[start..].sort_by_key(|&index| {
+            let font = &fonts[index];
+            (font.italic, font.weight.abs_diff(weight))
+        });
     }
-    chain
+    if script == RunScript::Emoji && !faces.contains(&primary_index) {
+        faces.push(primary_index);
+    }
+    faces
+}
+
+/// Only the primary and preferred faces have been tried. The remaining
+/// indices are distinct and already in load order.
+fn remaining_faces(font_count: usize, primary_index: usize, preferred: &[usize]) -> Vec<usize> {
+    let mut rest = Vec::with_capacity(font_count - preferred.len());
+    rest.extend((0..font_count).filter(|&i| i != primary_index && !preferred.contains(&i)));
+    rest
 }
 
 /// Set the font of every cluster in `clusters`, one run of `script`: the first
@@ -228,7 +235,8 @@ pub(crate) fn assign_fonts(
     content: &str,
     clusters: &mut [ClusterDraft],
 ) {
-    let mut chain: Option<Vec<usize>> = None;
+    let mut preferred = None;
+    let mut remaining = None;
     let mut previous: Option<usize> = None;
     for cluster in clusters {
         let text = cluster.text(content);
@@ -240,11 +248,16 @@ pub(crate) fn assign_fonts(
         } else if script != RunScript::Emoji && supports(primary_index) {
             primary_index
         } else {
-            chain
-                .get_or_insert_with(|| fallback_chain(fonts, primary_index, script, weight))
-                .iter()
-                .copied()
-                .find(|&font| supports(font))
+            let faces = preferred
+                .get_or_insert_with(|| preferred_faces(fonts, primary_index, script, weight));
+            let find = |indices: &[usize]| indices.iter().copied().find(|&font| supports(font));
+            find(faces)
+                .or_else(|| {
+                    // Build the tail once, only if the preferred faces miss.
+                    let rest = remaining
+                        .get_or_insert_with(|| remaining_faces(fonts.len(), primary_index, faces));
+                    find(rest)
+                })
                 .unwrap_or(primary_index)
         };
         cluster.font_index = font;
@@ -280,6 +293,47 @@ mod tests {
             .iter()
             .map(|(tag, text)| (tag.to_string(), text.to_string()))
             .collect()
+    }
+
+    #[test]
+    fn preferred_faces_keep_weight_and_load_order_without_retrying_the_primary() {
+        use crate::renderer::text_shaping::FontBytes;
+        use std::sync::Arc;
+
+        let bytes = include_bytes!("../../tests/fonts/JetBrainsMono-subset.ttf");
+        let fixture = TextShapingFont::new("Other", 0, Arc::new(FontBytes::Static(bytes)))
+            .expect("fixture face");
+        let face = |family: &str, weight, italic| {
+            let mut font = fixture.clone();
+            font.family = family.into();
+            font.weight = weight;
+            font.italic = italic;
+            font
+        };
+        let fonts = [
+            face("STHeiti", 500, false),
+            face("Hiragino Sans GB", 500, true),
+            face("hiragino sans gb", 400, false),
+            face("Hiragino Sans GB", 600, false),
+            face("Apple Symbols", 400, false),
+            face("Apple Color Emoji", 400, false),
+        ];
+        let han = RunScript::Script {
+            script: Script::HAN,
+            rtl: false,
+        };
+        let preferred = preferred_faces(&fonts, 0, han, 500);
+        assert_eq!(&preferred[..], &[2, 3, 1]);
+        assert_eq!(remaining_faces(fonts.len(), 0, &preferred), [4, 5]);
+        assert_eq!(&preferred_faces(&fonts, 0, han, 600)[..], &[3, 2, 1]);
+        assert_eq!(&preferred_faces(&fonts, 2, han, 600)[..], &[3, 1, 0]);
+        assert_eq!(
+            &preferred_faces(&fonts, 0, RunScript::Emoji, 400)[..],
+            &[5, 4, 0]
+        );
+        let emoji = preferred_faces(&fonts, 5, RunScript::Emoji, 400);
+        assert_eq!(&emoji[..], &[5, 4]);
+        assert_eq!(remaining_faces(fonts.len(), 5, &emoji), [0, 1, 2, 3]);
     }
 
     #[test]
