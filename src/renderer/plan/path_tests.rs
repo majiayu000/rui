@@ -255,6 +255,34 @@ fn clipped_tile_bands_keep_edges_from_above_and_on_boundaries() {
 }
 
 #[test]
+fn unused_tiling_storage_expires_even_while_small_paths_draw() {
+    let large = geometry(&[(1.0, 2.0), (160.0, 3.0), (4.0, 120.0)], None);
+    let small = geometry(&[(1.0, 2.0), (10.0, 3.0), (4.0, 12.0)], None);
+    let visible = [0.0, 0.0, 200.0, 200.0];
+    let mut cache = PathTiles::default();
+    cache.begin_frame();
+    let (_, expected) = tiled_with(&large, visible, &mut cache.scratch);
+    let capacity = cache.scratch.crossings.capacity();
+    assert!(capacity > 0);
+
+    for _ in 0..SCRATCH_IDLE_FRAMES {
+        cache.begin_frame();
+        tiled_with(&small, visible, &mut cache.scratch);
+    }
+    assert_eq!(cache.scratch.crossings.capacity(), capacity);
+    tiled_with(&large, visible, &mut cache.scratch);
+    cache.begin_frame();
+    assert_eq!(cache.scratch.crossings.capacity(), capacity);
+
+    for _ in 0..SCRATCH_IDLE_FRAMES {
+        cache.begin_frame();
+        tiled_with(&small, visible, &mut cache.scratch);
+    }
+    assert_eq!(cache.scratch.crossings.capacity(), 0);
+    assert_eq!(tiled_with(&large, visible, &mut cache.scratch).1, expected);
+}
+
+#[test]
 fn kept_tiles_match_new_ones_in_the_new_color() {
     let star: Vec<(f32, f32)> = (0..10)
         .map(|point| {

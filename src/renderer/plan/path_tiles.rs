@@ -30,11 +30,13 @@ pub(super) struct PathTiles {
     /// Keys of paths tiled without keeping, and the frame they were last seen:
     /// a path's tiles are kept only once it comes back.
     seen: HashKeyed<u64>,
-    scratch: TileScratch,
+    /// New geometry and paths kept by vertex identity are tiled in turn.
+    pub(super) scratch: TileScratch,
 }
 
 impl PathTiles {
     pub(super) fn begin_frame(&mut self) {
+        self.scratch.begin_frame();
         self.frame += 1;
         let frame = self.frame;
         self.entries.retain(|_, paths| {

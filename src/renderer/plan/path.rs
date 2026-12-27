@@ -209,6 +209,7 @@ impl PathGeometry {
             });
             return Some(logical);
         }
+        scratch.idle_frames = 0;
         let size = TILE as f32;
         let column = |x: f32| (x / size).floor() as i64;
         // Tiles are cut to the visible area; columns are whole tiles.
@@ -291,6 +292,7 @@ impl PathGeometry {
             crossings,
             columns,
             active,
+            ..
         } = scratch;
         let size = TILE as f32;
         let bottom = top + size;
@@ -608,11 +610,15 @@ struct Band {
     area: [f32; 4],
 }
 
+/// A short pause between changes to a clip should not rebuild the workspace.
+const SCRATCH_IDLE_FRAMES: u8 = 60;
+
 /// Storage `push_tiles` reuses. Lists are linked by one more than the index of
 /// their next item, zero at the end. `bands` and `columns` hold list heads and
 /// are all zero between uses: reading a list empties it.
 #[derive(Default)]
 pub(super) struct TileScratch {
+    idle_frames: u8,
     /// Heads of lists of edges starting in each band.
     bands: Vec<u32>,
     /// The edges from above reaching the current band, and those of it reaching
@@ -624,6 +630,19 @@ pub(super) struct TileScratch {
     columns: Vec<ColumnEdges>,
     /// The crossings going on into the column being swept.
     active: Vec<u32>,
+}
+
+impl TileScratch {
+    pub(super) fn begin_frame(&mut self) {
+        if self.crossings.is_empty() {
+            return;
+        }
+        if self.idle_frames == SCRATCH_IDLE_FRAMES {
+            *self = Self::default();
+        } else {
+            self.idle_frames += 1;
+        }
+    }
 }
 
 /// The links for one edge crossing a band.
