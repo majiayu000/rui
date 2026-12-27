@@ -149,8 +149,7 @@ pub struct WgpuRenderer {
     /// Glyph, image and path caches, and the image textures uploaded for them.
     planner: FramePlanner<ImageTexture>,
     frame: FrameData<ImageTexture>,
-    /// The frame's uniforms and instance data, written into `frame_buffer`.
-    frame_bytes: Vec<u8>,
+    /// GPU storage for the frame's uniforms and instance data.
     frame_buffer: Option<wgpu::Buffer>,
     frame_staging: wgpu::util::StagingBelt,
     /// Shared picture quads already uploaded at this byte offset.
@@ -337,7 +336,6 @@ impl WgpuRenderer {
             page_generations: (0, 0),
             planner: FramePlanner::new(&limits),
             frame: FrameData::default(),
-            frame_bytes: Vec::new(),
             frame_buffer: None,
             frame_staging,
             kept_quad_offset: 0,

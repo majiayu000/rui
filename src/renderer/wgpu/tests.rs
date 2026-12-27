@@ -398,7 +398,9 @@ fn wgpu_keeps_picture_quads_across_uploads_and_replaces_them_after_growth() {
         (&first, 700),
         (&first, 700),
         (&first, 16_000),
+        (&first, 16_000),
         (&second, 700),
+        (&first, 0),
         (&first, 0),
     ]
     .into_iter()
@@ -409,6 +411,8 @@ fn wgpu_keeps_picture_quads_across_uploads_and_replaces_them_after_growth() {
             picture: picture.clone(),
             offset: crate::core::geometry::Point::ZERO,
         });
+        // Even when the picture stays put, the prefix changes on every frame.
+        let color = [Rgba::GREEN, Rgba::WHITE][frame % 2];
         for index in 0..dynamic_quads {
             let cell = Bounds::from_xywh(
                 (index % 80) as f32 * 2.0,
@@ -416,7 +420,7 @@ fn wgpu_keeps_picture_quads_across_uploads_and_replaces_them_after_growth() {
                 1.0,
                 1.0,
             );
-            scene.insert(quad(cell, Rgba::GREEN));
+            scene.insert(quad(cell, color));
         }
         let expected = metal
             .capture_frame_pixels(&scene, viewport)
@@ -444,7 +448,8 @@ fn wgpu_keeps_picture_quads_across_uploads_and_replaces_them_after_growth() {
             );
         }
         if dynamic_quads == 16_000 {
-            assert!(wgpu.frame_bytes.len() > super::FRAME_UPLOAD_CHUNK_BYTES);
+            // The dynamic prefix alone exceeds the belt, even on a cache hit.
+            assert!(wgpu.kept_quad_offset > super::FRAME_UPLOAD_CHUNK_BYTES);
         }
     }
 }
