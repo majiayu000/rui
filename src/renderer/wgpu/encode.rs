@@ -88,17 +88,14 @@ pub(super) struct Retained<'a> {
     pub copy_to: &'a wgpu::TextureView,
 }
 
-/// Appends `values` to `bytes` at the next aligned offset and returns the
-/// binding: at least one element, since a binding may not be empty.
-fn reserve<T: Pod>(bytes: &mut Vec<u8>, values: &[T]) -> (u64, u64) {
-    let offset = bytes.len().next_multiple_of(OFFSET_ALIGNMENT);
-    bytes.resize(offset, 0);
-    if values.is_empty() {
-        bytes.resize(offset + std::mem::size_of::<T>(), 0);
-    } else {
-        bytes.extend_from_slice(bytemuck::cast_slice(values));
-    }
-    (offset as u64, (bytes.len() - offset) as u64)
+/// Lay out a binding and keep its source slice for a single copy to staging.
+/// A binding may not be empty, even if no instance will read it.
+fn reserve<'a, T: Pod>(end: &mut usize, values: &'a [T]) -> ((u64, u64), &'a [u8]) {
+    let offset = end.next_multiple_of(OFFSET_ALIGNMENT);
+    let data = bytemuck::cast_slice(values);
+    let size = data.len().max(std::mem::size_of::<T>());
+    *end = offset + size;
+    ((offset as u64, size as u64), data)
 }
 
 fn binding(buffer: &wgpu::Buffer, (offset, size): (u64, u64)) -> wgpu::BindingResource<'_> {
@@ -163,26 +160,33 @@ impl WgpuRenderer {
         };
         let clear_color = [clear as f32, clear as f32, clear as f32, 1.0f32];
 
-        // All of the frame's data goes in one buffer.
-        let mut bytes = std::mem::take(&mut self.frame_bytes);
-        bytes.clear();
-        let uniforms_at = reserve(&mut bytes, &[uniforms]);
-        let clear_at = reserve(&mut bytes, &[clear_color]);
-        let refs_at = reserve(&mut bytes, &frame.plan.refs);
-        let other_sprites = [
-            reserve(&mut bytes, &frame.shadows),
-            reserve(&mut bytes, &frame.glyphs),
-            reserve(&mut bytes, &frame.clip_edges),
-        ];
         let instances: Vec<_> = frame.images.iter().map(|image| image.instance).collect();
-        let images_at = reserve(&mut bytes, &instances);
+        let mut end = 0;
+        let parts = [
+            reserve(&mut end, std::slice::from_ref(&uniforms)),
+            reserve(&mut end, std::slice::from_ref(&clear_color)),
+            reserve(&mut end, &frame.plan.refs),
+            reserve(&mut end, &frame.shadows),
+            reserve(&mut end, &frame.glyphs),
+            reserve(&mut end, &frame.clip_edges),
+            reserve(&mut end, &instances),
+            reserve(&mut end, &frame.quads),
+        ];
+        let [
+            uniforms_at,
+            clear_at,
+            refs_at,
+            shadows,
+            glyphs,
+            clips,
+            images_at,
+            (quads_at, _),
+        ] = parts.map(|(at, _)| at);
 
         // Keep picture quads at the end so the frame can upload just the prefix
         // when those immutable slices are still in the same buffer positions.
-        let quads_at = bytes.len().next_multiple_of(OFFSET_ALIGNMENT);
-        bytes.resize(quads_at, 0);
-        bytes.extend_from_slice(bytemuck::cast_slice(&frame.quads));
-        let kept_at = bytes.len();
+        let quads_at = quads_at as usize;
+        let kept_at = quads_at + std::mem::size_of_val(frame.quads.as_slice());
         let quad_bytes = frame.quad_count().max(1) * std::mem::size_of::<GpuQuad>();
         let binding_end = quads_at + quad_bytes;
         let buffer = self.frame_buffer(binding_end);
@@ -193,14 +197,11 @@ impl WgpuRenderer {
                 .iter()
                 .zip(&frame.kept_quads)
                 .all(|(previous, current)| Arc::ptr_eq(previous, current));
-        if !same_quads {
-            for part in &frame.kept_quads {
-                bytes.extend_from_slice(bytemuck::cast_slice(part.as_ref()));
-            }
-        }
-        if frame.quad_count() == 0 {
-            bytes.resize(binding_end, 0);
-        }
+        let upload_size = if same_quads && frame.quad_count() != 0 {
+            kept_at
+        } else {
+            binding_end
+        };
 
         let quads = (quads_at as u64, quad_bytes as u64);
         let (paths, path_data) = self.write_paths(frame);
@@ -210,7 +211,7 @@ impl WgpuRenderer {
             layout: &self.layouts.sprites,
             entries: &[uniforms_at, refs_at, quads]
                 .into_iter()
-                .chain(other_sprites)
+                .chain([shadows, glyphs, clips])
                 .map(|at| (&buffer, at))
                 .chain(path_data.map(|at| (&paths, at)))
                 .enumerate()
@@ -245,19 +246,42 @@ impl WgpuRenderer {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("rui") });
+        // Write directly to the mapped range. Zero alignment gaps and empty
+        // bindings, including the dummy quad when the frame has no quads.
+        let write = |mut dst: wgpu::WriteOnly<'_, [u8]>| {
+            let mut end = 0;
+            for ((offset, _), data) in parts {
+                let offset = offset as usize;
+                dst.slice(end..offset).fill(0);
+                end = offset + data.len();
+                dst.slice(offset..end).copy_from_slice(data);
+            }
+            if !same_quads {
+                for part in &frame.kept_quads {
+                    let data = bytemuck::cast_slice(part.as_ref());
+                    dst.slice(end..end + data.len()).copy_from_slice(data);
+                    end += data.len();
+                }
+            }
+            dst.slice(end..).fill(0);
+        };
         // A fixed-size belt can reuse up to three mapped chunks. Let the queue
         // handle unusually large writes or a caller submitting faster than
         // those chunks can come back, so the renderer does not retain more.
         let pending = self.submitted_frame - self.completed_frame.load(Ordering::Acquire);
-        if pending < 3 && bytes.len() <= FRAME_UPLOAD_CHUNK_BYTES {
-            let size = wgpu::BufferSize::new(bytes.len() as u64).expect("frame contains uniforms");
-            self.frame_staging
-                .write_buffer(&mut encoder, &buffer, 0, size)
-                .copy_from_slice(&bytes);
+        let size = wgpu::BufferSize::new(upload_size as u64).expect("frame contains uniforms");
+        if pending < 3 && upload_size <= FRAME_UPLOAD_CHUNK_BYTES {
+            let mut upload = self
+                .frame_staging
+                .write_buffer(&mut encoder, &buffer, 0, size);
+            write(upload.slice(..));
         } else {
-            self.queue.write_buffer(&buffer, 0, &bytes);
+            let mut upload = self
+                .queue
+                .write_buffer_with(&buffer, 0, size)
+                .ok_or_else(|| RendererError::render_failed("failed to stage the wgpu frame"))?;
+            write(upload.slice(..));
         }
-        self.frame_bytes = bytes;
         let mut stats = WgpuFrameStats::default();
         {
             // A retained frame keeps what the target shows outside the damage.
