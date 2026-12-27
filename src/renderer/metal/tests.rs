@@ -208,6 +208,88 @@ fn overlap_order_draws_what_scene_order_draws() {
 }
 
 #[test]
+fn consecutive_images_and_sprites_keep_their_textures_and_clips() {
+    let mut renderer = match MetalRenderer::new() {
+        Ok(renderer) => renderer,
+        Err(RendererError::BackendUnavailable(_)) => return,
+        Err(err) => panic!("metal renderer should initialize: {err}"),
+    };
+    let mut scene = Scene::new();
+    let colors = [
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [255; 4],
+        [0, 0, 255, 255],
+        [255; 4],
+        [255, 255, 0, 255],
+    ];
+    // The overlap forces this order. The first two images share the pipeline,
+    // then each image switches to or from a simple or rounded sprite.
+    for (i, color) in colors.iter().enumerate() {
+        let bounds = Bounds::from_xywh(i as f32 * 8.0, 0.0, 10.0, 10.0);
+        if i == 1 {
+            scene.insert(Primitive::PushClip {
+                bounds: Bounds::from_xywh(9.0, 0.0, 9.0, 10.0),
+                corner_radii: Corners::ZERO,
+            });
+        }
+        scene.insert(if i == 2 || i == 4 {
+            Primitive::Quad {
+                bounds,
+                background: Rgba::WHITE,
+                border_color: Rgba::TRANSPARENT,
+                border_widths: Edges::ZERO,
+                corner_radii: if i == 2 {
+                    Corners::ZERO
+                } else {
+                    Corners::all(2.0)
+                },
+            }
+        } else {
+            Primitive::Image {
+                bounds,
+                source: ImageSource::Data {
+                    data: color.to_vec(),
+                    width: 1,
+                    height: 1,
+                },
+                fit: ImageFit::Fill,
+                corner_radii: Corners::ZERO,
+                opacity: 1.0,
+            }
+        });
+        if i == 1 {
+            scene.insert(Primitive::PopClip);
+        }
+    }
+
+    for scale in [1, 2] {
+        let pixels = renderer
+            .capture_frame_pixels_at_scale(&scene, Size::new(50.0, 10.0), scale as f32)
+            .unwrap();
+        // At the overlap, x=8 keeps the first image because of the clip.
+        // Sample one pixel inside anti-aliased edges in later overlaps.
+        for (x, i) in [
+            (4, 0),
+            (8, 0),
+            (9, 1),
+            (12, 1),
+            (16, 2),
+            (20, 2),
+            (25, 3),
+            (28, 3),
+            (33, 4),
+            (36, 4),
+            (41, 5),
+            (44, 5),
+        ] {
+            let at = (5 * scale * 50 * scale + x * scale) * 4;
+            assert_eq!(&pixels[at..at + 4], &colors[i], "x={x} at {scale}x");
+        }
+    }
+}
+
+#[test]
 fn opaque_attachment_clear_matches_an_equivalent_drawn_background() {
     let mut renderer = match MetalRenderer::new() {
         Ok(renderer) => renderer,
