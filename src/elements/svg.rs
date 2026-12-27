@@ -197,7 +197,8 @@ fn shape(document: &Document, size: Size, tint: Option<Rgba>) -> Vec<Primitive> 
     primitives
 }
 
-/// An SVG icon, sized like an image and drawn as paths.
+/// An SVG icon, sized like an image and drawn as paths. By default it uses
+/// the root width and height, deriving missing dimensions from the viewBox.
 pub struct Svg {
     id: Option<ElementId>,
     parsed: Result<Rc<Parsed>, SvgError>,
@@ -292,10 +293,10 @@ impl Element for Svg {
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
         let mut style = style_to_taffy(&self.style);
-        // At the viewBox size unless sized; preserve aspect ratio on single-axis sizing.
+        // A single size override preserves the intrinsic aspect ratio.
         match &self.parsed {
             Ok(parsed) => {
-                let [_, _, width, height] = parsed.document.view_box;
+                let Size { width, height } = parsed.document.intrinsic_size;
                 if self.style.width.is_none() && self.style.height.is_none() {
                     style.size = taffy::Size {
                         width: Dimension::Length(width),

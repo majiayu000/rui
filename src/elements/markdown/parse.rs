@@ -1,7 +1,7 @@
 //! Markdown source to blocks, cached per source and extended in place when a
 //! source grows at its end.
 
-use pulldown_cmark::{Alignment, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, Event, LinkType, Options, Parser, Tag, TagEnd};
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::sync::Arc;
@@ -313,7 +313,14 @@ impl Builder {
             Tag::Emphasis => self.inline.nest(0, true),
             Tag::Strong => self.inline.nest(1, true),
             Tag::Strikethrough => self.inline.nest(2, true),
-            Tag::Link { dest_url, .. } => self.inline.links.push(Arc::from(&*dest_url)),
+            Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            } => self.inline.links.push(match link_type {
+                LinkType::Email => Arc::from(format!("mailto:{dest_url}")),
+                _ => Arc::from(&*dest_url),
+            }),
             Tag::Image { dest_url, .. } => {
                 if !self.in_table() {
                     self.flush(None);

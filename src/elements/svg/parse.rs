@@ -8,6 +8,7 @@ use super::geometry::{
     parse_path_data, parse_points,
 };
 use crate::core::color::Rgba;
+use crate::core::geometry::Size;
 use std::fmt;
 
 /// Why markup could not be drawn as an SVG.
@@ -53,6 +54,8 @@ pub(super) struct Shape {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Document {
+    /// Layout size in logical pixels, independent of the drawing coordinates.
+    pub intrinsic_size: Size,
     /// x, y, width, height.
     pub view_box: [f32; 4],
     /// `preserveAspectRatio="none"`: stretch instead of fit and centre.
@@ -164,6 +167,19 @@ pub(super) fn parse(markup: &str) -> Result<Document, SvgError> {
             _ => return Err(root.error("needs a viewBox, or a width and a height")),
         },
     };
+    let [_, _, box_width, box_height] = view_box;
+    let intrinsic_size = match (width, height) {
+        (Some(w), Some(h)) => Size::new(w, h),
+        (Some(w), None) => Size::new(w, w * box_height / box_width),
+        (None, Some(h)) => Size::new(h * box_width / box_height, h),
+        (None, None) => Size::new(box_width, box_height),
+    };
+    if ![intrinsic_size.width, intrinsic_size.height]
+        .into_iter()
+        .all(|size| size.is_finite() && size >= 0.0)
+    {
+        return Err(root.error("width and height must be finite and non-negative"));
+    }
     let stretch = match root.attribute("preserveAspectRatio").map(str::trim) {
         None | Some("xMidYMid") | Some("xMidYMid meet") => false,
         Some("none") => true,
@@ -190,6 +206,7 @@ pub(super) fn parse(markup: &str) -> Result<Document, SvgError> {
         walk(child, &style, &mut shapes)?;
     }
     Ok(Document {
+        intrinsic_size,
         view_box,
         stretch,
         shapes,
