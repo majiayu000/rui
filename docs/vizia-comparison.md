@@ -69,17 +69,18 @@ The last frame of every case was saved and checked by eye. One difference: insid
 `VirtualList` each row's `ListItem` has `Auto` width, so the time label sits mid-row,
 not at the right edge. The row background still fills the width.
 
-GPU time comes from `benchmarks/gpui_compare/gpu_time.rs` on both sides, summed over the
-command buffers Skia commits in a frame.
+Both binaries count calls to their Rust global allocator. This excludes
+allocations made directly by Skia's C++ code. The Metal hook in
+`benchmarks/gpui_compare/gpu_time.rs` counts overlapping GPU intervals once and
+attributes each buffer's added busy time to the frame that submitted it.
 
 ## Results (RUI `main` a27373b, Vizia 0.4.0, 2026-12-02)
 
 Apple M2 Max, 96 GB, macOS 27.2.1. Three rounds, each running every case once per
 side, each in its own process, the sides interleaved. The machine was shared with
 other sessions' builds: the load average was 410–477 for the whole run. Instructions
-and allocations are the numbers to compare; they moved by under 9% between rounds
-(under 1.1% outside the virtual lists). GPU time and milliseconds are shown only as
-ranges.
+and allocations are the numbers to compare. GPU time and milliseconds are shown
+only as ranges.
 
 | Case | Vizia instructions (M) | RUI instructions (M) | Vizia allocations | RUI allocations | Vizia GPU ms p50 | RUI GPU ms p50 |
 |---|---|---|---|---|---|---|
@@ -105,15 +106,17 @@ out.
 
 - **RUI uses fewer instructions in every case.** The gap is about 3x on the virtual
   lists, 10.7x on `quad_grid`, 22x on `text_paragraphs` and 28x on the cached rows.
-- **Rebuilding a whole list is Vizia's worst case:** 1.77 billion instructions and
-  222 085 allocations a frame for 2000 rows, 104x RUI. Each rebuild creates and styles
-  8 000 entities and lays out their text. The footprint also grows to 1.7 GB.
-  Fine-grained bindings (`list_full_rows`) bring this down 24x, to 73 M.
+- **Rebuilding 2000 rows cost Vizia the most CPU work.** Each frame used 1.77
+  billion instructions (104x RUI) and 222 085 Rust allocations. Each rebuild
+  creates and styles 8 000 entities and lays out their text. The footprint also
+  grows to 1.7 GB. Fine-grained bindings (`list_full_rows`) cut the instruction
+  count 24x, to 73 M.
 - **Vizia's text is costly to change.** Changing one of 200 paragraphs costs 83 M
   instructions: text layout and the full-tree layout pass run again.
-- **Vizia allocates less on `quad_grid`** (6 against 16): its custom `draw` paints
-  straight into Skia's canvas.
-- **RUI starts 13–56x faster** (Vizia's first frame includes building 2000 rows and Skia's Metal context).
+- **Vizia makes fewer Rust allocations on `quad_grid`** (6 against 16).
+  Its custom `draw` paints straight into Skia's canvas.
+- **RUI took 50–128 ms to start and Vizia took 1685–2821 ms** in rounds 2 and 3.
+  Vizia's first frame includes building 2000 rows and Skia's Metal context.
 
 ## Not compared
 

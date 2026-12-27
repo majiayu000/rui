@@ -17,28 +17,24 @@ Floem's `main` branch (last commit 2026-09-24) is 22 months newer than 0.2.0 and
 `floem::headless` harness, but that harness runs only update, style and layout. It does
 not paint, so it would not change the setup below.
 
-## Floem cannot draw offscreen: measured in a real window
+## Floem 0.2.0 was measured in a real window
 
 Floem 0.2's renderer is created on a window's wgpu surface, and its window handle is
-private to the crate, so there is no offscreen path. The harness opens a real 1440x900
+private to the crate. The harness opens a real 1440x900
 window (scale 2 on this machine's built-in Retina display) and runs Floem's own event
-loop. A Floem frame is:
-
-1. the change, made by a timer,
-2. Floem's update, style, layout and paint passes,
-3. vger's encode and submit to the surface texture,
-4. the surface present, which waits for the display.
-
-A frame is measured from one paint to the next. A 1x1 probe view, painted last in the
-window, marks each paint and schedules the next change with `exec_after(0)`. The timer,
-the change and every pass that follows count to the next frame.
+loop. Each sample runs between successive paints of a 1x1 probe, the last view
+in the window. The probe schedules the next change with `exec_after(0)`. It
+runs before the renderer's `finish`, so the interval includes the previous
+paint's encode, submit and present call, then the timer, change, update, style,
+layout and paint through the next probe. It does not measure when that next
+paint reaches the display.
 
 This is not the setup RUI's side uses. RUI's frames are offscreen and leave out the
 event loop and present. Floem's instructions therefore include work RUI's do not: the
 winit event loop, the timer and the present. Floem's wall time is bound by the display
 refresh (8.3 ms, 120 Hz) and is not compared.
 
-**Floem's frames were not checked by eye.** Floem cannot read its frame back, and the
+**Floem's frames were not checked by eye.** The harness has no readback, and the
 screenshot tools on this machine lack Screen Recording permission. `COMPARE_HOLD=1`
 keeps the window open on the last frame so it can be checked by hand.
 
@@ -58,19 +54,20 @@ frame short of a `dyn_container`, so Floem's cases are its idiomatic retained ve
 | `text_paragraphs` | `scroll` > `v_stack_from_iter` (padding 16, gap 8) of 200 wrapping labels, line height 1.4. Paragraph 3 is a `label` whose text closure reads the turn signal; the rest are static `text`s | `text(..).wrap()`, rebuilt each frame |
 | `quad_grid` | a custom view whose `paint` fills all 12 000 cells, the changed one white. An effect requests its paint each frame. Floem 0.2 has no canvas view | one `canvas` painting all 12 000 cells each frame |
 | `empty` | the window with no fixture, for Floem's per-frame overhead | none |
-| `startup` | process start to the end of the first paint's frame (window, device and renderer creation included) | process start to the first offscreen frame submitted |
+| `startup` | process start to the zero-delay timer callback scheduled by the first paint probe (window, device and renderer creation included) | process start to the first offscreen frame submitted |
 
 Instructions are the whole process's, allocations are counted by each binary's
 allocator, and GPU time comes from `benchmarks/gpui_compare/gpu_time.rs` on both sides,
-summed over the command buffers committed between two paints.
+counting overlapping GPU intervals once. Floem tags buffers by the interval
+between probe paints in which they were committed.
 
 ## Results (RUI `main` a27373b, Floem 0.2.0, 2026-12-02)
 
 Apple M2 Max, macOS 27.2.1, built-in Liquid Retina XDR display at 120 Hz. Three
 rounds; each round ran every case once per side (RUI, Masonry, Freya, Floem), each in
 its own process. The machine was shared with other builds: load average 284–352
-(1 min) and about 420 (5 min) for the whole run. Instructions and allocations moved by
-under 5% between rounds and are the numbers to compare.
+(1 min) and about 420 (5 min) for the whole run. Compare the instruction and
+allocation ranges below.
 
 | Case | Floem instructions (M) | RUI instructions (M) | Floem allocations | RUI allocations | Floem GPU ms p50 | RUI GPU ms p50 |
 |---|---|---|---|---|---|---|
@@ -82,13 +79,13 @@ under 5% between rounds and are the numbers to compare.
 | quad_grid | 9.26–9.72 | 5.90–5.93 | 82 | 16 | 2.61–2.68 | 0.15 |
 | `empty` (Floem only) | 2.14–2.15 | | 70 | | 1.82–1.85 | |
 
-`empty` is the same window with no fixture: the probe requests each frame itself. It is
-what Floem's event loop, timer, paint pass over an empty tree and present cost, and it
-is the part of Floem's numbers that RUI's offscreen frames leave out. It was run
+`empty` is the same window with no fixture. The probe requests each frame
+itself. This includes an empty paint pass as well as window overhead. It was run
 separately after the three rounds (three runs, load average 86–96), so its numbers are
 not interleaved with the others.
 
-Net of `empty`, Floem's frames cost:
+Subtracting `empty` gives the estimates below. This does not isolate window
+overhead or make the two frame intervals equivalent.
 
 | Case | Floem net instructions (M) | RUI instructions (M) | Floem net allocations | RUI allocations |
 |---|---|---|---|---|
@@ -117,9 +114,9 @@ Comparing Floem's frames net of `empty` with RUI's:
 - **RUI is ahead on the virtual lists (about 9x), `text_paragraphs` (3.0x) and
   `quad_grid` (1.2–1.3x)** in instructions. On the virtual lists Floem allocates 3 307
   a frame against RUI's 151. On `quad_grid` the two are close in both.
-- **GPU time is higher on Floem.** The empty window alone takes 1.8 ms of GPU time, and
-  the fixtures add 0.2–0.9 ms more. RUI's offscreen frames take 0.05–0.21 ms and have no
-  present.
+- **GPU time is higher on Floem.** The empty window alone takes 1.8 ms of GPU
+  time. The `list_virtual_100k` range spans values below and above that baseline.
+  RUI's offscreen frames take 0.05–0.21 ms and have no present.
 - **RUI uses far less memory**: 59–60 MB against 268–269 MB after `list_full`, 20–22 MB
   against 176–177 MB at startup. Floem's includes the window and its drawables (the
   empty window: 112–115 MB).

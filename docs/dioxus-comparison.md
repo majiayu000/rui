@@ -17,10 +17,10 @@ side also saves its last frame as `dioxus_<case>.png`.
 
 ## How the harness drives Dioxus
 
-The harness uses Dioxus Native's own crates without its winit shell
-(`dioxus-native-dom` with `system-fonts` only: no accessibility tree, SVG or ICU text
-transforms). Each frame writes one root signal, then does what the shell does for a
-redraw:
+The harness uses `dioxus-native-dom` with only `system-fonts`, without the winit
+shell, SVG or ICU text transforms. Blitz's `custom-widget` feature enables
+`accessibility` and pulls in AccessKit. The harness does not build or submit an
+accessibility tree. Each frame starts with a write to one root signal.
 
 1. `DioxusDocument::poll`: the vdom re-renders the dirty scopes and the mutations are
    applied to the Blitz DOM.
@@ -55,18 +55,17 @@ paragraph 3 ends in "revision 69".
 
 Instructions are the whole process's, allocations are counted by each binary's
 allocator, and GPU time comes from `benchmarks/gpui_compare/gpu_time.rs` on both
-sides. A Dioxus frame's GPU time is the sum over the command buffers wgpu commits in
-it. Vello renders with compute shaders, so this is not the same kind of work as RUI's
-quads and glyphs.
+sides. The hook counts overlapping GPU intervals once and attributes each
+buffer's added busy time to the frame that submitted it. Vello uses compute
+shaders, which do different work from RUI's quads and glyphs.
 
 ## Results (RUI `main` a27373b, Dioxus Native 0.8.0-alpha.4, 2026-12-02)
 
 Apple M2 Max, 96 GB, macOS 27.2.1. Three rounds, each running every case once per
 side, each in its own process, the sides interleaved. The machine was shared with
 other sessions' builds: the load average was 410–477 for the whole run. Instructions
-and allocations are the numbers to compare; they moved by under 2% between rounds
-except `list_virtual_1k` on the Dioxus side (7.64–8.69 M). GPU time and milliseconds
-are shown only as ranges.
+and allocations are the numbers to compare. Instruction counts varied most on
+the virtual lists. GPU time and milliseconds are shown only as ranges.
 
 | Case | Dioxus instructions (M) | RUI instructions (M) | Dioxus allocations | RUI allocations | Dioxus GPU ms p50 | RUI GPU ms p50 |
 |---|---|---|---|---|---|---|
@@ -90,16 +89,17 @@ is left out.
 
 ## Where each is ahead
 
-- **RUI is ahead in every case.** It uses fewer instructions: 1.8x on `list_full`, 7x
-  on the cached rows, about 10x on the virtual lists, 5.9x on `text_paragraphs` and
-  7.6x on `quad_grid`. It also makes fewer allocations in each case.
+- **RUI used fewer CPU instructions and allocations in the six frame cases.**
+  Dioxus used about 1.8x as many instructions on `list_full`, 7x on the cached
+  rows, 10x on the virtual lists, 5.9x on `text_paragraphs` and 7.6x on `quad_grid`.
 - **Dioxus's component memoization helps less than RUI's row views.** `list_full_rows`
   saves Dioxus 42% (31.2 M to 18.2 M): the two changed rows re-render, but Stylo and
   Taffy still walk the document and the whole list is painted again. The same rows
   save RUI 85%.
-- **Dioxus's GPU time is 4–25x RUI's** under this load. Vello's compute pipeline runs on
-  every frame whatever changed.
-- **RUI starts 8–20x faster** with a third of the memory.
+- **GPU p50 was higher for Dioxus in each case.** Vello's compute pipeline
+  runs on each frame. The machine was under heavy load.
+- **Process startup took 50–128 ms for RUI and 998–1589 ms for Dioxus** in
+  the last two rounds. Their footprints were 20–21 MB and 56–58 MB.
 
 ## Not compared
 

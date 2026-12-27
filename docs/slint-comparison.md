@@ -71,8 +71,8 @@ RUI's definition).
 Apple M2 Max, macOS 26.5.2. Three interleaved rounds, each case in its own process:
 RUI, then Slint software, then Slint FemtoVG. The machine was shared with other
 agents: `uptime` load average 146–212 during the runs, so milliseconds are noisy
-and the tables below use instructions, allocations and footprint. Instructions moved
-by under 1.5% between rounds on every side, allocations not at all.
+and the tables below use instructions, allocations and footprint. Allocation counts
+were unchanged between rounds.
 
 | Case | RUI instr. (M) | Slint SW instr. (M) | Slint FemtoVG instr. (M) | RUI allocs | Slint SW allocs | Slint FemtoVG allocs |
 |---|---|---|---|---|---|---|
@@ -89,6 +89,10 @@ by under 1.5% between rounds on every side, allocations not at all.
 | list_virtual_100k | 56–57 | 28 | 134–148 | 0.16 | 0.26–0.38 | 100% |
 | text_paragraphs | 64–66 | 32 | 137–151 | 0.13 | 0.38–0.41 | 11.4% |
 | quad_grid | 64–66 | 32 | 466–471 | 0.15 | 0.91–0.92 | 0.02% |
+
+The GPU columns predate the [overlap correction](https://github.com/majiayu000/rui/commit/4b78d2901874d198a6cacb4583873c5ff29c6225).
+The FemtoVG harness divides completed buffers into equal groups. Overlap or
+uneven buffer counts can distort those per-frame estimates.
 
 Footprint is `ri_phys_footprint` after the 70 frames. Slint software's includes its
 20 MB pixel buffer; on Apple silicon, RUI's and FemtoVG's include their Metal
@@ -108,16 +112,16 @@ Six earlier startup runs at a load of about 130 gave 214–354 ms for software a
   56–68 MB, pixel buffer included, with no GPU device at all. It runs where there is
   no GPU. What that would take in RUI is in
   [the CPU renderer evaluation](cpu-renderer-evaluation.md).
-- **Slint's software renderer redraws only what changed** when the change is
-  local: 11% of the window for the paragraph edit, 0.02% for the grid. RUI redraws
-  the whole window every frame; its GPU does that in about 0.15 ms here.
+- **Slint software redrew 11% of the window for the paragraph edit and
+  0.02% for the grid.** The RUI build measured here redrew the whole window.
 - **Slint FemtoVG matches RUI on `list_full` instructions** (16.6 M against 17.2 M),
   though it allocates 3.6x as much.
-- **RUI is ahead everywhere else** in instructions: 27–28x fewer than Slint software
-  and 8x fewer than FemtoVG on the virtual lists; 3.5–4.6x on text; 7.5x (software)
-  and 34x (FemtoVG) on the grid, where FemtoVG builds a path per rectangle. RUI
-  allocates 3x to 9000x less, its GPU time is 1.6–6x lower than FemtoVG's, and it
-  starts at least 4x sooner.
+- **RUI used fewer instructions on both virtual lists, text and the grid.**
+  On the virtual lists, Slint software used about 27–28x as many instructions
+  as RUI and FemtoVG used 8x as many. On the grid, FemtoVG built a path per
+  rectangle and made 144 195 allocations per frame against RUI's 16.
+- **Startup varied with the run.** RUI took 8.8 s on its first run and 78–89 ms
+  in subsequent rounds. Slint took 368–833 ms across the interleaved rounds.
 - **Slint software spends half a list frame repainting rows that did not change**: in
   `list_full`, the run where only one row stayed dirty took 15.8 M instructions
   instead of 33.3 M, near RUI's 17.2 M.

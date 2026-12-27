@@ -33,14 +33,13 @@ What the harness does instead:
 - **A frame is the span from one `NextFrame` event to the next.** It includes the state
   change, the draw event, the Metal encode and commit, and what Makepad's timer tick
   does around them (signal polling, live-edit checks). Instructions are measured over
-  that span. They therefore include the event loop's own cost, which the other
-  harnesses don't have. The whole `list_virtual_*` frame is 2.0 M instructions, so that
-  overhead is at most 2.0 M.
-- **Milliseconds are not reported:** frames are paced by the timer.
+  that span, including event loop work outside the draw. RUI measures the frame
+  function through submission. Makepad increments its turn before drawing, so
+  the default samples draw turns 11–70 on Makepad and 10–69 on RUI.
+- The timer paces the frames, so the table omits wall time per frame.
 
-Makepad reads frames back only for Studio, so the frames were not saved as images.
-The harness instead reports the draw calls and instances in the pass's draw list each
-frame. Those counts confirm the work is drawn:
+The harness saved no images. It counted draw calls and instances in the pass's
+draw list before Metal encoding. These counts do not verify the output pixels.
 
 | Case | draw calls | instances |
 |---|---|---|
@@ -67,7 +66,7 @@ changes, as a Makepad app does.
 | `list_virtual_1k`, `_100k` | `PortalList` over the range, `set_first_id_and_scroll` to the middle; each visible row's texts and background are set as it is drawn | `virtual_list` |
 | `text_paragraphs` | a `FlatList` (padding 16, spacing 8) of 200 `Label`s, width `Fill`, `line_spacing: 1.4`. The edited label gets `set_text` every frame | `text(..).wrap()` |
 | `quad_grid` | one widget drawing 12 000 `DrawColor` rects with `draw_abs`, the changed cell white | one `canvas` |
-| `startup` | Makepad's `Startup` event to the `NextFrame` after the first frame was committed. This includes up to one 8 ms tick | process start to first `list_full` frame submitted |
+| `startup` | process start to the second `NextFrame` callback, after the first draw. This includes timer scheduling | process start to first `list_full` frame submitted |
 
 GPU time comes from `benchmarks/gpui_compare/gpu_time.rs` on both sides. Each frame
 commits one Makepad command buffer.
@@ -77,7 +76,7 @@ commits one Makepad command buffer.
 Apple M2 Max, 96 GB, macOS 27.2.1. Three rounds, each running every case once per
 side, each in its own process, the sides interleaved. The machine was shared with
 other sessions' builds: the load average was 410–477 for the whole run. Instructions
-and allocations are the numbers to compare; they moved by under 3.5% between rounds.
+and allocations are the numbers to compare over the intervals described above.
 GPU time is shown only as a range.
 
 | Case | Makepad instructions (M) | RUI instructions (M) | Makepad allocations | RUI allocations | Makepad GPU ms p50 | RUI GPU ms p50 |
@@ -96,7 +95,7 @@ Footprint at the end of the samples was 92–176 MB for Makepad and 47–60 MB f
 | footprint | 111–160 MB | 20–21 MB |
 
 The first round of every startup stalled before `main`, so it is left out. Makepad's
-`Startup` event to its first frame took 87–167 ms. The rest of its startup is before
+`Startup` event to that same callback took 87–167 ms. The rest of its startup is before
 `Startup`: building the live registry and parsing the `live_design!` DSL. Shaders are
 compiled at the first draw.
 
@@ -105,14 +104,15 @@ compiled at the first draw.
 - **RUI uses fewer instructions in every case.** The gap is 4.6x on `list_full`, 16x on
   `text_paragraphs` and 2.7x on the virtual lists (Makepad's span includes its timer
   tick). On `quad_grid` it is 1.28x: Makepad's `draw_abs` loop is close to RUI's canvas.
-- **Makepad never culls.** It draws every row and every paragraph's glyphs each frame,
-  on screen or not: 64 551 instances on `list_full` against RUI's 1 033. That is
-  where its instructions go on the two long cases.
+- **The two `FlatList` fixtures emit every row or paragraph each frame.**
+  On `list_full` Makepad recorded 64 551 instances against RUI's 1 033.
+  The virtual lists use `PortalList` instead.
 - **Makepad allocates less.** On `list_full` it makes 20 allocations against 4 077, on
   `text_paragraphs` 99 against 898, and on the virtual lists 86 against 151. On
   `quad_grid` they are level. Makepad reuses its widgets and instance buffers across
   frames. RUI's plain case rebuilds its element tree.
-- **GPU time is close.** Makepad's single pass is in RUI's range on every case.
+- **GPU p50 ranges overlap on the lists.** Makepad's range is higher on
+  `text_paragraphs` and lower on `quad_grid`.
 - **RUI starts faster:** 50–128 ms against 403–426 ms, with less memory.
 
 ## Not compared

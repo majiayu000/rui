@@ -262,6 +262,10 @@ Apple M2 Max, macOS 26.5. Three interleaved rounds, each case in its own process
 Load average was 20–44 (1 min) and 76–153 (5 min) while other jobs ran. The
 instruction and allocation counts varied by under 1% between rounds.
 
+This complex-text table predates the [GPU timing fix](https://github.com/majiayu000/rui/commit/4b78d2901874d198a6cacb4583873c5ff29c6225).
+Grouping buffers by completion order could undercount egui's GPU time. Use the
+instruction and allocation columns for this comparison.
+
 | `text_complex` | instructions (M) | allocations | GPU ms p50 | wall ms p50 | footprint (MB) |
 |---|---|---|---|---|---|
 | egui 0.37 | 15.29–15.42 | 3 078 | 0.133–0.139 | 1.18–1.25 | 308–315 |
