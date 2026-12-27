@@ -40,9 +40,13 @@ lands at the changed cell (checked at frame 69: x 483, y 0, 7x15).
 
 Instructions are the whole process's, allocations are counted by each binary's
 allocator, and GPU time comes from `benchmarks/gpui_compare/gpu_time.rs` on both
-sides. wgpu commits several command buffers per iced frame; a frame's GPU time is
-their sum. In `text_paragraphs` some frames commit one more buffer, so buffers cannot
-be split into frames there and only the mean per frame is reported (`gpu_ms_mean`).
+sides. The current hook tags each buffer at submission and counts overlapping
+GPU intervals once. The table below predates that
+[fix](https://github.com/majiayu000/rui/commit/4b78d2901874d198a6cacb4583873c5ff29c6225). Grouping buffers by
+completion order could undercount GPU time and assign work to the wrong frame.
+Only the mean was available for iced's `text_paragraphs`. The historical GPU
+columns cannot establish which renderer used less GPU time.
+
 No MSAA, as iced's `Settings::antialiasing` is off by default. Text uses iced's default
 shaping, `Shaping::Auto`, which shapes ASCII text with cosmic-text's basic shaper.
 
@@ -50,7 +54,7 @@ shaping, `Shaping::Auto`, which shapes ASCII text with cosmic-text's basic shape
 
 Apple M2 Max, macOS 26.5.2, load average 332–344 (the machine was shared). Three
 rounds, each running every case once per side, iced then RUI, each in its own process.
-Milliseconds are not reported for that reason; instructions and allocations are.
+Frame wall times are omitted because of the load.
 
 | Case | iced instructions (M) | RUI instructions (M) | iced allocations | RUI allocations | iced GPU ms p50 | RUI GPU ms p50 |
 |---|---|---|---|---|---|---|
@@ -79,13 +83,11 @@ times are left out.
   allocations against 12 084. `lazy` saves iced the rebuild of unchanged rows but
   still lays out all 2000 each frame; RUI's untouched row views keep their layout and
   replay their paint.
-- **Cached grid, iced is ahead by 7–9x** (0.64–0.84 M against 5.9 M) and uses less GPU
-  time. RUI's cached variant is no faster than its plain one: `Canvas` does not declare
-  itself pure (its closure is opaque), so its paint is never replayed. At frame 69 the
-  scene replayed 1 of its 12 003 primitives; the 12 000 grid quads were painted again.
-  RUI has no retained geometry for a canvas yet.
-- **iced's GPU time is lower on `text_paragraphs`** (mean 0.10–0.12 ms against 0.13).
-- **RUI's GPU time is lower on both `list_full` cases** (0.15 ms against 0.26–0.27).
+- **The cached grid used 7–9x fewer instructions in iced** (0.64–0.84 M
+  against 5.9 M) in this run. At frame 69 RUI replayed 1 of 12 003 primitives
+  and repainted all 12 000 grid quads. The current fixture uses
+  `Canvas::cache_key` to replay the static grid. See the
+  [later grid comparison](wgpu-grid-presentation.md#offscreen-comparison).
 - **RUI starts faster** (35–73 ms to the first frame against 183–297 ms) with half the
   memory.
 

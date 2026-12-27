@@ -53,15 +53,16 @@ two changed rows render again) is the closer match, so both RUI numbers are show
 
 Instructions are the whole process's, allocations are counted by each binary's
 allocator, and GPU time comes from `benchmarks/gpui_compare/gpu_time.rs` on both
-sides, summed over the command buffers a frame commits.
+sides. The hook counts overlapping GPU intervals once and attributes each
+buffer's added busy time to the frame that submitted it.
 
 ## Results (RUI `main` a27373b, Masonry 0.4.0, 2026-12-02)
 
 Apple M2 Max, macOS 27.2.1, built-in Retina display. Three rounds; each round ran every
 case once per side (RUI, Masonry, Freya, Floem), each in its own process. The machine
 was shared with other builds: load average 284–352 (1 min) and about 420 (5 min) for the
-whole run. Instructions and allocations moved by under 2% between rounds and are the
-numbers to compare. Wall time and GPU time are shown as ranges and are only indicative.
+whole run. Compare the instruction and allocation ranges below. Wall time and GPU
+time are only indicative.
 
 | Case | Masonry instructions (M) | RUI instructions (M) | Masonry allocations | RUI allocations | Masonry GPU ms p50 | RUI GPU ms p50 |
 |---|---|---|---|---|---|---|
@@ -91,9 +92,8 @@ process-to-frame range is mostly load. The first frame alone is the steadier num
 - **Masonry allocates less on `list_full`** (808 against 4 077) when RUI rebuilds every
   row, because Masonry keeps its widgets. Against `list_full_rows` RUI allocates 17.
   Masonry also allocates fewer on `text_paragraphs` (749 against 898).
-- **GPU time is 6–25x higher on Masonry.** Vello rasterizes everything in compute
-  shaders every frame. This is the same pattern as in the Vello comparison
-  (`docs/vector-paths-comparison.md`).
+- **GPU p50 was higher on Masonry in every case.** Vello rasterizes everything
+  in compute shaders every frame.
 
 A `sample` profile of `list_full` shows where Masonry's frame goes. Its paint pass
 appends every widget's cached scene fragment, all 2000 rows of them, to the window's

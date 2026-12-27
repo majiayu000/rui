@@ -17,6 +17,7 @@
 //! `COMPARE_PNG=<dir>` saves each case's last frame. Instructions are the whole
 //! process's retired instructions; allocations are counted by this binary's allocator.
 
+use freya::engine::prelude::{Paint, SkColor, SkRect};
 use freya::prelude::*;
 use freya_testing::TestingRunner;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -234,30 +235,35 @@ fn app() -> impl IntoElement {
             ),
         ),
         "quad_grid" => {
-            // Freya has no immediate-mode canvas element: each cell is a rect placed
-            // absolutely, the changed one white.
             let changed = turn % (GRID.0 * GRID.1);
-            root.child(
+            // Match the CPU grid's clear color in the margin to the right.
+            root.background((25, 25, 25)).child(
                 rect()
                     .width(Size::px(GRID.0 as f32 * CELL.0))
                     .height(Size::px(GRID.1 as f32 * CELL.1))
-                    .children((0..GRID.0 * GRID.1).map(|cell| {
-                        let (row, column) = (cell / GRID.0, cell % GRID.0);
-                        let color = if cell == changed {
-                            0xffffff
-                        } else {
-                            cell_color(row, column)
+                    .background(RenderCallback::new(move |ctx| {
+                        let RenderTarget::Background { canvas, .. } = &ctx.target else {
+                            unreachable!()
                         };
-                        rect()
-                            .key(cell)
-                            .position(
-                                Position::new_absolute()
-                                    .left(column as f32 * CELL.0)
-                                    .top(row as f32 * CELL.1),
-                            )
-                            .width(Size::px(CELL.0))
-                            .height(Size::px(CELL.1))
-                            .background(rgb(color))
+                        let mut paint = Paint::default();
+                        for row in 0..GRID.1 {
+                            for column in 0..GRID.0 {
+                                let color = if row * GRID.0 + column == changed {
+                                    0xffffff
+                                } else {
+                                    cell_color(row, column)
+                                };
+                                let (r, g, b) = rgb(color);
+                                paint.set_color(SkColor::from_rgb(r, g, b));
+                                let cell = SkRect::from_xywh(
+                                    column as f32 * CELL.0,
+                                    row as f32 * CELL.1,
+                                    CELL.0,
+                                    CELL.1,
+                                );
+                                canvas.draw_rect(cell, &paint);
+                            }
+                        }
                     })),
             )
         }

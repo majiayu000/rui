@@ -8,7 +8,7 @@ publish = false
 [workspace]
 
 [dependencies]
-freya = "=0.5.4"
+freya = { version = "=0.5.4", features = ["engine"] }
 freya-testing = "=0.5.4"
 
 [profile.release]
