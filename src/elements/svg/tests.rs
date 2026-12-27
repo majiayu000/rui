@@ -301,6 +301,10 @@ fn what_is_not_supported_names_the_element() {
             "svg <defs>: this element is not supported",
         ),
         (
+            r#"<svg width="-1" viewBox="0 0 24 24"/>"#,
+            "svg <svg>: width and height must be finite and non-negative",
+        ),
+        (
             r#"<svg><path d="M0 0"/></svg>"#,
             "svg <svg>: needs a viewBox, or a width and a height",
         ),
@@ -416,4 +420,117 @@ fn an_unsupported_icon_shows_its_error() {
         })
         .collect();
     assert_eq!(shown, ["svg <text>: this element is not supported"]);
+}
+
+#[test]
+fn declared_size_places_the_next_icon_independently_of_view_box_units() {
+    let icon = r#"<svg width="24px" height="24" viewBox="0 -960 960 960"><path d="M0 -960h960v960H0Z"/></svg>"#;
+    let zero_width =
+        r#"<svg width="0" height="24" viewBox="0 0 24 24"><rect width="24" height="24"/></svg>"#;
+    let session = mount(Size::new(1200.0, 1000.0), |_| {
+        div()
+            .flex_row()
+            .items_start()
+            .child(svg(icon))
+            .child(svg(icon).size((16.0, 16.0)))
+            .child(svg(zero_width))
+    })
+    .expect("mount");
+    let bounds: Vec<_> = paths(session.primitives())
+        .into_iter()
+        .map(|(_, bounds)| bounds)
+        .collect();
+    assert_eq!(
+        bounds,
+        [
+            Bounds::from_xywh(0.0, 0.0, 24.0, 24.0),
+            Bounds::from_xywh(24.0, 0.0, 16.0, 16.0),
+        ]
+    );
+}
+
+#[test]
+fn declared_size_preserves_view_box_fit_and_single_axis_sizing() {
+    let icon =
+        r#"<svg width="40" height="20" viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#;
+    let width_only = r#"<svg width="30" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#;
+    let height_only =
+        r#"<svg height="15" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#;
+    let stretched = r#"<svg width="24" height="12" viewBox="0 0 10 10" preserveAspectRatio="none"><rect width="10" height="10"/></svg>"#;
+    let view_box_only = r#"<svg viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#;
+    let size_only = r#"<svg width="12" height="6"><rect width="12" height="6"/></svg>"#;
+    let session = mount(Size::new(300.0, 100.0), |_| {
+        div()
+            .flex_row()
+            .items_start()
+            .child(svg(icon))
+            .child(svg(icon).w(60.0))
+            .child(svg(width_only))
+            .child(svg(height_only))
+            .child(svg(stretched))
+            .child(svg(view_box_only))
+            .child(svg(size_only))
+            .child(svg(icon).h(10.0))
+    })
+    .expect("mount");
+    let bounds: Vec<_> = paths(session.primitives())
+        .into_iter()
+        .map(|(_, bounds)| bounds)
+        .collect();
+    assert_eq!(
+        bounds,
+        [
+            Bounds::from_xywh(10.0, 0.0, 20.0, 20.0),
+            Bounds::from_xywh(55.0, 0.0, 30.0, 30.0),
+            Bounds::from_xywh(100.0, 0.0, 30.0, 15.0),
+            Bounds::from_xywh(130.0, 0.0, 30.0, 15.0),
+            Bounds::from_xywh(160.0, 0.0, 24.0, 12.0),
+            Bounds::from_xywh(184.0, 0.0, 20.0, 10.0),
+            Bounds::from_xywh(204.0, 0.0, 12.0, 6.0),
+            Bounds::from_xywh(221.0, 0.0, 10.0, 10.0),
+        ]
+    );
+}
+
+#[test]
+fn a_size_override_only_replaces_the_zero_axis_it_targets() {
+    let drawn = |dimensions: &str, resize: fn(Svg) -> Svg| {
+        let markup = format!(
+            r#"<svg {dimensions} viewBox="0 0 24 24"><rect width="24" height="24"/></svg>"#
+        );
+        let session = mount(Size::new(64.0, 64.0), |_| {
+            div().flex_row().items_start().child(resize(svg(&markup)))
+        })
+        .expect("mount");
+        paths(session.primitives())
+            .first()
+            .map(|(_, bounds)| *bounds)
+    };
+    let full = Some(Bounds::from_xywh(0.0, 0.0, 24.0, 24.0));
+    let width = |icon: Svg| icon.w(24.0);
+    let height = |icon: Svg| icon.h(24.0);
+    let no_width = r#"width="0""#;
+    let no_height = r#"height="0""#;
+    assert_eq!(
+        [drawn(no_width, width), drawn(no_height, height)],
+        [full, full]
+    );
+    assert_eq!(drawn(no_width, |icon| icon), None);
+    assert_eq!(drawn(no_height, |icon| icon), None);
+    assert_eq!(drawn(no_width, height), None);
+    assert_eq!(drawn(no_height, width), None);
+    assert_eq!(
+        drawn(r#"width="0" height="12""#, width),
+        Some(Bounds::from_xywh(6.0, 0.0, 12.0, 12.0))
+    );
+    assert_eq!(
+        drawn(r#"width="12" height="0""#, height),
+        Some(Bounds::from_xywh(0.0, 6.0, 12.0, 12.0))
+    );
+    assert_eq!(drawn(r#"width="0" height="12""#, height), None);
+    assert_eq!(drawn(r#"width="12" height="0""#, width), None);
+    let zero = r#"width="0" height="0""#;
+    assert_eq!(drawn(zero, width), None);
+    assert_eq!(drawn(zero, height), None);
+    assert_eq!(drawn(zero, |icon| icon.size((24.0, 24.0))), full);
 }

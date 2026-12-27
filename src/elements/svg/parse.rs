@@ -53,6 +53,9 @@ pub(super) struct Shape {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Document {
+    /// Root dimensions in logical pixels. An omitted axis differs from an explicit zero.
+    pub width: Option<f32>,
+    pub height: Option<f32>,
     /// x, y, width, height.
     pub view_box: [f32; 4],
     /// `preserveAspectRatio="none"`: stretch instead of fit and centre.
@@ -145,6 +148,13 @@ pub(super) fn parse(markup: &str) -> Result<Document, SvgError> {
             .transpose()
     };
     let (width, height) = (size("width")?, size("height")?);
+    if [width, height]
+        .into_iter()
+        .flatten()
+        .any(|size| !size.is_finite() || size < 0.0)
+    {
+        return Err(root.error("width and height must be finite and non-negative"));
+    }
     let view_box = match root.attribute("viewBox") {
         Some(value) => {
             let mut numbers = Numbers::new(value);
@@ -154,7 +164,11 @@ pub(super) fn parse(markup: &str) -> Result<Document, SvgError> {
                     .number()
                     .map_err(|err| root.error(format!("viewBox: {err}")))?;
             }
-            if !numbers.is_done() || parts[2] <= 0.0 || parts[3] <= 0.0 {
+            if !numbers.is_done()
+                || !parts.iter().all(|part| part.is_finite())
+                || parts[2] <= 0.0
+                || parts[3] <= 0.0
+            {
                 return Err(root.error(format!("viewBox {value:?} is not x y width height")));
             }
             parts
@@ -190,6 +204,8 @@ pub(super) fn parse(markup: &str) -> Result<Document, SvgError> {
         walk(child, &style, &mut shapes)?;
     }
     Ok(Document {
+        width,
+        height,
         view_box,
         stretch,
         shapes,

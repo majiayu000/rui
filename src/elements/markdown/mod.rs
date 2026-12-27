@@ -4,9 +4,9 @@
 //! tables, strikethrough and task lists. Paragraphs are [`StyledText`]s, so
 //! emphasis, strong, inline code and links are runs of one wrapped paragraph.
 //!
-//! A source is parsed once: documents are kept by source, and a source that
-//! extends a kept one, as a reply streamed token by token does, is parsed again
-//! only from the kept one's last top-level block.
+//! Documents are cached by source. When a streamed reply grows, the parser
+//! revisits the blocks that can still change. Link reference definitions can
+//! affect earlier text and require a full parse.
 //!
 //! [`StyledText`]: crate::elements::StyledText
 

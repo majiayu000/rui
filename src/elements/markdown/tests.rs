@@ -63,6 +63,26 @@ fn inline_styles_become_runs_of_one_paragraph() {
 }
 
 #[test]
+fn only_email_autolinks_add_mailto_to_the_target() {
+    let source = "Intro\n\n<team+docs@example.org> [mail](mailto:a@b.org) [file](a@b.org)";
+    let parsed = blocks(source);
+    let [_, Block::Paragraph(inline)] = parsed.as_slice() else {
+        panic!("two paragraphs: {parsed:?}");
+    };
+    assert_eq!(&*inline.text, "team+docs@example.org mail file");
+    let targets: Vec<_> = inline
+        .runs
+        .iter()
+        .filter_map(|run| run.link.as_deref())
+        .collect();
+    assert_eq!(
+        targets,
+        ["mailto:team+docs@example.org", "mailto:a@b.org", "a@b.org"]
+    );
+    assert_streams_like_full_parse(source);
+}
+
+#[test]
 fn code_blocks_keep_their_indentation() {
     let parsed = blocks("```\nfn main() {\n    body();\n}\n```\n\n    indented\n");
     assert_eq!(
