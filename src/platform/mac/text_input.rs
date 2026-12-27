@@ -227,10 +227,10 @@ impl MacImeSession {
         if let Some(text) = self.marked_text.take() {
             self.events
                 .push_back(TextInputCommand::CommitComposition(text));
+            self.selected_range = collapsed_at_end(self.marked_range);
+            self.caret_range = self.selected_range;
+            self.marked_range = not_found_range();
         }
-        self.selected_range = collapsed_at_end(self.marked_range);
-        self.caret_range = self.selected_range;
-        self.marked_range = not_found_range();
     }
 
     fn discard_marked_text(&mut self) -> bool {

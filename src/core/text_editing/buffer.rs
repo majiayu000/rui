@@ -605,7 +605,16 @@ impl TextEditBuffer {
         range: TextRange,
         text: &str,
     ) -> Result<(), TextEditError> {
-        self.ensure_valid_range(range)?;
+        // Marked text can form a grapheme with its neighbors. Only its exact
+        // byte span remains replaceable inside the newly joined grapheme.
+        if self
+            .composition
+            .as_ref()
+            .map(TextComposition::replacement_range)
+            != Some(range)
+        {
+            self.ensure_valid_range(range)?;
+        }
         self.ensure_text_allowed(text)?;
         self.text.replace_range(range.start()..range.end(), text);
         Ok(())

@@ -160,6 +160,57 @@ fn ime_session_unmark_commits_current_marked_text() {
 }
 
 #[test]
+fn ime_session_unmark_after_insert_preserves_the_next_composition_anchor() {
+    let mut session = MacImeSession::default();
+    session
+        .set_marked_text("xiao", NSRange::new(4, 0), NSRange::new(3, 0))
+        .expect("start composition");
+    session
+        .insert_text("😀", not_found_range())
+        .expect("commit a surrogate pair");
+
+    // A redundant unmark can arrive before the next editor snapshot.
+    session.commit_marked_text();
+    assert_eq!(session.selected_range(), NSRange::new(5, 0));
+    assert_eq!(session.caret_geometry().0, NSRange::new(5, 0));
+    assert_eq!(
+        session.drain_events(),
+        vec![
+            TextInputCommand::BeginCompositionReplacing {
+                text: "xiao".into(),
+                replacement_range: utf16_range(3, 0),
+            },
+            selection_event(4, 0),
+            TextInputCommand::CommitComposition("😀".into()),
+        ]
+    );
+
+    session
+        .set_marked_text("你", NSRange::new(1, 0), not_found_range())
+        .expect("start next composition");
+    assert_eq!(session.marked_range(), NSRange::new(5, 1));
+    assert_eq!(session.selected_range(), NSRange::new(6, 0));
+}
+
+#[test]
+fn ime_session_unmark_without_composition_preserves_a_reversed_selection() {
+    let mut session = MacImeSession::default();
+    session.update_text_input_state(
+        None,
+        Some(utf16_range(2, 3)),
+        None,
+        Some(utf16_range(2, 0)),
+        None,
+    );
+
+    session.commit_marked_text();
+
+    assert_eq!(session.selected_range(), NSRange::new(2, 3));
+    assert_eq!(session.caret_geometry().0, NSRange::new(2, 0));
+    assert!(session.drain_events().is_empty());
+}
+
+#[test]
 fn ime_session_keeps_empty_marked_text_until_commit_or_cancel() {
     let mut committed = MacImeSession::default();
     committed
