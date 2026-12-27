@@ -90,10 +90,6 @@ impl<T> ViewUpdates<T> {
         Self(Rc::new(RefCell::new(Vec::new())))
     }
 
-    fn push(&self, update: ViewUpdate<T>) {
-        self.0.borrow_mut().push(update);
-    }
-
     pub(crate) fn take(&self) -> Vec<ViewUpdate<T>> {
         std::mem::take(&mut *self.0.borrow_mut())
     }
@@ -203,11 +199,17 @@ impl<'a, T: 'static> ViewContext<'a, T> {
         handler: impl Fn(&mut T, A, &mut ViewContext<'_, T>) + 'static,
     ) -> impl Fn(A) + 'static {
         let handler = Rc::new(handler);
-        let updates = self.updates.clone();
+        // A retained element must not keep a released view's update queue alive.
+        let updates = Rc::downgrade(&self.updates.0);
         let notifier = self.notifier.clone();
         move |value| {
+            let Some(updates) = updates.upgrade() else {
+                return;
+            };
             let handler = Rc::clone(&handler);
-            updates.push(Box::new(move |view, cx| handler(view, value, cx)));
+            updates
+                .borrow_mut()
+                .push(Box::new(move |view, cx| handler(view, value, cx)));
             notifier.notify();
         }
     }
@@ -401,6 +403,53 @@ pub trait View: Sized + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_old_element_listener_does_not_keep_a_released_view_updatable() {
+        struct Child(Rc<Cell<Option<Result<(), ViewReleased>>>>);
+
+        impl View for Child {
+            type Element = crate::elements::Div;
+
+            fn render(&mut self, cx: &mut ViewContext<Self>) -> Self::Element {
+                let result = Rc::clone(&self.0);
+                cx.spawn(move |this, cx| async move {
+                    result.set(Some(this.update(&cx, |_, _| {})));
+                })
+                .detach();
+                crate::div().on_click(cx.listener(|_, _| {}))
+            }
+        }
+
+        let mut app = AppContext::new();
+        let result = Rc::new(Cell::new(None));
+        let child = app.new_view(Child(Rc::clone(&result)));
+        let old_element = app.render_child_view(child.id());
+        assert!(app.release(child));
+        app.run_until_parked();
+        assert_eq!(result.get(), Some(Err(ViewReleased)));
+        drop(old_element);
+    }
+
+    #[test]
+    fn a_stale_listener_drops_event_values_without_notifying() {
+        let mut app = AppContext::new();
+        let entity = app.create(());
+        let cx = ViewContext::new(&mut app, entity);
+        let notifier = cx.notifier();
+        let listener = cx.listener_with(|_, _: Rc<()>, _| {});
+        let event = Rc::new(());
+
+        listener(Rc::clone(&event));
+        assert!(notifier.take_notified());
+        assert_eq!(Rc::strong_count(&event), 2);
+
+        drop(cx);
+        assert_eq!(Rc::strong_count(&event), 1);
+        listener(Rc::clone(&event));
+        assert!(!notifier.take_notified());
+        assert_eq!(Rc::strong_count(&event), 1);
+    }
 
     #[test]
     fn updating_a_released_view_fails() {

@@ -105,14 +105,14 @@ impl FramePipeline {
             if !reconcile(&mut next, root) {
                 *root = next;
             }
-            // The root's listeners ran in that build; the views that read what
-            // they changed render below. The root may have read it first, so
-            // its own reads stay pending for the next frame.
+            // Children see listener updates below. The root must keep
+            // notifications for itself and its reads until the next frame.
+            let root_id = context.frame.runtime_view_notifier.as_ref().map(|v| v.0);
             let root_reads = &context.frame.root_reads;
             let changed: Vec<EntityId> = context.frame.pending_updates.iter().copied().collect();
             for entity in changed {
                 dirty.extend(context.views_reading(entity));
-                if !root_reads.contains(&entity) {
+                if root_id != Some(entity) && !root_reads.contains(&entity) {
                     context.frame.pending_updates.remove(&entity);
                 }
             }
