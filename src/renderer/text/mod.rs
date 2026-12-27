@@ -30,6 +30,10 @@ mod wrap;
 pub use crate::renderer::font_registry::{register_font, register_font_file};
 pub use crate::renderer::text_bidi::BaseDirection;
 pub use features::{FontFeature, FontFeatures};
+
+#[cfg(any(all(target_os = "macos", feature = "metal"), feature = "wgpu"))]
+pub(crate) use atlas::coverage::CoverageMask;
+
 pub use crate::renderer::text_shaping::{
     TextCluster, TextDirection, TextRun, TextScript, TextShapeDiagnostic, TextShapePlan,
 };

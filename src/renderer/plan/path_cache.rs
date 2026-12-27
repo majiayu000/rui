@@ -18,7 +18,7 @@ use crate::core::color::Rgba;
 use crate::core::geometry::{Bounds, Point};
 use crate::renderer::Reach;
 use crate::renderer::primitives::{PathVertex, path_reach};
-use crate::renderer::text::AtlasSlot;
+use crate::renderer::text::{AtlasSlot, CoverageMask};
 use smallvec::SmallVec;
 use std::sync::{Arc, Weak};
 
@@ -417,11 +417,22 @@ impl<T: Clone> FramePlanner<T> {
             }
             SpriteLookup::Rasterize(cell, key) => (cell, key),
         };
-        let pixels = path.rasterize(cell.origin, cell.width, cell.height);
-        match self
-            .text_cache
-            .place_sprite(cell.width, cell.height, pixels)
+        // Even a tiny mask can have thousands of edges. Keep the smaller
+        // representation until the backend reaches this upload.
+        let mask = if size_of_val(path.edges.as_slice()) + size_of::<(PathGeometry, SpriteCell)>()
+            < (cell.width * cell.height) as usize
         {
+            let shape = PathGeometry {
+                edges: path.edges.clone(),
+                ..*path
+            };
+            CoverageMask::Deferred(Box::new(move || {
+                shape.rasterize(cell.origin, cell.width, cell.height)
+            }))
+        } else {
+            CoverageMask::Pixels(path.rasterize(cell.origin, cell.width, cell.height))
+        };
+        match self.text_cache.place_sprite(cell.width, cell.height, mask) {
             Ok((slot, generation)) => {
                 self.path_sprites.place(key, slot, generation);
                 Ok(Some((slot, generation, cell)))

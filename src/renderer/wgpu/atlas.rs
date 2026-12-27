@@ -44,7 +44,7 @@ impl GlyphPages {
         epoch: u64,
         atlas: &GlyphAtlas,
         cleared: Vec<usize>,
-        uploads: Vec<GlyphUpload>,
+        uploads: impl IntoIterator<Item = GlyphUpload>,
     ) {
         if epoch != self.epoch {
             self.pages.clear();

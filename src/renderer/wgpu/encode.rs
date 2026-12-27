@@ -128,7 +128,7 @@ impl WgpuRenderer {
         // this frame's commands run.
         let epoch = self.planner.text_cache.epoch();
         let text = &mut self.planner.text_cache;
-        let (cleared, uploads) = (text.take_cleared_pages(), text.take_uploads());
+        let (cleared, uploads) = (text.take_cleared_pages(), text.coverage_uploads());
         self.glyph_pages.sync(
             &self.device,
             &self.queue,
