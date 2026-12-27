@@ -7,6 +7,7 @@ use crate::core::app::AppContext;
 use crate::core::entity::EntityId;
 use crate::core::geometry::{Bounds, Size};
 use crate::core::presenter::Presenter;
+use crate::core::view::DirtyViews;
 use crate::elements::Element;
 use crate::elements::element::{
     LayoutContext, LayoutNodes, PaintContext, reconcile, refresh_views,
@@ -14,7 +15,6 @@ use crate::elements::element::{
 use crate::renderer::RendererDiagnostics;
 use crate::renderer::text::TextMeasureCache;
 use crate::renderer::{Primitive, Scene};
-use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::sync::OnceLock;
@@ -88,7 +88,7 @@ impl FramePipeline {
         // Views render again for what they read. The root is built again only
         // when asked to, or for an entity it read or no view read.
         let mut full = std::mem::take(&mut context.frame.explicit_rebuild) || notified.is_empty();
-        let mut dirty = HashSet::new();
+        let mut dirty = DirtyViews::default();
         for entity in notified {
             match context.views_notified_by(entity) {
                 Some(views) => dirty.extend(views.iter().copied()),
@@ -135,7 +135,7 @@ impl FramePipeline {
         context.frame.explicit_rebuild = false;
         context.frame.pending_updates.clear();
         let mut root = Self::build_recording_reads(context, build_root);
-        Self::render_views(&mut root, context, &HashSet::new());
+        Self::render_views(&mut root, context, &DirtyViews::default());
         context.frame.dirty = true;
         root
     }
@@ -152,7 +152,7 @@ impl FramePipeline {
 
     /// Render the views new to `root` and the ones in `dirty`, then release
     /// the views no tree places any more.
-    fn render_views<E: Element>(root: &mut E, context: &mut AppContext, dirty: &HashSet<EntityId>) {
+    fn render_views<E: Element>(root: &mut E, context: &mut AppContext, dirty: &DirtyViews) {
         refresh_views(root, context, dirty);
         context.release_unplaced_views();
         // Notifications this frame handled no longer ask for another.

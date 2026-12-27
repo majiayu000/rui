@@ -533,20 +533,19 @@ impl Element for Div {
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
-        // Layout children first
-        let children = &mut self.children;
-        let child_nodes: SmallVec<_> = cx.with_text_style(&self.text_style, |cx| {
-            children.iter_mut().map(|child| child.layout(cx)).collect()
+        // A retained parent keeps its storage, but every child gets its current node.
+        let child_nodes = &mut self.child_nodes;
+        child_nodes.clear();
+        cx.with_text_style(&self.text_style, |cx| {
+            child_nodes.extend(self.children.iter_mut().map(|child| child.layout(cx)));
         });
 
-        // Create this node
         let taffy_style = style_to_taffy(&self.style);
         let node = cx
-            .new_with_children(taffy_style, &child_nodes)
+            .new_with_children(taffy_style, child_nodes)
             .expect("Failed to create layout node");
 
         self.layout_node = Some(node);
-        self.child_nodes = child_nodes;
         node
     }
 
