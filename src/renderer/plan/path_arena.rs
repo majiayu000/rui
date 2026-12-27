@@ -1,12 +1,13 @@
 //! Tiles of kept paths, kept in the frame's buffers from one frame to the next.
 //!
-//! A kept path drawn twice from the same tiles has them moved, with its edges,
-//! to the start of the frame's `path_tiles` and `path_edges`, which
+//! Keep returning paths in the frame buffers where they were tiled when
+//! possible. Others move there when drawn from the same tiles twice.
+//! The arena is the prefix of `path_tiles` and `path_edges` that
 //! [`FrameData::clear`] leaves in place. Later frames draw it by index there,
 //! copying nothing, as Vello appends a scene encoded once: only the sprite
 //! references are written. A path drawn in another color, or into a picture
-//! being planned, copies its tiles out as before. Tiles of paths no longer
-//! kept stay until they outnumber the rest, and the arena is then packed.
+//! being planned, copies its tiles out as before. Pack the arena once
+//! unused ranges take more space than the live ones.
 
 use super::path::GpuPathTile;
 use super::path_cache::{KeptTiles, PathCache, PathKey, StoredTiles};
@@ -31,7 +32,7 @@ pub(crate) struct ArenaMark {
 #[derive(Default)]
 pub(super) struct PathArena {
     id: u64,
-    /// Tiles in the arena of paths that still draw from it, and of the others.
+    /// Bytes in the arena still drawn from, and those no longer needed.
     live: usize,
     garbage: usize,
     /// Kept paths to move into the arena when the next frame starts.
@@ -43,15 +44,55 @@ impl PathArena {
         self.promote.push((hash, key));
     }
 
+    fn bytes(tiles: usize, edges: usize) -> usize {
+        tiles * size_of::<GpuPathTile>() + edges * size_of::<[f32; 4]>()
+    }
+
+    /// Keep the just-tiled path where it was written. An intervening
+    /// one-off path becomes unused space in the prefix. Never retain a
+    /// gap that would force the existing arena to be packed.
+    pub(super) fn keep_in_place<T>(
+        &mut self,
+        frame: &mut FrameData<T>,
+        tiles: u32,
+        edges: u32,
+    ) -> Option<StoredTiles> {
+        let gap = Self::bytes(
+            tiles as usize - frame.arena.tiles,
+            edges as usize - frame.arena.edges,
+        );
+        if self.garbage + gap > self.live {
+            return None;
+        }
+        let tile_count = frame.path_tiles.len() - tiles as usize;
+        let edge_count = frame.path_edges.len() - edges as usize;
+        self.garbage += gap;
+        self.live += Self::bytes(tile_count, edge_count);
+        frame.arena.tiles = frame.path_tiles.len();
+        frame.arena.edges = frame.path_edges.len();
+        Some(StoredTiles::Arena {
+            tiles,
+            tile_count: tile_count as u32,
+            edges,
+            edge_count: edge_count as u32,
+        })
+    }
+
     /// Notes that `tiles` are drawn from no longer.
     pub(super) fn forget(&mut self, tiles: Option<&KeptTiles>) {
         if let Some(KeptTiles {
-            stored: StoredTiles::Arena { tile_count, .. },
+            stored:
+                StoredTiles::Arena {
+                    tile_count,
+                    edge_count,
+                    ..
+                },
             ..
         }) = tiles
         {
-            self.live -= *tile_count as usize;
-            self.garbage += *tile_count as usize;
+            let bytes = Self::bytes(*tile_count as usize, *edge_count as usize);
+            self.live -= bytes;
+            self.garbage += bytes;
         }
     }
 }
@@ -105,7 +146,7 @@ impl PathCache {
                     edges: [tile.edges[0] + edges, tile.edges[1]],
                     ..*tile
                 }));
-            self.arena.live += tiles.len();
+            self.arena.live += PathArena::bytes(tiles.len(), listed.len());
             kept.stored = StoredTiles::Arena {
                 tiles: at,
                 tile_count: tiles.len() as u32,

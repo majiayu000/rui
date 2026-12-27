@@ -310,30 +310,36 @@ impl<T: Clone> FramePlanner<T> {
                 &mut frame.path_tiles,
                 &mut frame.path_edges,
             );
-            let tiles = frame.path_tiles[start as usize..]
-                .iter_mut()
-                .map(|tile| {
-                    // A solid run lists no edges, but even an empty list
-                    // needs a local index when a picture copies the frame.
-                    if tile.edges[1] == 0 {
-                        tile.edges[0] = base;
-                    }
-                    GpuPathTile {
+            // Even a solid tile's empty edge range needs a local index
+            // when a picture or a repacked arena copies it.
+            for tile in &mut frame.path_tiles[start as usize..] {
+                if tile.edges[1] == 0 {
+                    tile.edges[0] = base;
+                }
+            }
+            // A changing clip should not grow the arena every frame, and
+            // a recorded picture will have its own copy of the tiles.
+            let in_place = if kept.tiles.is_none() && !frame.recording && covered.is_some() {
+                cache.arena.keep_in_place(frame, start, base)
+            } else {
+                None
+            };
+            let stored = in_place.unwrap_or_else(|| StoredTiles::Own {
+                tiles: frame.path_tiles[start as usize..]
+                    .iter()
+                    .map(|tile| GpuPathTile {
                         edges: [tile.edges[0] - base, tile.edges[1]],
                         ..*tile
-                    }
-                })
-                .collect();
-            let listed = frame.path_edges[base as usize..].to_vec();
+                    })
+                    .collect(),
+                listed: frame.path_edges[base as usize..].to_vec(),
+                again: false,
+            });
             kept.tiles = Some(KeptTiles {
                 visible: visible_edges,
                 covered,
                 color: color.to_array(),
-                stored: StoredTiles::Own {
-                    tiles,
-                    listed,
-                    again: false,
-                },
+                stored,
             });
         }
         let tiles = kept.tiles.as_mut().expect("tiled above");
@@ -561,4 +567,78 @@ fn retaining_an_interleaved_solid_path_keeps_local_edges() {
         assert_eq!(original.color, Rgba::GREEN.to_array());
         assert_eq!(original.edges, [tile.edges[0] + base as u32, tile.edges[1]]);
     }
+}
+
+#[test]
+fn returning_paths_share_the_frame_across_a_short_gap_until_repacked() {
+    let mut planner = FramePlanner::<()>::new(&RendererResourceLimits::default());
+    let mut frame = FrameData::default();
+    let square = Arc::from([
+        PathVertex::new(3., 3.),
+        PathVertex::new(181., 3.),
+        PathVertex::new(181., 181.),
+        PathVertex::new(3., 181.),
+    ]);
+    let mut draw = |frame: &mut FrameData<()>, pass: usize| {
+        planner.begin_frame(None).unwrap();
+        frame.clear();
+        planner.path_cache.sync_arena(frame);
+        frame.clip_edges.push([0., 0., 800., 200.]);
+        let mut path = |x, color| {
+            planner
+                .build_path_primitive(
+                    frame,
+                    PathPrimitive {
+                        vertices: &square,
+                        offset: Point::new(x, 0.),
+                        color,
+                        stroke_width: None,
+                    },
+                    Some(Bounds::from_xywh(0., 0., 800., 200.)),
+                    0,
+                    1.,
+                )
+                .unwrap();
+        };
+        if pass < 2 {
+            path(0., Rgba::RED);
+            // Different positions on the two frames: not a retained path.
+            path(208. + pass as f32, Rgba::RED);
+        }
+        if pass < 5 {
+            path(416., if pass == 2 { Rgba::RED } else { Rgba::GREEN });
+        }
+    };
+    draw(&mut frame, 0);
+    assert_eq!(frame.arena.tiles, 0);
+    draw(&mut frame, 1);
+    let old = frame.arena;
+    assert!(old.tiles > 0 && old.edges > 0);
+    assert_eq!(old.tiles, frame.path_tiles.len());
+    assert_eq!(old.edges, frame.path_edges.len());
+    // A different color appends a copy. It must leave the green prefix intact.
+    draw(&mut frame, 2);
+    assert!(frame.path_tiles.len() > old.tiles);
+    assert_eq!(
+        frame.path_tiles[old.tiles - 1].color,
+        Rgba::GREEN.to_array()
+    );
+    assert_eq!(frame.path_tiles[old.tiles].color, Rgba::RED.to_array());
+    draw(&mut frame, 3);
+    draw(&mut frame, 4);
+    // The first path expired. Its tiles and the gap outweighed the survivor.
+    assert_ne!(frame.arena.id, old.id);
+    assert_eq!(frame.arena.tiles * 3, old.tiles);
+    assert_eq!(frame.arena.edges * 3, old.edges);
+    for tile in &frame.path_tiles {
+        assert_eq!(tile.color, Rgba::GREEN.to_array());
+        assert!((tile.edges[0] + tile.edges[1]) as usize <= frame.arena.edges);
+    }
+    for pass in 5..=7 {
+        draw(&mut frame, pass);
+    }
+    assert_eq!(
+        (frame.path_tiles.capacity(), frame.path_edges.capacity()),
+        (0, 0)
+    );
 }
