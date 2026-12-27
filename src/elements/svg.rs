@@ -293,20 +293,32 @@ impl Element for Svg {
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
         let mut style = style_to_taffy(&self.style);
-        // A single size override preserves the intrinsic aspect ratio.
         match &self.parsed {
             Ok(parsed) => {
-                let Size { width, height } = parsed.document.intrinsic_size;
-                if self.style.width.is_none() && self.style.height.is_none() {
+                let doc = &parsed.document;
+                let [_, _, box_width, box_height] = doc.view_box;
+                let (width, height) = (self.style.width, self.style.height);
+                // Zero has no usable aspect ratio. Override only the requested axis
+                // and let the viewBox supply any dimension the root omitted.
+                if (width.is_none() && height.is_none())
+                    || doc.width == Some(0.0)
+                    || doc.height == Some(0.0)
+                {
+                    let (width, height) = match (width.or(doc.width), height.or(doc.height)) {
+                        (Some(w), Some(h)) => (w, h),
+                        (Some(w), None) => (w, w * (box_height / box_width)),
+                        (None, Some(h)) => (h * (box_width / box_height), h),
+                        (None, None) => (box_width, box_height),
+                    };
                     style.size = taffy::Size {
                         width: Dimension::Length(width),
                         height: Dimension::Length(height),
                     };
-                } else if (self.style.width.is_none() ^ self.style.height.is_none())
-                    && width > 0.0
-                    && height > 0.0
-                {
-                    style.aspect_ratio = Some(width / height);
+                } else if width.is_none() || height.is_none() {
+                    style.aspect_ratio = Some(match (doc.width, doc.height) {
+                        (Some(w), Some(h)) => w / h,
+                        _ => box_width / box_height,
+                    });
                 }
             }
             Err(_) if self.style.width.is_none() && self.style.height.is_none() => {

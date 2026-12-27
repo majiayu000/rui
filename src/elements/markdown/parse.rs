@@ -516,7 +516,7 @@ thread_local! {
 pub struct ParseCounts {
     /// Sources parsed from their first byte.
     pub full: usize,
-    /// Sources that grew at the end, parsed from their last block.
+    /// Cached sources extended by reparsing the affected tail.
     pub extended: usize,
 }
 
@@ -538,8 +538,8 @@ fn count(extended: bool) {
 }
 
 /// The document of `source`, parsed once for every source the cache keeps.
-/// A source that extends a kept one, as a streamed reply does, is parsed from
-/// the kept one's last block and replaces it.
+/// A longer source replaces its cached prefix. Reparse the affected tail
+/// unless a reference definition requires the whole document.
 pub(super) fn document(source: &str) -> Arc<Document> {
     CACHE.with(|cache| {
         let cache = &mut *cache.borrow_mut();

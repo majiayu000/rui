@@ -491,3 +491,46 @@ fn declared_size_preserves_view_box_fit_and_single_axis_sizing() {
         ]
     );
 }
+
+#[test]
+fn a_size_override_only_replaces_the_zero_axis_it_targets() {
+    let drawn = |dimensions: &str, resize: fn(Svg) -> Svg| {
+        let markup = format!(
+            r#"<svg {dimensions} viewBox="0 0 24 24"><rect width="24" height="24"/></svg>"#
+        );
+        let session = mount(Size::new(64.0, 64.0), |_| {
+            div().flex_row().items_start().child(resize(svg(&markup)))
+        })
+        .expect("mount");
+        paths(session.primitives())
+            .first()
+            .map(|(_, bounds)| *bounds)
+    };
+    let full = Some(Bounds::from_xywh(0.0, 0.0, 24.0, 24.0));
+    let width = |icon: Svg| icon.w(24.0);
+    let height = |icon: Svg| icon.h(24.0);
+    let no_width = r#"width="0""#;
+    let no_height = r#"height="0""#;
+    assert_eq!(
+        [drawn(no_width, width), drawn(no_height, height)],
+        [full, full]
+    );
+    assert_eq!(drawn(no_width, |icon| icon), None);
+    assert_eq!(drawn(no_height, |icon| icon), None);
+    assert_eq!(drawn(no_width, height), None);
+    assert_eq!(drawn(no_height, width), None);
+    assert_eq!(
+        drawn(r#"width="0" height="12""#, width),
+        Some(Bounds::from_xywh(6.0, 0.0, 12.0, 12.0))
+    );
+    assert_eq!(
+        drawn(r#"width="12" height="0""#, height),
+        Some(Bounds::from_xywh(0.0, 6.0, 12.0, 12.0))
+    );
+    assert_eq!(drawn(r#"width="0" height="12""#, height), None);
+    assert_eq!(drawn(r#"width="12" height="0""#, width), None);
+    let zero = r#"width="0" height="0""#;
+    assert_eq!(drawn(zero, width), None);
+    assert_eq!(drawn(zero, height), None);
+    assert_eq!(drawn(zero, |icon| icon.size((24.0, 24.0))), full);
+}
