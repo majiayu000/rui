@@ -8,13 +8,12 @@ use crate::core::event::{KeyEvent, ScrollEvent};
 use crate::core::geometry::Bounds;
 use crate::core::style::Style;
 use crate::core::text_editing::{TextInputCommand, TextInputEvent, TextInputSnapshot};
-use crate::core::view::{View, ViewPlacement};
+use crate::core::view::{DirtyViews, View, ViewPlacement};
 use crate::elements::element::{
     AnyElement, Capabilities, Element, EventContext, LayoutContext, PaintContext, PointerEvent,
 };
 use crate::renderer::text::TextMeasureCache;
 use std::any::Any;
-use std::collections::HashSet;
 use std::rc::Rc;
 use taffy::prelude::{NodeId, TaffyTree};
 
@@ -69,7 +68,7 @@ impl ViewElement {
 
     /// Render the view if it is in `dirty` or has not rendered here yet, then
     /// the views inside it. See [`crate::elements::element::refresh_views`].
-    pub(crate) fn refresh(&mut self, app: &mut AppContext, dirty: &HashSet<EntityId>) -> bool {
+    pub(crate) fn refresh(&mut self, app: &mut AppContext, dirty: &DirtyViews) -> bool {
         let mut changed = false;
         if self.content.is_none() || dirty.contains(&self.view) {
             if self.placement.is_none() {

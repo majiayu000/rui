@@ -46,6 +46,37 @@ fn test_div_children_from_iterator() {
 }
 
 #[test]
+fn relayout_reuses_child_storage_and_replaces_the_nodes() {
+    use crate::core::frame_pipeline::FramePipeline;
+
+    let mut app = crate::AppContext::new();
+    let mut parent = div();
+    let mut tree = TaffyTree::new();
+    for count in [8, 2, 0] {
+        // A smaller tree replaces its parent and releases the old heap buffer.
+        app.request_rebuild();
+        FramePipeline::rebuild_if_needed(&mut app, &mut parent, &mut |_| {
+            div().children((0..count).map(|_| div()))
+        });
+        let mut cx = LayoutContext::new(&mut tree, Size::new(320.0, 480.0));
+        parent.layout(&mut cx);
+        assert_eq!(parent.child_nodes.spilled(), count == 8);
+        let storage = parent.child_nodes.as_ptr();
+        let previous = parent.child_nodes.clone();
+
+        // A second, non-retained pass assigns fresh IDs to every child.
+        let node = parent.layout(&mut cx);
+        assert_eq!(parent.child_nodes.as_ptr(), storage);
+        assert_eq!(parent.child_nodes.len(), count);
+        assert!(parent.child_nodes.iter().all(|id| !previous.contains(id)));
+        assert_eq!(
+            tree.children(node).expect("parent"),
+            parent.child_nodes.as_slice()
+        );
+    }
+}
+
+#[test]
 fn test_div_children_empty_iterator() {
     let empty: Vec<Div> = vec![];
     let parent = Div::new().children(empty);

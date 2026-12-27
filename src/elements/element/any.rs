@@ -3,6 +3,7 @@
 
 use super::element_box::ElementBox;
 use super::*;
+use crate::core::view::DirtyViews;
 
 /// Type-erased element wrapper
 pub struct AnyElement {
@@ -145,7 +146,7 @@ pub fn reconcile(next: &mut dyn Element, previous: &mut dyn Element) -> bool {
 pub(crate) fn refresh_views(
     element: &mut dyn Element,
     app: &mut crate::core::app::AppContext,
-    dirty: &std::collections::HashSet<crate::core::entity::EntityId>,
+    dirty: &DirtyViews,
 ) -> bool {
     if let Some(view) = (element as &mut dyn Any).downcast_mut::<crate::elements::ViewElement>() {
         return view.refresh(app, dirty);
@@ -308,7 +309,7 @@ impl AnyElement {
     pub(crate) fn refresh_views(
         &mut self,
         app: &mut crate::core::app::AppContext,
-        dirty: &std::collections::HashSet<crate::core::entity::EntityId>,
+        dirty: &DirtyViews,
     ) -> bool {
         if !self.paint_record.contains_views {
             return false;

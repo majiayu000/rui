@@ -8,13 +8,19 @@ use crate::core::geometry::Point;
 use crate::core::menu::Menu;
 use crate::core::prompt::{PathPromptOptions, PromptDismissed};
 use crate::core::text_editing::{ClipboardError, ClipboardItem};
+use crate::renderer::text::hash::FastHasher;
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::hash::BuildHasherDefault;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
 /// Views notified from event handlers, which have no context to notify with;
 /// the next frame notifies them.
 pub(crate) type NotifiedViews = Rc<RefCell<Vec<EntityId>>>;
+
+// Every placed view checks this set. Its keys are slot IDs issued by the app.
+pub(crate) type DirtyViews = HashSet<EntityId, BuildHasherDefault<FastHasher>>;
 
 /// Shared by every element that shows a view. When the last one is dropped,
 /// the view is queued to be released unless a tree places it again first.
