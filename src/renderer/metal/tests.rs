@@ -227,6 +227,12 @@ fn consecutive_images_and_sprites_keep_their_textures_and_clips() {
     // then each image switches to or from a simple or rounded sprite.
     for (i, color) in colors.iter().enumerate() {
         let bounds = Bounds::from_xywh(i as f32 * 8.0, 0.0, 10.0, 10.0);
+        if i == 1 {
+            scene.insert(Primitive::PushClip {
+                bounds: Bounds::from_xywh(9.0, 0.0, 9.0, 10.0),
+                corner_radii: Corners::ZERO,
+            });
+        }
         scene.insert(if i == 2 || i == 4 {
             Primitive::Quad {
                 bounds,
@@ -252,15 +258,33 @@ fn consecutive_images_and_sprites_keep_their_textures_and_clips() {
                 opacity: 1.0,
             }
         });
+        if i == 1 {
+            scene.insert(Primitive::PopClip);
+        }
     }
 
     for scale in [1, 2] {
         let pixels = renderer
             .capture_frame_pixels_at_scale(&scene, Size::new(50.0, 10.0), scale as f32)
             .unwrap();
-        for (i, color) in colors.iter().enumerate() {
-            let at = (5 * scale * 50 * scale + (i * 8 + 4) * scale) * 4;
-            assert_eq!(&pixels[at..at + 4], color, "draw {i} at {scale}x");
+        // At the overlap, x=8 keeps the first image because of the clip.
+        // Sample one pixel inside anti-aliased edges in later overlaps.
+        for (x, i) in [
+            (4, 0),
+            (8, 0),
+            (9, 1),
+            (12, 1),
+            (16, 2),
+            (20, 2),
+            (25, 3),
+            (28, 3),
+            (33, 4),
+            (36, 4),
+            (41, 5),
+            (44, 5),
+        ] {
+            let at = (5 * scale * 50 * scale + x * scale) * 4;
+            assert_eq!(&pixels[at..at + 4], &colors[i], "x={x} at {scale}x");
         }
     }
 }
