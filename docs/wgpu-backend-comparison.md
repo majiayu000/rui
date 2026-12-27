@@ -52,7 +52,7 @@ had wgpu `paths` at 17.65–18.27 M.
 Both backends plan with the same `plan` code, whose path cache keeps the tiles and
 edges of paths drawn again at the start of the frame's `path_tiles` and
 `path_edges` (the arena). In `paths` that is about 53 000 tiles and 235 000 edges,
-9.7 MB of the frame's 10.2 MB of instance data. The Metal backend copies it into a
+9.7 MB of the frame's 10.2 MB of instance data. In this run Metal copied it into a
 pooled shared buffer each frame. The wgpu backend appended it to a `Vec` and, since
 the frame is over the staging belt's 2 MB, handed that to `queue.write_buffer`, which
 copies it again into a staging buffer it allocates for the write: about 11 M
@@ -61,7 +61,12 @@ instructions a frame went to moving those bytes.
 The wgpu backend now keeps path tiles and edges in a buffer of their own across
 frames. Under one arena id the planner only appends to the arena, and packing it
 gives it a new id, so a frame writes only the tiles and edges after the part the
-buffer already holds: the paths planned that frame, and any newly kept ones.
+buffer already holds, including paths planned that frame and newly kept ones.
+
+Since this comparison, Metal also reuses the unchanged prefix. Each pooled
+buffer remembers its own tiles and edges. A glyph upload invalidates both,
+and a change in layout can require rewriting the edges. The table above
+predates this optimization.
 
 Startup, process start to the first `list_full` frame (2026-11-26 run): Metal
 34–42 ms (one run of 987 ms left out as an outlier), wgpu 36–39 ms; footprint 22 MB against 24–25 MB.
