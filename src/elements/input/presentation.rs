@@ -91,41 +91,33 @@ impl Input {
         &mut self,
         event: &KeyEvent,
     ) -> Option<Result<TextEditOutcome, TextEditError>> {
-        if self.state.disabled || event.modifiers.alt || event.modifiers.ctrl || event.modifiers.meta
+        if self.state.disabled
+            || event.modifiers.alt
+            || event.modifiers.ctrl
+            || event.modifiers.meta
         {
             return None;
         }
         let selection = self.state_selection();
         let display_head = self.display_offset_for_value_offset(selection.head())?;
         let layout = self.current_text_layout()?;
-        let current = self
-            .visual_caret
-            .filter(|caret| caret.offset() == display_head)
-            .map(Ok)
-            .unwrap_or_else(|| layout.visual_caret_for_offset(display_head));
-        let current = match current {
-            Ok(caret) => caret,
-            Err(err) => return Some(Err(err)),
-        };
-        let visual_target = if !event.modifiers.shift && !selection.is_collapsed() {
-            let range = self.display_range_for_value_range(selection.normalized_range())?;
-            match event.key {
-                KeyCode::ArrowLeft => layout.visual_selection_caret(range, false),
-                KeyCode::ArrowRight => layout.visual_selection_caret(range, true),
-                _ => return None,
-            }
-        } else {
-            match event.key {
-                KeyCode::ArrowLeft => layout.visual_caret_horizontal(current, false),
-                KeyCode::ArrowRight => layout.visual_caret_horizontal(current, true),
-                KeyCode::ArrowUp | KeyCode::Home => {
-                    layout.visual_line_edge_caret(display_head, false)
+        let visual_target = match event.key {
+            KeyCode::ArrowLeft | KeyCode::ArrowRight => {
+                let right = event.key == KeyCode::ArrowRight;
+                if !event.modifiers.shift && !selection.is_collapsed() {
+                    let range = self.display_range_for_value_range(selection.normalized_range())?;
+                    layout.visual_selection_caret(range, right)
+                } else {
+                    self.visual_caret
+                        .filter(|caret| caret.offset() == display_head)
+                        .map(Ok)
+                        .unwrap_or_else(|| layout.visual_caret_for_offset(display_head))
+                        .and_then(|caret| layout.visual_caret_horizontal(caret, right))
                 }
-                KeyCode::ArrowDown | KeyCode::End => {
-                    layout.visual_line_edge_caret(display_head, true)
-                }
-                _ => return None,
             }
+            KeyCode::ArrowUp | KeyCode::Home => layout.visual_line_edge_caret(display_head, false),
+            KeyCode::ArrowDown | KeyCode::End => layout.visual_line_edge_caret(display_head, true),
+            _ => return None,
         };
         let visual_target = match visual_target {
             Ok(target) => target,
@@ -755,11 +747,14 @@ impl Input {
             self.state.focused = previous.state.focused;
             self.state.hovered = previous.state.hovered;
             self.scroll_x = previous.scroll_x;
-            self.pointer_selection
-                .reconcile_from(&previous.pointer_selection);
-            self.visual_caret = previous.visual_caret;
         }
         if same_identity && (!self.value_supplied || self.editor.text() == previous.editor.text()) {
+            // Drag anchors and caret affinity refer to the retained editor's text.
+            if !self.state.disabled {
+                self.pointer_selection
+                    .reconcile_from(&previous.pointer_selection);
+                self.visual_caret = previous.visual_caret;
+            }
             std::mem::swap(&mut self.editor, &mut previous.editor);
             self.sync_state_from_editor();
         }

@@ -431,6 +431,44 @@ fn input_uses_shaped_visual_order_for_rtl_arrow_navigation() {
 }
 
 #[test]
+fn input_rtl_line_edges_with_selection_and_ime_commits() {
+    let text = "שלום";
+    for (key, offset, expected) in [
+        (KeyCode::Home, text.len(), "שלום你"),
+        (KeyCode::ArrowUp, text.len(), "שלום你"),
+        (KeyCode::End, 0, "你שלום"),
+        (KeyCode::ArrowDown, 0, "你שלום"),
+        (KeyCode::ArrowLeft, "שלו".len(), "שלו你ם"),
+        (KeyCode::ArrowRight, "של".len(), "של你ום"),
+    ] {
+        let id = ElementId::new();
+        let mut inp = Input::new().id(id).value(text);
+        let (taffy, bounds) = layout_input(&mut inp, Size::new(240.0, 56.0));
+        let mut focused = Some(id);
+        let mut cx = EventContext::new(bounds, &taffy, &mut focused);
+
+        assert!(inp.handle_key_event(&mut cx, &key_event(KeyCode::ArrowRight)));
+        assert!(inp.handle_key_event(&mut cx, &shifted_key_event(KeyCode::ArrowRight)));
+        assert!(!inp.state_selection().is_collapsed());
+        assert!(inp.handle_key_event(&mut cx, &key_event(key)));
+        assert_eq!(
+            inp.state_selection(),
+            TextSelection::collapsed(offset),
+            "{key:?}"
+        );
+
+        assert!(
+            inp.handle_text_input_event(&mut cx, &TextInputEvent::BeginComposition("ni".into()))
+        );
+        assert!(
+            inp.handle_text_input_event(&mut cx, &TextInputEvent::CommitComposition("你".into()))
+        );
+        assert_eq!(inp.get_value(), expected, "{key:?}");
+        assert_eq!(inp.state.composition_range, None);
+    }
+}
+
+#[test]
 fn input_mixed_bidi_navigation_and_hit_testing_preserve_caret_affinity() {
     use crate::renderer::text::{TextDirection, TextMeasureCache, TextRequest};
     use unicode_segmentation::UnicodeSegmentation;

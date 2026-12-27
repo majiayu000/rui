@@ -131,6 +131,8 @@ impl Input {
     pub fn value(mut self, value: impl Into<String>) -> Self {
         self.value_supplied = true;
         self.editor = TextEditBuffer::with_text(value.into());
+        self.pointer_selection = PointerSelectionState::default();
+        self.visual_caret = None;
         self.sync_state_from_editor();
         self
     }

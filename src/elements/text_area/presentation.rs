@@ -75,26 +75,20 @@ impl TextArea {
             Ok(caret) => caret,
             Err(err) => return Some(Err(err)),
         };
-        let visual_target = if !event.modifiers.shift && !selection.is_collapsed() {
-            match event.key {
-                KeyCode::ArrowLeft => {
-                    layout.visual_selection_caret(selection.normalized_range(), false)
-                }
-                KeyCode::ArrowRight => {
-                    layout.visual_selection_caret(selection.normalized_range(), true)
-                }
-                _ => return None,
-            }
-        } else {
-            match event.key {
-                KeyCode::ArrowLeft => layout.visual_caret_horizontal(current, false),
-                KeyCode::ArrowRight => layout.visual_caret_horizontal(current, true),
-                KeyCode::ArrowUp => layout.visual_caret_vertical(current, false),
-                KeyCode::ArrowDown => layout.visual_caret_vertical(current, true),
-                KeyCode::Home => layout.visual_line_edge_caret(selection.head(), false),
-                KeyCode::End => layout.visual_line_edge_caret(selection.head(), true),
-                _ => return None,
-            }
+        let collapse_selection = !event.modifiers.shift && !selection.is_collapsed();
+        let visual_target = match event.key {
+            KeyCode::ArrowLeft | KeyCode::ArrowRight if collapse_selection => layout
+                .visual_selection_caret(
+                    selection.normalized_range(),
+                    event.key == KeyCode::ArrowRight,
+                ),
+            KeyCode::ArrowLeft => layout.visual_caret_horizontal(current, false),
+            KeyCode::ArrowRight => layout.visual_caret_horizontal(current, true),
+            KeyCode::ArrowUp => layout.visual_caret_vertical(current, false),
+            KeyCode::ArrowDown => layout.visual_caret_vertical(current, true),
+            KeyCode::Home => layout.visual_line_edge_caret(selection.head(), false),
+            KeyCode::End => layout.visual_line_edge_caret(selection.head(), true),
+            _ => return None,
         };
         let visual_target = match visual_target {
             Ok(target) => target,
@@ -390,14 +384,149 @@ impl TextArea {
             self.state.hovered = previous.state.hovered;
             self.scroll_x = previous.scroll_x;
             self.scroll_y = previous.scroll_y;
-            self.pointer_selection
-                .reconcile_from(&previous.pointer_selection);
-            self.visual_caret = previous.visual_caret;
         }
         if same_identity && (!self.value_supplied || self.editor.text() == previous.editor.text()) {
             std::mem::swap(&mut self.editor, &mut previous.editor);
             self.sync_state_from_editor();
-            self.wheel_scrolled = !self.state.disabled && previous.wheel_scrolled;
+            // Drag anchors and visual caret positions refer to this editor's text.
+            if !self.state.disabled {
+                self.pointer_selection
+                    .reconcile_from(&previous.pointer_selection);
+                self.visual_caret = previous.visual_caret;
+                self.wheel_scrolled = previous.wheel_scrolled;
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::ElementId;
+    use crate::core::accessibility::AccessibilityTextRange;
+    use crate::core::event::Modifiers;
+    use crate::core::geometry::Size;
+    use crate::testing::mount;
+    use std::cell::Cell;
+
+    #[test]
+    fn drag_selection_survives_rebuild_only_for_the_same_document() {
+        let original = "first\nsecond";
+        let all = Some(AccessibilityTextRange::new(0, original.len()));
+        for (next, expected_selection, expected) in [
+            (Some(original), all, "x"),
+            (None, all, "x"),
+            (Some("new\nnotes"), None, "new\nnotesx"),
+        ] {
+            let id = ElementId::new();
+            let value = Cell::new(Some(original));
+            let mut session = mount(Size::new(240.0, 96.0), |_| {
+                let area = TextArea::new().id(id).accessibility_label("Notes").w(240.0);
+                match value.get() {
+                    Some(text) => area.value(text),
+                    None => area,
+                }
+            })
+            .unwrap();
+
+            assert!(session.pointer_down(Point::new(12.0, 20.0)));
+            value.set(next);
+            session.app_context_mut().request_rebuild();
+            session.frame().unwrap();
+            assert_eq!(session.focused_element(), Some(id));
+
+            let end = Point::new(220.0, 40.0);
+            session.pointer_move(end);
+            session.pointer_up(end);
+            let before = session.accessibility_tree().unwrap();
+            let selection = before.find(id).unwrap().a11y_text_selection();
+            let key = KeyEvent::new(KeyCode::X, Modifiers::none()).with_char('x');
+            assert!(session.dispatch_key_event(&key));
+            let tree = session.accessibility_tree().unwrap();
+            let edited = tree.find(id).unwrap();
+            assert_eq!(edited.a11y_value(), Some(expected), "{next:?}");
+            assert_eq!(selection, expected_selection);
+            assert_eq!(edited.a11y_text_caret(), Some(expected.len()));
+        }
+    }
+
+    #[test]
+    fn assigning_value_directly_starts_a_fresh_editor_even_for_the_same_text() {
+        let text = "first\nsecond";
+        let bounds = Bounds::from_xywh(0.0, 0.0, 240.0, 96.0);
+        let mut area = TextArea::new().value(text);
+        area.update_text_layout(&mut TextMeasureCache::new());
+        assert!(
+            area.pointer_down_from_shaped_point(Point::new(12.0, 20.0), bounds, false)
+                .unwrap()
+        );
+        let mut area = area.value(text);
+        assert!(
+            !area
+                .extend_selection_from_shaped_point(Point::new(220.0, 40.0), bounds)
+                .unwrap()
+        );
+        assert_eq!(area.selection_range(), None);
+        assert_eq!(area.cursor_position(), text.len());
+    }
+
+    fn insert_after_navigation(text: &str, keys: &[KeyEvent]) -> String {
+        let id = ElementId::new();
+        let mut session = mount(Size::new(240.0, 96.0), |_| {
+            TextArea::new()
+                .id(id)
+                .accessibility_label("Notes")
+                .value(text)
+        })
+        .unwrap();
+        session.request_focus(Some(id));
+        for key in keys {
+            assert!(session.dispatch_key_event(key));
+        }
+        let tree = session.accessibility_tree().unwrap();
+        assert_eq!(tree.find(id).unwrap().a11y_text_selection(), None);
+        let key = KeyEvent::new(KeyCode::X, Modifiers::none()).with_char('x');
+        assert!(session.dispatch_key_event(&key));
+        let tree = session.accessibility_tree().unwrap();
+        tree.find(id).unwrap().a11y_value().unwrap().to_owned()
+    }
+
+    #[test]
+    fn rtl_selection_uses_visual_line_edges_and_collapses_horizontally() {
+        use KeyCode::{ArrowLeft, ArrowRight, End, Home};
+        let after = |modifiers, target| {
+            insert_after_navigation(
+                "שלום",
+                &[
+                    KeyEvent::new(ArrowRight, Modifiers::none()),
+                    KeyEvent::new(ArrowRight, modifiers),
+                    KeyEvent::new(target, Modifiers::none()),
+                ],
+            )
+        };
+        let edges = |modifiers| [Home, End].map(|key| after(modifiers, key));
+        assert_eq!(edges(Modifiers::none()), ["שלוםx", "xשלום"]);
+        assert_eq!(after(Modifiers::shift(), ArrowLeft), "שלוxם");
+        assert_eq!(after(Modifiers::shift(), ArrowRight), "שלxום");
+        assert_eq!(edges(Modifiers::shift()), ["שלוםx", "xשלום"]);
+    }
+
+    #[test]
+    fn rtl_selection_retains_the_visual_column_when_moving_vertically() {
+        use KeyCode::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Home};
+        // Select back to the visual left edge of the middle line (logical end).
+        let moved = [ArrowUp, ArrowDown].map(|target| {
+            insert_after_navigation(
+                "abcd\nשלום\nabcd",
+                &[
+                    KeyEvent::new(Home, Modifiers::none()),
+                    KeyEvent::new(ArrowUp, Modifiers::none()),
+                    KeyEvent::new(ArrowRight, Modifiers::none()),
+                    KeyEvent::new(ArrowLeft, Modifiers::shift()),
+                    KeyEvent::new(target, Modifiers::none()),
+                ],
+            )
+        });
+        assert_eq!(moved, ["xabcd\nשלום\nabcd", "abcd\nשלום\nxabcd"]);
     }
 }
