@@ -6,7 +6,7 @@ The three renderers share two scenes. RUI and Vello also have a third case,
 ```sh
 cargo bench --bench compare_frame -- paths paths_icons
 cargo run --release --manifest-path benchmarks/egui_compare/Cargo.toml -- paths paths_icons
-cargo run --release --manifest-path benchmarks/vello_compare/Cargo.toml -- paths paths_icons
+cargo run --locked --release --manifest-path benchmarks/vello_compare/Cargo.toml -- paths paths_icons
 ```
 
 `COMPARE_PNG=<dir>` saves a reference at `<dir>/<side>_<case>.png`. It uses turn
@@ -49,15 +49,15 @@ the shapes are generated from one seed and are the same everywhere. The window i
 
 Each side uses its own idiomatic API:
 
-| | RUI | egui 0.37 | Vello 0.12.0 |
+| | RUI | egui 0.37 | Vello 0.12.1 |
 |---|---|---|---|
 | `paths` | one `canvas` painting `Primitive::Path`s every frame from vertices flattened to 0.125 px once and kept in `Arc`s (the turning fill is flattened again each frame); circles are round `Quad`s | `Painter` with `PathShape`s, curves flattened by `CubicBezierShape::flatten`; `circle_filled` | two pre-encoded scenes appended around the moving shape, which is encoded each frame |
 | `paths_icons` | 300 `svg` elements of the designs' markup, each painting one `Picture` of its paths | the same paths through `Painter`, every frame | each design encoded once into a `Scene`, `append`ed 300 times with a transform |
 | Target | Metal, offscreen | `egui_wgpu` into `Bgra8UnormSrgb` | `Renderer::render_to_texture`, `Rgba8Unorm`, area antialiasing |
 
-Instructions are the whole process's, allocations are counted by each binary's
-allocator, GPU time is `benchmarks/gpui_compare/gpu_time.rs` summed over a frame's
-command buffers. The historical runs below used the default asynchronous mode.
+Instruction counts cover the whole process. Each binary counts calls to its
+Rust allocator. The current Metal hook counts overlapping GPU intervals once and
+attributes each buffer's added busy time to the frame that submitted it.
 
 ## Correctness
 
@@ -86,8 +86,13 @@ Frame 0 of each side was saved and compared side by side and pixel by pixel.
 
 ## Results
 
-These figures describe the original two-scene comparison. They do not measure
-serial completion or the fully changing scene.
+These figures come from the original asynchronous runs with Vello 0.12.0.
+Those runs did not measure serial completion or the fully changing scene.
+The commands above now build Vello 0.12.1. The original egui
+and Vello runs grouped command buffers by completion order, before the
+[overlap correction](https://github.com/majiayu000/rui/commit/4b78d2901874d198a6cacb4583873c5ff29c6225)
+and [Vello frame tagging](https://github.com/majiayu000/rui/commit/6274594b72cfcd9cb0bebc4a550e9f438e0b044a).
+Those GPU columns cannot establish a ranking.
 
 Apple M2 Max, macOS 26.5, load average 13–44 (1 min). Three runs per side,
 interleaved; ranges are over the runs. RUI before is this document's first
@@ -118,21 +123,17 @@ loop of path tiles saves 0.11 ms and skipping their coverage entirely 0.19 ms;
 the other 0.75 ms is rasterizing and blending 55 000 overlapping translucent
 instances (5 interleaved runs each, medians 0.940, 0.830, 0.753 ms).
 
-### Where each is ahead
+### What the original measurements show
 
-- **Vello is slightly ahead on `paths` instructions** (7.81–8.52 M against
-  8.71 M) when both sides keep their still geometry; RUI allocates 27x less and
-  is level on GPU (0.93 against 0.99–1.01 ms).
-- **RUI is ahead of Vello on the icons**, by 1.1–1.5x in instructions and on GPU. An unchanged path
-  costs RUI a lookup by its vertex storage and a copy of the tiles or atlas
-  sprite it was drawn with; an icon is one `Picture` whose planned instances are
-  copied whole.
-- **Vello is ahead when geometry changes every frame.** RUI's caches key on the
-  identity of the vertices: a path built anew each frame (a new `Arc`) is
-  flattened, tiled or rasterized again, as before; Vello's cost is the same either
-  way.
-- **RUI is ahead of egui** on CPU by 6–13x and on GPU, and draws concave shapes
-  right.
+- On `paths`, Vello used 7.81–8.52 M instructions per frame and RUI used
+  8.71–8.73 M. Both retained the unchanged geometry. Vello made 571–572
+  allocations per frame and RUI made 21.
+- On `paths_icons`, RUI used 5.04–5.05 M instructions and Vello used
+  5.70–5.99 M. RUI kept each icon in a single `Picture`.
+- Encoding all 2 700 shapes again cost Vello extra work on `paths`, but
+  only one fill moved. Use `paths_deformed` to change every outline.
+- egui used 6–13 times as many instructions as RUI across these two scenes.
+  The overlap and fill differences above also matter when comparing the images.
 
 ## RUI fixes from this comparison
 
