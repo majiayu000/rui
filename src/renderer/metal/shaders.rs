@@ -450,6 +450,12 @@ float4 glyph_fragment(VertexOut in, texture2d<float> atlas, sampler samp) {
 
 // The mean of clamp(u, 0, 1) as u runs linearly from u0 to u1.
 float mean_clamped(float u0, float u1) {
+    // Fully to the right, even near-vertical edges add exactly one.
+    // Dividing two small differences can leave a fringe after a miter
+    // extends an edge by a fraction of a pixel.
+    if (min(u0, u1) >= 1.0) {
+        return 1.0;
+    }
     if (abs(u1 - u0) < 1e-4) {
         return saturate((u0 + u1) * 0.5);
     }

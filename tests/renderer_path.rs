@@ -74,6 +74,23 @@ fn stroked_corner_is_mitered() {
 }
 
 #[test]
+fn nearly_vertical_mitered_edges_cancel_to_the_left_of_the_stroke() {
+    let points = [(2., -6.), (11., 19.), (11.005, 56.), (15., 74.)];
+    let Some(pixels) = draw(&points, Some(4.0)) else {
+        return;
+    };
+    for y in 22..53 {
+        assert!(is_green(&pixels, 11, y));
+        for x in 0..9 {
+            let at = (y * WIDTH + x) * 4;
+            // The two long sides are both right of this whole pixel.
+            // No green should leak into the gray background.
+            assert_eq!(pixels[at + 1], pixels[at], "({x}, {y})");
+        }
+    }
+}
+
+#[test]
 fn an_edge_on_a_tile_boundary_crossing_no_column_is_drawn() {
     // Too large for one instance, so drawn as tiles; its left edge lies on the
     // boundary of the second column of 16 px tiles.

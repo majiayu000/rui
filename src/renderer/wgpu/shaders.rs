@@ -457,6 +457,12 @@ fn glyph_fragment(in: VertexOut) -> vec4<f32> {
 
 // The mean of clamp(u, 0, 1) as u runs linearly from u0 to u1.
 fn mean_clamped(u0: f32, u1: f32) -> f32 {
+    // Fully to the right, even near-vertical edges add exactly one.
+    // Dividing two small differences can leave a fringe after a miter
+    // extends an edge by a fraction of a pixel.
+    if (min(u0, u1) >= 1.0) {
+        return 1.0;
+    }
     if (abs(u1 - u0) < 1e-4) {
         return saturate((u0 + u1) * 0.5);
     }
