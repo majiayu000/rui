@@ -19,7 +19,7 @@ use crate::renderer::resources::{
 };
 use crate::renderer::text_face_size::face_size;
 use color::color_bitmap;
-use coverage::coverage;
+use coverage::{CoverageMask, CoverageUpload, coverage};
 use glam::Vec2;
 pub use placed::GlyphSprite;
 use placed::PlacedText;
@@ -346,7 +346,7 @@ pub struct TextGlyphCache {
     glyphs: FastMap<GlyphKey, Option<AtlasGlyph>>,
     max_glyphs: usize,
     atlas: GlyphAtlas,
-    uploads: Vec<GlyphUpload>,
+    uploads: Vec<CoverageUpload>,
     /// Color glyphs, such as emoji, from bitmap fonts.
     color_atlas: GlyphAtlas,
     color_uploads: Vec<GlyphUpload>,
@@ -472,7 +472,7 @@ impl TextGlyphCache {
     }
 
     pub fn take_uploads(&mut self) -> Vec<GlyphUpload> {
-        std::mem::take(&mut self.uploads)
+        self.coverage_uploads().collect()
     }
 
     pub fn has_uploads(&self) -> bool {
@@ -666,29 +666,16 @@ impl TextGlyphCache {
             top,
             color,
         };
-        let upload = GlyphUpload { slot, pixels };
         if color {
-            self.color_uploads.push(upload);
+            self.color_uploads.push(GlyphUpload { slot, pixels });
         } else {
-            self.uploads.push(upload);
+            self.uploads.push(CoverageUpload {
+                slot,
+                mask: CoverageMask::Pixels(pixels),
+            });
         }
         self.glyphs.insert(key, Some(entry));
         Ok(Some(entry))
-    }
-
-    /// Places a coverage bitmap that is not a glyph, such as a rasterized path,
-    /// in the atlas and queues its upload. Returns its slot and the page's
-    /// generation: [`Self::use_sprite`] says whether it still holds the bitmap.
-    pub(crate) fn place_sprite(
-        &mut self,
-        width: u32,
-        height: u32,
-        pixels: Vec<u8>,
-    ) -> Result<(AtlasSlot, u64), RendererResourceError> {
-        let slot = self.place(false, width, height)?;
-        self.uploads.push(GlyphUpload { slot, pixels });
-        let generation = self.atlas.page_generation(slot.page).unwrap_or_default();
-        Ok((slot, generation))
     }
 
     /// Room for a bitmap drawn this frame, in the color atlas if `color`: in a
@@ -750,12 +737,11 @@ impl TextGlyphCache {
         });
         self.evicted_glyphs += before - self.glyphs.len();
         self.glyph_generation += 1;
-        let uploads = if color {
-            &mut self.color_uploads
+        if color {
+            self.color_uploads.retain(|upload| upload.slot.page != page);
         } else {
-            &mut self.uploads
-        };
-        uploads.retain(|upload| upload.slot.page != page);
+            self.uploads.retain(|upload| upload.slot.page != page);
+        }
         true
     }
 

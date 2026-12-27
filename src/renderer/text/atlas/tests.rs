@@ -171,7 +171,50 @@ fn small_cache(pages: usize) -> TextGlyphCache {
 }
 
 fn sprite(cache: &mut TextGlyphCache) -> Result<(AtlasSlot, u64), RendererResourceError> {
-    cache.place_sprite(15, 15, vec![255; 15 * 15])
+    cache.place_sprite(15, 15, CoverageMask::Pixels(vec![255; 15 * 15]))
+}
+
+#[test]
+fn coverage_masks_are_built_as_the_backend_takes_each_upload() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut cache = small_cache(1);
+    cache.begin_frame();
+    let rendered = Arc::new(AtomicUsize::new(0));
+    let slots = [11, 22].map(|value| {
+        let rendered = Arc::clone(&rendered);
+        let mask = CoverageMask::Deferred(Box::new(move || {
+            rendered.fetch_add(1, Ordering::Relaxed);
+            vec![value; 15 * 15]
+        }));
+        cache.place_sprite(15, 15, mask).unwrap().0
+    });
+    let mut uploads = cache.coverage_uploads();
+    assert!(!cache.has_uploads());
+    assert_eq!(rendered.load(Ordering::Relaxed), 0);
+    for (index, slot) in slots.into_iter().enumerate() {
+        let upload = uploads.next().unwrap();
+        assert_eq!(rendered.load(Ordering::Relaxed), index + 1);
+        assert_eq!(upload.slot, slot);
+        assert_eq!(upload.pixels, vec![[11, 22][index]; 15 * 15]);
+    }
+    assert!(uploads.next().is_none());
+}
+
+#[test]
+fn evicting_a_page_discards_its_pending_masks_without_rasterizing() {
+    let mut cache = small_cache(1);
+    cache.begin_frame();
+    for _ in 0..4 {
+        let mask = CoverageMask::Deferred(Box::new(|| panic!("stale mask")));
+        cache.place_sprite(15, 15, mask).expect("room");
+    }
+    cache.begin_frame();
+    cache.set_completed_frame(cache.frame() - 1);
+    let (slot, _) = sprite(&mut cache).expect("reuse the page");
+    let uploads = cache.take_uploads();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].slot, slot);
+    assert_eq!(uploads[0].pixels, vec![255; 15 * 15]);
 }
 
 #[test]
