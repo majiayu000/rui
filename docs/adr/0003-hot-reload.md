@@ -6,7 +6,7 @@ Status: accepted. Date: 2026-11-26, verified 2026-12-02 on `main` at a27373b.
 
 Editing a rui view today means `cargo run` again: relink, reopen the window,
 and lose every bit of state (the count, scroll offsets, text typed so far).
-egui, Dioxus (`dx serve --hotpatch`) and Slint (live preview) give much faster
+egui, Dioxus (`dx serve --hot-patch`) and Slint (live preview) give much faster
 iteration, and `docs/ahead-of-gpui-roadmap.md` lists hot reload as "Not
 scheduled". The goal here: edit `render`, see the change in the running window,
 and keep the view's state.
@@ -19,7 +19,7 @@ is a way to get new code for `render` into the running process.
 
 ## Options
 
-### A. subsecond hot patching (what Dioxus `dx serve --hotpatch` does)
+### A. subsecond hot patching (what Dioxus `dx serve --hot-patch` does)
 
 The `dx` CLI watches the sources, recompiles only the binary ("tip") crate,
 links the changed functions against the running process's symbols and sends a

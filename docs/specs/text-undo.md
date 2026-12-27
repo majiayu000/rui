@@ -80,7 +80,7 @@ Local verification (2026-11-07):
 - `CARGO_TARGET_DIR=/tmp/rui-text-undo-target cargo test --test text_undo --test text_editing --test text_area --test action_keymap`: 71 passed. Assertions observe restored text and directed selections, controlled parent reset, keyboard paste/cut, focus isolation and rebuilt identity.
 - `cargo test --lib history::tests`: retained entries and owned text bytes checked directly; 1 passed.
 - `cargo test --lib input::`: existing Input and macOS text-input adapter regressions; 146 passed. These are unit tests, not physical IME acceptance.
-- Logs: `/Users/lifcc/Documents/reports/rui/2026-11-07/feature-implementation/undo-acceptance.log`, `undo-history.log`, `undo-input-native-unit.log`.
+- Logs: `undo-acceptance.log`, `undo-history.log`, `undo-input-native-unit.log`.
 
 ## Snapshot storage optimization (#293)
 

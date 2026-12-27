@@ -90,7 +90,7 @@ harness used wgpu 30.0.1. Each cell is the median of five single-frame runs
 with 60 samples per process. Each case ran in a fresh process, alternating
 which renderer ran first between rounds. Captures were taken separately.
 The one-minute system load was 27 at the start and 24 at the end.
-[Per-process results](https://github.com/majiayu000/rui/blob/9e0b7d90e3f005c71eeee8d340a765a1d74e85a0/benchmarks/egui_compare/lists-2026-12-26.csv)
+[Per-process results](https://github.com/majiayu000/rui/blob/75a27ea48bf67e904675af6de71bb0d64c23d226/benchmarks/egui_compare/lists-2026-12-26.csv)
 are in execution order.
 
 | Case | Renderer | CPU instructions (M) | Allocations | CPU submission p95 (ms) | GPU p50 (ms) | Completion p95 (ms) |

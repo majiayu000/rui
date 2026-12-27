@@ -7,8 +7,9 @@ below use Mesa's software Vulkan driver (lavapipe).
 RUI_COMPARE_BACKEND=wgpu cargo bench --locked --bench compare_frame --no-default-features --features wgpu -- list_full paths_deformed quad_grid_cached
 ```
 
-`--no-default-features` is needed on Linux: the default `metal` feature pulls in
-`objc2`, which refuses to compile off Apple platforms.
+The command disables the default features to keep the benchmark configuration
+consistent with earlier runs. Linux builds can keep them enabled. The Apple
+framework dependencies apply only on macOS.
 
 The bench prints its selected backend and device to stderr. Keep that line
 with your results and use `vulkaninfo --summary` to identify the device and

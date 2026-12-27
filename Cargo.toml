@@ -1,6 +1,6 @@
 [package]
 name = "ruikit"
-version = "0.3.0-rc.1"
+version = "0.3.0-rc.2"
 edition = "2024"
 rust-version = "1.88"
 description = "A Rust UI framework for native macOS apps with Metal rendering and declarative components"
@@ -42,7 +42,7 @@ winit = [
 ]
 # The `markdown` element, parsed by pulldown-cmark.
 markdown = ["dep:pulldown-cmark"]
-# Hot patching of `View::render` under `dx serve --hotpatch` (ADR 0003). Off by
+# Hot patching of `View::render` under `dx serve --hot-patch` (ADR 0003). Off by
 # default; without the dx devserver running it changes nothing at run time.
 hot-reload = ["dep:subsecond", "dep:dioxus-cli-config", "dep:tungstenite", "dep:serde", "dep:serde_json"]
 
