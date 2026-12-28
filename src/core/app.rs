@@ -73,8 +73,9 @@ pub struct AppContext {
     placements: HashMap<EntityId, Weak<ViewPlacement>>,
     /// Views whose last placement was dropped, released unless placed again.
     unplaced_views: NotifiedViews,
-    /// Entities read by the renders in progress, innermost last.
-    reads: RefCell<Vec<Vec<EntityId>>>,
+    /// Each nested render drains only its suffix, leaving the caller's reads in place.
+    reads: RefCell<Vec<EntityId>>,
+    recording: bool,
     /// The child views that read each entity in their last render, or are it.
     observers: HashMap<EntityId, HashSet<EntityId>>,
     /// What each child view read in its last render.
@@ -247,6 +248,7 @@ impl AppContext {
             placements: HashMap::new(),
             unplaced_views: NotifiedViews::default(),
             reads: RefCell::default(),
+            recording: false,
             observers: HashMap::new(),
             view_reads: HashMap::new(),
             row_views: rows::RowViews::default(),
@@ -297,8 +299,8 @@ impl AppContext {
     }
 
     fn record_read(&self, id: EntityId) {
-        if let Some(reads) = self.reads.borrow_mut().last_mut() {
-            reads.push(id);
+        if self.recording {
+            self.reads.borrow_mut().push(id);
         }
     }
 
@@ -306,11 +308,17 @@ impl AppContext {
     pub(crate) fn recording_reads<R>(
         &mut self,
         render: impl FnOnce(&mut Self) -> R,
-    ) -> (R, Vec<EntityId>) {
-        self.reads.borrow_mut().push(Vec::new());
+    ) -> (R, std::vec::Drain<'_, EntityId>) {
+        let (result, start) = self.track_reads(render);
+        (result, self.reads.get_mut().drain(start..))
+    }
+
+    fn track_reads<R>(&mut self, render: impl FnOnce(&mut Self) -> R) -> (R, usize) {
+        let start = self.reads.get_mut().len();
+        let nested = std::mem::replace(&mut self.recording, true);
         let result = render(self);
-        let reads = self.reads.borrow_mut().pop().unwrap_or_default();
-        (result, reads)
+        self.recording = nested;
+        (result, start)
     }
 
     /// Keep `view` to be placed in trees with [`crate::elements::view`]. It
@@ -341,21 +349,30 @@ impl AppContext {
         id: EntityId,
     ) -> Option<crate::elements::AnyElement> {
         let mut view = self.child_views.remove(&id)?;
-        let (element, reads) = self.recording_reads(|app| view.render_any(app));
+        let (element, start) = self.track_reads(|app| view.render_any(app));
         if !self.restore_child_view(id, view) {
+            self.reads.get_mut().truncate(start);
             return Some(element);
         }
-        for old in self.view_reads.remove(&id).unwrap_or_default() {
+        // The previous dependencies must remain visible until the callback returns.
+        let reads = self.view_reads.entry(id).or_default();
+        for &old in reads.iter() {
             if old != id
                 && let Some(views) = self.observers.get_mut(&old)
             {
                 views.remove(&id);
             }
         }
-        for read in &reads {
+        // Reuse steady rows without pinning each view's largest dependency list.
+        let current = self.reads.get_mut().drain(start..);
+        if reads.len() == current.len() {
+            reads.copy_from_slice(current.as_slice());
+        } else {
+            *reads = current.collect();
+        }
+        for read in reads.iter() {
             self.observers.entry(*read).or_default().insert(id);
         }
-        self.view_reads.insert(id, reads);
         Some(element)
     }
 

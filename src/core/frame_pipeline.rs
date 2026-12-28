@@ -147,7 +147,7 @@ impl FramePipeline {
         F: FnMut(&mut AppContext) -> E,
     {
         let (root, reads) = context.recording_reads(|context| build_root(context));
-        context.frame.root_reads = reads.into_iter().collect();
+        context.frame.root_reads = reads.collect();
         context.flush_effects();
         root
     }
