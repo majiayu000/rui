@@ -352,6 +352,30 @@ fn native_increment_steps_range_controls_and_scrolls_scroll_areas() {
 }
 
 #[test]
+fn range_setters_accept_native_numbers_without_turning_them_into_typed_text() {
+    let number = NSNumber::new_f64(37.125);
+    let text = NSString::from_str("037.125");
+    for role in [AccessibilityRole::Slider, AccessibilityRole::Splitter] {
+        let role = Some(native_role(role));
+        assert_eq!(
+            native_set_value(Some(&number), role).as_deref(),
+            Some("37.125")
+        );
+        assert_eq!(
+            native_set_value(Some(&text), role).as_deref(),
+            Some("037.125")
+        );
+        assert_eq!(native_set_value(None, role), None);
+    }
+    let input = Some(native_role(AccessibilityRole::TextInput));
+    assert_eq!(native_set_value(Some(&number), input), None);
+    assert_eq!(
+        native_set_value(Some(&text), input).as_deref(),
+        Some("037.125")
+    );
+}
+
+#[test]
 fn range_controls_and_switches_publish_native_roles() {
     let slider =
         AccessibilityNode::label_required(ElementId::new(), AccessibilityRole::Slider, "Volume")
