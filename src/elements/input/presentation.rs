@@ -50,7 +50,11 @@ impl Input {
         self.sync_editor_from_public_state_if_needed()?;
         self.visual_caret = None;
         let outcome = self.editor.apply_text_input_command(command)?;
-        self.sync_state_from_editor();
+        if outcome.changed {
+            self.sync_state_from_editor();
+        } else {
+            self.sync_selection_and_mark();
+        }
         self.emit_change_if_needed(outcome.changed);
         Ok(outcome)
     }
@@ -62,7 +66,7 @@ impl Input {
         self.sync_editor_from_public_state_if_needed()?;
         self.visual_caret = None;
         self.editor.set_selection(selection)?;
-        self.sync_state_from_editor();
+        self.sync_selection_and_mark();
         Ok(TextEditOutcome::default())
     }
 
@@ -133,7 +137,7 @@ impl Input {
             };
             self.editor.set_selection(selection)?;
             self.visual_caret = Some(visual_target);
-            self.sync_state_from_editor();
+            self.sync_selection_and_mark();
             Ok(TextEditOutcome::default())
         })())
     }
@@ -170,7 +174,7 @@ impl Input {
         );
         self.editor.set_selection(selection)?;
         self.visual_caret = (!multi_click && !shift).then_some(visual_target);
-        self.sync_state_from_editor();
+        self.sync_selection_and_mark();
         self.ensure_caret_visible(bounds);
         Ok(true)
     }
@@ -200,7 +204,7 @@ impl Input {
         }
         self.editor.set_selection(selection)?;
         self.visual_caret = Some(visual_target);
-        self.sync_state_from_editor();
+        self.sync_selection_and_mark();
         self.ensure_caret_visible(bounds);
         Ok(true)
     }
@@ -627,7 +631,7 @@ impl Input {
                 });
             return match result {
                 Ok(()) => {
-                    self.sync_state_from_editor();
+                    self.sync_selection_and_mark();
                     cx.request_redraw();
                     ActionOutcome::handled("input")
                 }

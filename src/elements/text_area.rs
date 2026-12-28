@@ -441,8 +441,12 @@ impl TextArea {
     }
 
     fn sync_state_from_editor(&mut self) {
-        self.wheel_scrolled = false;
         self.state.value = self.editor.text().to_string();
+        self.sync_selection_and_mark();
+    }
+
+    fn sync_selection_and_mark(&mut self) {
+        self.wheel_scrolled = false;
         self.state.cursor_position = self.editor.selection().head();
         let range = self.editor.selection().normalized_range();
         if range.is_empty() {

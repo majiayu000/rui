@@ -354,7 +354,7 @@ impl Element for TextArea {
                 });
             return match result {
                 Ok(()) => {
-                    self.sync_state_from_editor();
+                    self.sync_selection_and_mark();
                     cx.request_redraw();
                     ActionOutcome::handled("text_area")
                 }
