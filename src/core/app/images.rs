@@ -97,9 +97,9 @@ struct AssetEntry {
     marker: EntityId,
     load: Load,
     last_used: u64,
-    /// Built since it loaded. Until then its builder has not seen it, and
-    /// evicting it would load it again when that builder runs.
-    built: bool,
+    /// A caller outside a tracked render may still need the result. When the
+    /// decode lands, protect any root or child still waiting for it too.
+    awaiting_build: bool,
     /// Keeps the bytes, and so the address that keys them, alive.
     _asset: ImageAsset,
 }
@@ -134,7 +134,11 @@ impl AppContext {
         let tick = self.images.tick;
         if let Some(entry) = self.images.entries.get_mut(&key) {
             entry.last_used = tick;
-            entry.built = true;
+            if matches!(entry.load, Load::Loading) {
+                entry.awaiting_build |= !self.recording;
+            } else {
+                entry.awaiting_build = false;
+            }
             let (marker, load) = (entry.marker, entry.load.clone());
             self.record_read(marker);
             return match load {
@@ -153,14 +157,14 @@ impl AppContext {
                 marker,
                 load: Load::Loading,
                 last_used: tick,
-                built: false,
+                awaiting_build: !self.recording,
                 _asset: asset,
             },
         );
         let decoded = self.background_spawn(async move { decode.decode() });
         self.spawn(move |cx| async move {
             let decoded = decoded.await;
-            cx.update(|cx| cx.finish_image(&key, decoded));
+            cx.update(|cx| cx.finish_image(&key, marker, decoded));
         })
         .detach();
         Image::loading()
@@ -185,31 +189,46 @@ impl AppContext {
             .sum()
     }
 
-    fn finish_image(&mut self, key: &AssetKey, decoded: Result<DecodedImage, String>) {
+    fn finish_image(
+        &mut self,
+        key: &AssetKey,
+        marker: EntityId,
+        decoded: Result<DecodedImage, String>,
+    ) {
+        // Closing a window drops its placements before the next frame
+        // removes the corresponding views from the observer list.
+        let mut watched = self.observers.get(&marker).is_some_and(|views| {
+            views
+                .iter()
+                .filter_map(|view| self.placements.get(view))
+                .any(|placement| placement.strong_count() > 0)
+        });
+        self.for_each_window_frame(|frame| watched |= frame.root_reads.contains(&marker));
         let Some(entry) = self.images.entries.get_mut(key) else {
             return;
         };
-        entry.built = false;
+        entry.awaiting_build |= watched;
         entry.load = match decoded {
             Ok(image) => Load::Ready(Arc::new(image)),
             Err(error) => Load::Failed(error.into()),
         };
-        let marker = entry.marker;
         self.evict_images();
+        // The next frame also releases views that lost their last placement.
         self.notify(marker);
     }
 
     fn evict_images(&mut self) {
         let mut bytes = self.image_bytes();
         while bytes > self.images.budget {
-            // Only what was built and nothing holds now: no element or scene
-            // shows it.
+            // Keep first builds and images still held by an element or scene.
             let victim = self
                 .images
                 .entries
                 .iter()
                 .filter_map(|(key, entry)| match &entry.load {
-                    Load::Ready(image) if entry.built && Arc::strong_count(image) == 1 => {
+                    Load::Ready(image)
+                        if !entry.awaiting_build && Arc::strong_count(image) == 1 =>
+                    {
                         Some((entry.last_used, key.clone(), image.pixels().len()))
                     }
                     _ => None,
