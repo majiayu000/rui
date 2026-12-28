@@ -225,8 +225,8 @@ impl Element for DatePicker {
         ActionOutcome::handled("advanced_ui.date_picker")
     }
 
-    fn contains_id(&self, id: ElementId) -> bool {
-        let calendar = self.active.is_some() && id == grid_id(self.id.get());
-        id == self.id.get() || calendar || self.day_of(id).is_some()
+    fn any_virtual_id(&self, matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        self.active.is_some()
+            && (matches(grid_id(self.id.get())) || self.find_day(matches).is_some())
     }
 }

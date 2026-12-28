@@ -427,6 +427,10 @@ impl Element for Text {
         self.accessible.as_mut()
     }
 
+    fn any_virtual_id(&self, matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        self.id.is_none() && self.accessible.is_some_and(|id| matches(id.get()))
+    }
+
     fn style(&self) -> &Style {
         &self.style
     }
