@@ -108,6 +108,55 @@ fn modal_wheel_does_not_scroll_a_later_sibling_or_the_enclosing_view() {
 }
 
 #[test]
+fn freezing_scroll_view_during_drag_does_not_resume_on_hover() {
+    for (read_only, start, drag, expected) in [
+        (false, (96.0, 5.0), (96.0, 28.0), (0.0, 100.0)),
+        (true, (5.0, 96.0), (28.0, 96.0), (100.0, 0.0)),
+    ] {
+        let frozen = Cell::new(false);
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let size = Size::new(100.0, 100.0);
+        let mut session = crate::testing::mount(size, |_| {
+            let changes = Rc::clone(&changes);
+            scroll_view()
+                .id("scroll")
+                .both()
+                .size(size)
+                .disabled(frozen.get() && !read_only)
+                .read_only(frozen.get() && read_only)
+                .child(crate::elements::div().min_w(400.0).h(400.0))
+                .on_scroll(move |x, y| changes.borrow_mut().push((x, y)))
+        })
+        .expect("mount");
+
+        // An ordinary rebuild keeps the active thumb and its grab point.
+        assert!(session.pointer_down(start.into()));
+        session.app_context_mut().request_rebuild();
+        session.frame().expect("rebuild while dragging");
+        session.pointer_move(drag.into());
+        assert_eq!(changes.take(), [expected]);
+
+        frozen.set(true);
+        session.app_context_mut().request_rebuild();
+        session.frame().expect("freeze during drag");
+        session.pointer_up(drag.into());
+
+        frozen.set(false);
+        session.app_context_mut().request_rebuild();
+        session.frame().expect("resume scrolling");
+        session.pointer_move(Point::new(51.0, 51.0));
+        let after = changes.take();
+        assert!(
+            after.is_empty(),
+            "hover after release, read_only={read_only}: {after:?}"
+        );
+        let tree = session.accessibility_tree().expect("scroll position");
+        let position = tree.roots()[0].a11y_scroll_position().expect("measured");
+        assert_eq!((position.offset_x(), position.offset_y()), expected);
+    }
+}
+
+#[test]
 fn scroll_view_disabled_or_read_only_does_not_dispatch_scroll_callback() {
     for mut scrollable in [
         scroll_view()

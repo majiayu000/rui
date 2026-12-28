@@ -25,6 +25,14 @@ use taffy::prelude::*;
 const ESTIMATE: f32 = 40.0;
 const OVERSCAN: f32 = 80.0;
 
+#[derive(Clone, Copy)]
+enum ScrollTarget {
+    Item(ElementId),
+    Offset(f32),
+    // Wheel movement is relative to the reading anchor, even across a prepend.
+    Delta(f32),
+}
+
 #[derive(Default)]
 struct State {
     ids: Vec<ElementId>,
@@ -34,8 +42,7 @@ struct State {
     width: f32,
     offset: f32,
     total: f32,
-    pending_item: Option<ElementId>,
-    pending_offset: Option<f32>,
+    pending: Option<ScrollTarget>,
 }
 
 /// Persistent reading position. Keep one handle per list across view renders.
@@ -66,16 +73,12 @@ impl VariableListHandle {
     }
     /// Place this item at the top without building intervening rows.
     pub fn scroll_to_item(&self, id: ElementId) {
-        let mut s = self.0.borrow_mut();
-        s.pending_item = Some(id);
-        s.pending_offset = None;
+        self.0.borrow_mut().pending = Some(ScrollTarget::Item(id));
     }
     /// Scroll to an estimated pixel position. Prefer item IDs for distant jumps.
     pub fn scroll_to(&self, offset: f32) {
         assert!(offset.is_finite(), "VariableList offset must be finite");
-        let mut s = self.0.borrow_mut();
-        s.pending_offset = Some(offset.max(0.0));
-        s.pending_item = None;
+        self.0.borrow_mut().pending = Some(ScrollTarget::Offset(offset.max(0.0)));
     }
 }
 
@@ -267,64 +270,82 @@ impl Element for VariableList {
             .focused
             .and_then(|owner| self.rows.iter().position(|row| row.contains_id(owner)))
             .map(|i| self.row_ids[i]);
-        let pixel_scroll = self.handle.0.borrow().pending_offset.is_some();
-        let (mut anchor_index, mut within) = {
+        let (mut anchor_index, mut within, local_delta, pixel_scroll) = {
             let mut s = self.handle.0.borrow_mut();
-            let positions: HashMap<_, _> = self
-                .ids
-                .iter()
-                .enumerate()
-                .map(|(i, id)| (*id, i))
-                .collect();
-            if let Some((id, _)) = s.anchor
-                && !positions.contains_key(&id)
-            {
-                let old = s.ids.iter().position(|v| *v == id).unwrap_or(0);
-                let replacement = s.ids[old..]
-                    .iter()
-                    .chain(s.ids[..old].iter().rev())
-                    .find(|id| positions.contains_key(id))
-                    .copied();
-                s.anchor = replacement.map(|id| (id, 0.0));
+            // Input can trigger a second layout in the same frame. Only edits
+            // to the ID sequence need membership checks and a new order snapshot.
+            if s.ids != self.ids {
+                let live: HashSet<_> = self.ids.iter().copied().collect();
+                if let Some((id, _)) = s.anchor
+                    && !live.contains(&id)
+                {
+                    let old = s.ids.iter().position(|v| *v == id).unwrap_or(0);
+                    let replacement = s.ids[old..]
+                        .iter()
+                        .chain(s.ids[..old].iter().rev())
+                        .find(|id| live.contains(id))
+                        .copied();
+                    s.anchor = replacement.map(|id| (id, 0.0));
+                }
+                s.heights.retain(|id, _| live.contains(id));
+                s.invalid.retain(|id| live.contains(id));
+                s.ids.clone_from(&self.ids);
             }
             if s.width != self.width {
                 s.heights.clear();
                 s.width = self.width;
             }
-            s.heights.retain(|id, _| positions.contains_key(id));
-            s.invalid.retain(|id| positions.contains_key(id));
-            s.ids = self.ids.clone();
-            if let Some(id) = s.pending_item.take()
-                && positions.contains_key(&id)
-            {
-                s.anchor = Some((id, 0.0));
+            let index_of = |id| self.ids.iter().position(|item| *item == id);
+            let anchor = s
+                .anchor
+                .and_then(|(id, offset)| index_of(id).map(|i| (i, offset)));
+            let (mut index, mut within) = anchor.unwrap_or_default();
+            let target = s.pending.take();
+            let pixel_scroll = matches!(
+                target,
+                Some(ScrollTarget::Offset(_) | ScrollTarget::Delta(_))
+            );
+            let height = |id: &ElementId| s.heights.get(id).copied().unwrap_or(ESTIMATE);
+            let mut local_delta = None;
+            match target {
+                Some(ScrollTarget::Item(id)) => {
+                    if let Some(i) = index_of(id) {
+                        (index, within) = (i, 0.0);
+                    }
+                }
+                Some(ScrollTarget::Offset(px)) => {
+                    let total: f32 = self.ids.iter().map(height).sum();
+                    (index, within) = (0, px.min((total - self.height).max(0.0)));
+                }
+                // Disjoint viewport neighborhoods can skip the intervening
+                // rows using the same estimates as a programmatic pixel jump.
+                Some(ScrollTarget::Delta(delta)) if anchor.is_some() => {
+                    if delta.abs() > self.height + 2.0 * OVERSCAN {
+                        within += delta;
+                    } else {
+                        local_delta = Some(delta);
+                    }
+                }
+                _ => {}
             }
-            if let Some(offset) = s.pending_offset.take() {
-                let total: f32 = self
-                    .ids
-                    .iter()
-                    .map(|id| s.heights.get(id).copied().unwrap_or(ESTIMATE))
-                    .sum();
-                let mut remaining = offset.min((total - self.height).max(0.0));
-                for id in &self.ids {
-                    let h = s.heights.get(id).copied().unwrap_or(ESTIMATE);
-                    s.anchor = Some((*id, remaining));
-                    if remaining < h {
+            if pixel_scroll && local_delta.is_none() {
+                while within < 0.0 && index > 0 {
+                    index -= 1;
+                    within += height(&self.ids[index]);
+                }
+                within = within.max(0.0);
+                while index + 1 < self.ids.len() {
+                    let h = height(&self.ids[index]);
+                    if within < h {
                         break;
                     }
-                    remaining -= h;
+                    within -= h;
+                    index += 1;
                 }
             }
-            if self.ids.is_empty() {
-                s.anchor = None;
-            }
-            if s.anchor.is_none() {
-                s.anchor = self.ids.first().map(|id| (*id, 0.0));
-            }
-            s.anchor
-                .map(|(id, offset)| (positions[&id], offset))
-                .unwrap_or((0, 0.0))
+            (index, within, local_delta, pixel_scroll)
         };
+        let relative = local_delta.is_some();
         let mut kept: HashMap<_, _> = std::mem::take(&mut self.row_ids)
             .into_iter()
             .zip(std::mem::take(&mut self.rows))
@@ -333,9 +354,27 @@ impl Element for VariableList {
         let mut built = Vec::new();
         if !self.ids.is_empty() {
             let (row, node, h) = self.build_measure(cx, anchor_index, &mut kept);
-            within = within.min((h - 0.001).max(0.0));
-            let mut bottom = h - within;
-            built.push((anchor_index, row, node, -within, h));
+            // A resize or invalidation can shrink the old anchor. Clamp the
+            // original reading position before applying a local wheel delta.
+            within = within.min((h - 0.001).max(0.0)) + local_delta.unwrap_or_default();
+            let mut top = -within;
+            let mut bottom = top + h;
+            built.push((anchor_index, row, node, top, h));
+            let mut first = anchor_index;
+            while top > 0.0 && first > 0 {
+                first -= 1;
+                let (row, node, h) = self.build_measure(cx, first, &mut kept);
+                top -= h;
+                built.push((first, row, node, top, h));
+            }
+            if top > 0.0 {
+                // At the start of the list, clamp before filling the viewport below.
+                for row in &mut built {
+                    row.3 -= top;
+                }
+                bottom -= top;
+                top = 0.0;
+            }
             for i in anchor_index + 1..self.ids.len() {
                 if bottom >= self.height + OVERSCAN {
                     break;
@@ -344,13 +383,12 @@ impl Element for VariableList {
                 built.push((i, row, node, bottom, h));
                 bottom += h;
             }
-            let mut top = -within;
             let end_gap = if pixel_scroll {
                 (self.height - bottom).max(0.0)
             } else {
                 0.0
             };
-            for i in (0..anchor_index).rev() {
+            for i in (0..first).rev() {
                 if top <= -OVERSCAN - end_gap {
                     break;
                 }
@@ -363,10 +401,18 @@ impl Element for VariableList {
                 for row in &mut built {
                     row.3 += shift;
                 }
-                if let Some(row) = built.iter().find(|row| row.3 <= 0.0 && row.3 + row.4 > 0.0) {
-                    anchor_index = row.0;
-                    within = -row.3;
-                }
+            }
+            if (relative || end_gap > 0.0)
+                && let Some(row) = built.iter().find(|row| row.3 <= 0.0 && row.3 + row.4 > 0.0)
+            {
+                anchor_index = row.0;
+                within = -row.3;
+            }
+            if relative {
+                built.retain(|row| {
+                    row.3 < self.height + OVERSCAN && row.3 + row.4 > -OVERSCAN
+                        || focused_item == Some(self.ids[row.0])
+                });
             }
         }
         if let Some(id) = focused_item
@@ -382,7 +428,9 @@ impl Element for VariableList {
         for (index, row, node, y, height) in built {
             let mut style = cx.taffy.style(node).unwrap().clone();
             style.position = taffy::Position::Absolute;
-            style.inset.top = LengthPercentageAuto::Length(y);
+            // Keep the fractional origin in row_bounds. If Taffy rounds both
+            // edges across zero, a row starting at -0.5 can gain a pixel.
+            style.inset.top = LengthPercentageAuto::Length(y.round());
             style.inset.left = LengthPercentageAuto::Length(0.0);
             style.size.height = Dimension::Length(height);
             cx.taffy.set_style(node, style).unwrap();
@@ -394,16 +442,13 @@ impl Element for VariableList {
         {
             let mut s = self.handle.0.borrow_mut();
             s.anchor = self.ids.get(anchor_index).map(|id| (*id, within));
-            s.offset = self.ids[..anchor_index]
-                .iter()
-                .map(|id| s.heights.get(id).copied().unwrap_or(ESTIMATE))
-                .sum::<f32>()
-                + within;
-            s.total = self
+            let mut heights = self
                 .ids
                 .iter()
-                .map(|id| s.heights.get(id).copied().unwrap_or(ESTIMATE))
-                .sum();
+                .map(|id| s.heights.get(id).copied().unwrap_or(ESTIMATE));
+            let prefix = heights.by_ref().take(anchor_index).sum::<f32>();
+            s.total = heights.fold(prefix, |sum, h| sum + h);
+            s.offset = prefix + within;
         }
         let mut style = style_to_taffy(&self.style);
         style.flex_shrink = 0.0;
@@ -469,17 +514,40 @@ impl Element for VariableList {
         {
             return false;
         }
-        let max = (self.handle.estimated_total_height() - bounds.height()).max(0.0);
-        let offset = {
-            let state = self.handle.0.borrow();
-            state.pending_offset.unwrap_or(state.offset)
-        };
-        let next = (offset + event.delta_y).clamp(0.0, max);
-        if next == offset {
+        let mut state = self.handle.0.borrow_mut();
+        if self.ids.is_empty() {
             return false;
         }
-        self.handle.scroll_to(next);
-        cx.request_redraw();
+        // Estimates can be shorter than the actual scroll distance. Clamp a
+        // wheel delta only to measured edges, excluding the parked editor.
+        let (current, min, max) = if let Some(ScrollTarget::Offset(px)) = state.pending {
+            (px, 0.0, (state.total - bounds.height()).max(0.0))
+        } else {
+            let current = match state.pending {
+                Some(ScrollTarget::Delta(delta)) => delta,
+                _ => 0.0,
+            };
+            let edge = |id| {
+                let i = self.row_ids.iter().position(|row| *row == id)?;
+                let (y, h) = self.geometry[i];
+                (y + h > -OVERSCAN).then_some((y, h))
+            };
+            let min = edge(self.ids[0]).map_or(f32::MIN, |(y, _)| y);
+            let max = edge(self.ids[self.ids.len() - 1])
+                .map_or(f32::MAX, |(y, h)| (y + h - bounds.height()).max(0.0));
+            (current, min, max)
+        };
+        let next = (current + event.delta_y).clamp(min, max);
+        if next == current {
+            return false;
+        }
+        state.pending = Some(if matches!(state.pending, Some(ScrollTarget::Offset(_))) {
+            ScrollTarget::Offset(next)
+        } else {
+            ScrollTarget::Delta(next)
+        });
+        // Events arrive after layout. Paint needs the new row bounds in this frame.
+        cx.request_layout();
         true
     }
 
@@ -552,3 +620,6 @@ impl Element for VariableList {
         &self.rows
     }
 }
+
+#[cfg(test)]
+mod tests;

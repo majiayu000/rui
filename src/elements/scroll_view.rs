@@ -225,10 +225,13 @@ impl ScrollView {
             self.state.offset_y = previous.state.offset_y;
             self.state.content_size = previous.state.content_size;
             self.state.viewport_size = previous.state.viewport_size;
-            self.state.scrollbar_hovered = previous.state.scrollbar_hovered;
-            self.state.scrollbar_dragging = previous.state.scrollbar_dragging;
-            self.state.drag_axis = previous.state.drag_axis;
-            self.state.drag_grab = previous.state.drag_grab;
+            // Frozen scrollbars ignore pointer releases, so end the drag on freeze.
+            if self.can_scroll() {
+                self.state.scrollbar_hovered = previous.state.scrollbar_hovered;
+                self.state.scrollbar_dragging = previous.state.scrollbar_dragging;
+                self.state.drag_axis = previous.state.drag_axis;
+                self.state.drag_grab = previous.state.drag_grab;
+            }
         }
     }
 
@@ -339,7 +342,6 @@ impl Element for ScrollView {
 
     fn paint(&mut self, cx: &mut PaintContext) {
         let bounds = cx.bounds();
-        cx.register_accessibility_region(self.id.get(), bounds);
 
         // Clamp initial and restored offsets before children paint and register hit regions.
         self.state.viewport_size = bounds.size;
@@ -393,6 +395,8 @@ impl Element for ScrollView {
 
         // Paint scrollbars
         self.paint_scrollbars(cx, bounds);
+        // Track hits also register bounds under this id. Keep the full viewport for accessibility.
+        cx.register_accessibility_region(self.id.get(), bounds);
     }
 
     fn children(&self) -> &[AnyElement] {
