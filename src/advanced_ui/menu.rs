@@ -192,10 +192,6 @@ impl Menu {
         &self.label
     }
 
-    pub(crate) fn item_ids(&self) -> &[ElementId] {
-        &self.item_ids
-    }
-
     pub fn selected_value(&self) -> Option<&str> {
         self.selected.as_deref()
     }
@@ -620,8 +616,8 @@ impl Element for Menu {
         }
     }
 
-    fn contains_id(&self, id: ElementId) -> bool {
-        self.id.get() == id || self.item_ids.contains(&id)
+    fn any_virtual_id(&self, matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        self.item_ids.iter().copied().any(matches)
     }
 }
 

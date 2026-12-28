@@ -457,8 +457,8 @@ impl Element for RadioGroup {
         }
     }
 
-    fn contains_id(&self, id: ElementId) -> bool {
-        self.id.get() == id || self.option_ids.contains(&id)
+    fn any_virtual_id(&self, matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        self.option_ids.iter().copied().any(matches)
     }
 }
 

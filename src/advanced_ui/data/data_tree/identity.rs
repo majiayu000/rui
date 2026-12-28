@@ -29,8 +29,11 @@ pub(super) fn adopt_item_ids(
 }
 
 // Focus requests run after layout. Only visible rows may regain focus.
-pub(super) fn tree_contains_id(items: &[DataTreeItem], id: ElementId) -> bool {
-    items
-        .iter()
-        .any(|item| item.id.get() == id || (item.expanded && tree_contains_id(&item.children, id)))
+pub(super) fn any_tree_id(
+    items: &[DataTreeItem],
+    matches: &mut dyn FnMut(ElementId) -> bool,
+) -> bool {
+    items.iter().any(|item| {
+        matches(item.id.get()) || (item.expanded && any_tree_id(&item.children, matches))
+    })
 }

@@ -628,8 +628,10 @@ impl Element for Select {
         ActionOutcome::handled("advanced_ui.select")
     }
 
-    fn contains_id(&self, id: ElementId) -> bool {
-        self.id.get() == id || self.menu.as_ref().is_some_and(|menu| menu.contains_id(id))
+    fn any_virtual_id(&self, matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        self.menu.as_ref().is_some_and(|menu| {
+            Element::id(menu).is_some_and(&mut *matches) || menu.any_virtual_id(matches)
+        })
     }
 }
 

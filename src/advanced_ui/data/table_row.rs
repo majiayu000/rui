@@ -520,8 +520,8 @@ impl Element for DataTableRow {
         ActionOutcome::handled("advanced_ui.data_table_row")
     }
 
-    fn contains_id(&self, id: ElementId) -> bool {
-        self.id.get() == id || self.cells.iter().any(|cell| cell.id.get() == id)
+    fn any_virtual_id(&self, matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        self.cells.iter().any(|item| matches(item.id.get()))
     }
 }
 

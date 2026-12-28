@@ -436,8 +436,8 @@ impl Element for TabList {
         }
     }
 
-    fn contains_id(&self, id: ElementId) -> bool {
-        self.id.get() == id || self.tabs.iter().any(|tab| tab.id.get() == id)
+    fn any_virtual_id(&self, matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        self.tabs.iter().any(|item| matches(item.id.get()))
     }
 }
 
