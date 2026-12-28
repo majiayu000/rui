@@ -103,11 +103,11 @@ define_class!(
             if !self.supports(AccessibilityAction::SetValue) {
                 return;
             }
-            let Some(value) = value.and_then(|value| value.downcast_ref::<NSString>()) else {
-                log::error!("macOS accessibility value setter received a non-string value");
+            let Some(value) = native_set_value(value, self.accessibilityRole().as_deref()) else {
+                log::error!("macOS accessibility value setter received an unsupported value");
                 return;
             };
-            self.enqueue_action(AccessibilityAction::SetValue, Some(value.to_string()));
+            self.enqueue_action(AccessibilityAction::SetValue, Some(value));
         }
 
         // NSAccessibilityElement answers a hit test with itself. Descend, so a
@@ -186,6 +186,23 @@ define_class!(
     // SAFETY: NSObjectProtocol has no additional safety requirements.
     unsafe impl NSObjectProtocol for RuiAccessibilityElement {}
 );
+
+// AppKit writes range controls using the same NSNumber type they publish.
+// The common action dispatcher parses and checks the number before applying it.
+fn native_set_value(
+    value: Option<&AnyObject>,
+    role: Option<&NSAccessibilityRole>,
+) -> Option<String> {
+    let value = value?;
+    if let Some(text) = value.downcast_ref::<NSString>() {
+        return Some(text.to_string());
+    }
+    let number = value.downcast_ref::<NSNumber>()?;
+    let role = role?;
+    (role == native_role(AccessibilityRole::Slider)
+        || role == native_role(AccessibilityRole::Splitter))
+    .then(|| number.doubleValue().to_string())
+}
 
 impl RuiAccessibilityElement {
     fn new(
