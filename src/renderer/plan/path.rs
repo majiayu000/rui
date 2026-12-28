@@ -316,6 +316,10 @@ impl PathGeometry {
         let (first, last) = (band.first, band.last);
         let count = (last - first + 1) as usize;
 
+        // The extra column holds edges wholly right of the clip.
+        let (columns, extra) = columns.split_at_mut(count);
+        let outside = &mut extra[0].leaving;
+
         // Link each edge once, at its rightmost visible column. The tile
         // that lists it last also adds it to the backdrop for columns to the
         // left. Only edges that cross no visible column need a separate list.
@@ -355,24 +359,27 @@ impl PathGeometry {
             // An edge adds to a pixel only if the pixel's left side is left of
             // it, so an edge on a column's left side crosses no pixel there.
             let left = (xa / size).floor() as i64;
-            // A finite offscreen coordinate can already cast to i64::MIN.
-            let right = ((xb / size).ceil() as i64).saturating_sub(1);
-            // An edge wholly in range enters and leaves the sweep. At a
-            // column boundary it can just leave, handled with clipping below.
-            if (left >= first) & (left <= right) & (right <= last) {
-                let enter = (right - first) as usize;
-                end = end.max(enter + 1);
+            let stop = (xb / size).ceil() as i64;
+            // A nonempty span wholly inside the clip enters at its last
+            // column. Unsigned offsets exclude left-clipped coordinates.
+            let leave = left.wrapping_sub(first) as u64;
+            let through = stop.wrapping_sub(first) as u64;
+            if leave < through && through <= count as u64 {
+                let through = through as usize;
+                end = end.max(through);
                 leftmost = leftmost.min(left);
                 *slot = Crossing {
-                    leave: (left - first) as u32,
-                    next: std::mem::replace(&mut columns[enter].entering, id),
+                    leave: leave as u32,
+                    next: std::mem::replace(&mut columns[through - 1].entering, id),
                 };
                 continue;
             }
+            // A finite offscreen coordinate can already cast to i64::MIN.
+            let right = stop.saturating_sub(1);
             if left > last {
                 *slot = Crossing {
                     leave: count as u32,
-                    next: std::mem::replace(&mut columns[count].leaving, id),
+                    next: std::mem::replace(outside, id),
                 };
                 continue;
             }
@@ -403,7 +410,7 @@ impl PathGeometry {
         }
         std::mem::swap(reaching, continuing);
 
-        let outside = std::mem::take(&mut columns[count].leaving);
+        let outside = std::mem::take(outside);
         // With every edge to the right, nothing in the band is inside.
         if leftmost == i64::MAX {
             return;
@@ -448,6 +455,21 @@ impl PathGeometry {
                 // that finish here. Keep only those crossing the next column.
                 let rows = *backdrop.rows();
                 let listed = edges.len();
+                // In the last column the list order is unchanged, but no
+                // edges or coverage need to carry over to another column.
+                if offset == leftmost {
+                    for &index in active.iter() {
+                        edges.push(self.edges[index as usize]);
+                    }
+                    while entering != 0 {
+                        let index = (entering - 1) as usize;
+                        edges.push(self.edges[index]);
+                        entering = crossings[index].next;
+                    }
+                    let crossing = (edges.len() - listed) as u32;
+                    tiles.push(tile(x0, x1, [listed as u32, crossing], rows));
+                    return;
+                }
                 let mut kept = 0;
                 for at in 0..active.len() {
                     let index = active[at];
@@ -456,7 +478,7 @@ impl PathGeometry {
                     if crossing.leave != offset as u32 {
                         active[kept] = index;
                         kept += 1;
-                    } else if offset > leftmost {
+                    } else {
                         backdrop.add(self.edges[index as usize], top);
                     }
                 }
@@ -466,7 +488,7 @@ impl PathGeometry {
                     edges.push(self.edges[entering as usize - 1]);
                     if crossing.leave != offset as u32 {
                         active.push(entering - 1);
-                    } else if offset > leftmost {
+                    } else {
                         backdrop.add(self.edges[entering as usize - 1], top);
                     }
                     entering = crossing.next;
