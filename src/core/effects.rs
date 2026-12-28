@@ -132,22 +132,25 @@ impl AppContext {
         self.flush_effects();
     }
 
-    /// Take this window's notifications. An observer deferred to another frame
-    /// can still change its entity, even if it never notifies it again.
     pub(super) fn take_frame_notifications(&mut self) -> Vec<EntityId> {
-        let pending = &mut self.frame.pending_updates;
+        let current = self.frame.pending_updates.drain().collect();
+        self.keep_deferred_notifications();
+        current
+    }
+
+    /// A deferred observer can still change the entity. A window opened since
+    /// the original notification needs that update too.
+    pub(super) fn keep_deferred_notifications(&mut self) {
         if !self.effects.deferred {
-            return pending.drain().collect();
+            return;
         }
-        let current = std::mem::take(pending);
         for effect in &self.effects.queue {
-            if let Effect::Notify(id) = effect
-                && current.contains(id)
-            {
-                pending.insert(*id);
+            let Effect::Notify(id) = effect else { continue };
+            let owner = self.windows.window_of_view(*id);
+            if self.entities.contains(*id) && (owner.is_none() || owner == self.active_window()) {
+                self.frame.pending_updates.insert(*id);
             }
         }
-        current.into_iter().collect()
     }
 
     /// Run queued notifications and events, including ones they cause.
