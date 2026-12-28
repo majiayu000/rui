@@ -49,7 +49,6 @@ pub struct Select {
     menu: Option<Menu>,
     picked: Rc<RefCell<Option<String>>>,
     slot: OverlaySlot,
-    replaced_item_ids: Vec<ElementId>,
     type_ahead: String,
     typed_at: Option<Instant>,
 }
@@ -80,7 +79,6 @@ impl Select {
             menu: None,
             picked: Rc::default(),
             slot: OverlaySlot::default(),
-            replaced_item_ids: Vec::new(),
             type_ahead: String::new(),
             typed_at: None,
         }
@@ -158,14 +156,15 @@ impl Select {
         let same = self.id.is_explicit() == previous.id.is_explicit()
             && (!self.id.is_explicit() || self.id == previous.id);
         if same && self.state.can_activate() && previous.selected == self.selected {
-            if let Some(menu) = &previous.menu
-                && (self.items != previous.items || self.label != previous.label)
+            if (self.items != previous.items || self.label != previous.label)
+                && let Some(old_menu) = previous.menu.as_mut()
             {
                 // Rows are indexed. Keep the popup open, but never transfer a
                 // press, highlight or type-ahead prefix to a different list.
                 // The next unkeyed select adopts its stable ID at layout.
-                self.replaced_item_ids = menu.replaced_item_ids(&self.items);
-                self.menu = Some(self.build_menu(previous.id.get()));
+                let mut menu = self.build_menu(previous.id.get());
+                menu.reconcile_transient_state(old_menu);
+                self.menu = Some(menu);
                 return;
             }
             self.menu = previous.menu.take();
@@ -229,31 +228,12 @@ impl Select {
         true
     }
 
-    /// Assistive technology can focus an item other than the highlighted one.
-    fn current_index(&self, cx: &EventContext) -> Option<usize> {
-        let menu = self.menu.as_ref()?;
-        if !cx.is_focused(Some(self.id.get()))
-            && let Some(index) = menu.focused_item_index(cx)
-        {
-            return Some(index);
-        }
-        menu.hovered_index()
-    }
-
-    /// Once the keyboard moves, Enter should pick the new highlight.
-    fn highlight(&mut self, index: Option<usize>, cx: &mut EventContext) {
-        if let Some(menu) = self.menu.as_mut() {
-            menu.highlight(index, cx);
-            cx.request_focus(Some(self.id.get()));
-        }
-    }
-
     fn move_highlight(&mut self, direction: MenuDirection, cx: &mut EventContext) {
-        let Some(menu) = self.menu.as_ref() else {
+        let Some(menu) = self.menu.as_mut() else {
             return self.open(Some(self.selected_index()), cx);
         };
-        let next = menu.next_enabled_index(self.current_index(cx), direction);
-        self.highlight(next, cx);
+        let next = menu.next_enabled_index(menu.keyboard_index(self.id.get(), cx), direction);
+        menu.highlight_from_keyboard(self.id.get(), next, cx);
     }
 
     fn highlight_end(&mut self, last: bool, cx: &mut EventContext) {
@@ -265,20 +245,19 @@ impl Select {
         if self.menu.is_none() {
             self.open(None, cx);
         }
-        if let Some(menu) = self.menu.as_ref() {
+        if let Some(menu) = self.menu.as_mut() {
             let index = menu.next_enabled_index(None, direction);
-            self.highlight(index, cx);
+            menu.highlight_from_keyboard(self.id.get(), index, cx);
         }
     }
 
     /// Enter and Space: open the list, or choose its highlighted item.
     fn activate(&mut self, cx: &mut EventContext) -> bool {
-        let index = self.current_index(cx);
         let Some(menu) = self.menu.as_mut() else {
             self.open(Some(self.selected_index()), cx);
             return self.menu.is_some();
         };
-        if let Some(index) = index {
+        if let Some(index) = menu.keyboard_index(self.id.get(), cx) {
             if !menu.activate_index(index, cx) {
                 // The trigger still consumes Enter when its current value is disabled.
                 return cx.is_focused(Some(self.id.get()));
@@ -305,7 +284,10 @@ impl Select {
         if self.menu.is_none() {
             self.open(Some(self.selected_index()), cx);
         }
-        let current = self.current_index(cx);
+        let Some(menu) = self.menu.as_mut() else {
+            return false;
+        };
+        let current = menu.keyboard_index(self.id.get(), cx);
         let len = self.items.len();
         let find_prefix = |prefix: &str, start: usize| {
             (0..len)
@@ -339,7 +321,7 @@ impl Select {
             }
         });
         if found.is_some() {
-            self.highlight(found, cx);
+            menu.highlight_from_keyboard(self.id.get(), found, cx);
         }
         true
     }
@@ -405,16 +387,16 @@ impl Element for Select {
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
+        if self.state.disabled() && cx.focused == Some(self.id.get()) {
+            cx.focused = None;
+        }
         let mut trigger = taffy::Style::default();
         trigger.size.width = Dimension::Length(self.trigger_width(cx));
         trigger.size.height = Dimension::Length(self.theme.control_height(self.size));
-        // Row IDs follow positions. Do not transfer focus to a replacement command.
-        let replaced = std::mem::take(&mut self.replaced_item_ids);
-        if cx.focused.is_some_and(|id| replaced.contains(&id)) {
-            cx.focused = Some(self.id.get());
-        }
         match self.menu.as_mut() {
-            Some(menu) => self.slot.layout_with(cx, |cx| menu.layout(cx)),
+            Some(menu) => self
+                .slot
+                .layout_with(cx, |cx| menu.layout_for_owner(self.id.get(), cx)),
             None => self.slot.clear(),
         }
         let mut style = style_to_taffy(&self.style);
@@ -615,7 +597,7 @@ impl Element for Select {
         if let ActionId::Custom(name) = action
             && name == SYNC_ACCESSIBILITY_FOCUS_ACTION
         {
-            if !self.has_focus(cx) {
+            if !cx.transferring_focus && !self.has_focus(cx) {
                 self.close(cx);
             }
             return ActionOutcome::Ignored;
@@ -635,7 +617,9 @@ impl Element for Select {
                     return ActionOutcome::Ignored;
                 }
             }
-            ActionId::Standard(StandardAction::Cancel) if self.menu.is_some() => {
+            ActionId::Standard(StandardAction::Cancel)
+                if self.menu.is_some() && cx.is_escape_target(self.id.get()) =>
+            {
                 self.close(cx);
                 cx.request_focus(Some(self.id.get()));
             }

@@ -73,6 +73,9 @@ pub struct EventContext<'a> {
     hit_test_point: Option<Point>,
     pub(crate) taffy: &'a TaffyTree<ElementId>,
     pub(crate) focused: &'a mut Option<ElementId>,
+    /// The blur pass of an app focus transfer. A second sync will carry
+    /// the new target, which may still be inside the same control.
+    pub(crate) transferring_focus: bool,
     // While routing a key to an overlay, ancestors must not act on the
     // previous focus. Pointer hits and focus broadcasts are independent.
     pub(crate) key_target: Option<ElementId>,
@@ -111,6 +114,7 @@ impl<'a> EventContext<'a> {
             hit_test_point: None,
             taffy,
             focused,
+            transferring_focus: false,
             key_target: None,
             hit_target: None,
             previous_hit_target: None,
@@ -349,6 +353,7 @@ impl<'a> EventContext<'a> {
             hit_test_point: self.hit_test_point,
             taffy: self.taffy,
             focused: self.focused,
+            transferring_focus: self.transferring_focus,
             key_target: self.key_target,
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
@@ -386,6 +391,7 @@ impl<'a> EventContext<'a> {
             hit_test_point: self.hit_test_point,
             taffy: self.taffy,
             focused: self.focused,
+            transferring_focus: self.transferring_focus,
             key_target: self.key_target,
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
@@ -503,6 +509,7 @@ impl<'a> EventContext<'a> {
             hit_test_point,
             taffy: self.taffy,
             focused: self.focused,
+            transferring_focus: self.transferring_focus,
             key_target: self.key_target,
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,

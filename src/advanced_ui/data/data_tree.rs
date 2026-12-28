@@ -12,13 +12,12 @@ use crate::core::accessibility::{
 use crate::core::action::{ActionId, ActionOutcome, StandardAction};
 use crate::core::geometry::Point;
 use crate::core::style::Style;
-use crate::elements::element::StableId;
 use crate::elements::element::{
-    Element, EventContext, LayoutContext, PaintContext, PointerEvent, PointerEventKind,
+    Element, EventContext, LayoutContext, PaintContext, PointerEvent, PointerEventKind, StableId,
     style_to_taffy,
 };
 use crate::elements::text::TextAlign;
-use std::any::TypeId;
+use identity::{adopt_item_ids, tree_contains_id};
 use std::collections::HashSet;
 use taffy::prelude::*;
 
@@ -401,36 +400,6 @@ impl DataTree {
     }
 }
 
-impl crate::advanced_ui::transient::PressState for DataTree {
-    fn press_state(
-        &mut self,
-    ) -> (
-        StableId,
-        &mut crate::advanced_ui::state::InteractionState,
-        Option<&mut crate::advanced_ui::state::IndexedInteractionState>,
-    ) {
-        (self.id, &mut self.state, Some(&mut self.indexed_state))
-    }
-
-    fn same_item(&self, previous: &Self, index: usize) -> bool {
-        let (Some(new), Some(old)) = (self.visible_item_at(index), previous.visible_item_at(index))
-        else {
-            return false;
-        };
-        // Values are unique across the whole tree. Automatic ids are assigned
-        // during layout, so only app-provided ids can be compared here.
-        let explicit_id = |id: StableId| id.is_explicit().then_some(id);
-        let (item, prior) = (new.item, old.item);
-        new.depth == old.depth
-            && item.can_activate()
-            && item.value == prior.value
-            && item.label == prior.label
-            && explicit_id(item.id) == explicit_id(prior.id)
-            && item.children.is_empty() == prior.children.is_empty()
-            && (item.children.is_empty() || item.expanded == prior.expanded)
-    }
-}
-
 impl Element for DataTree {
     fn id(&self) -> Option<ElementId> {
         Some(self.id.get())
@@ -445,8 +414,12 @@ impl Element for DataTree {
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
-        // Item ids the app did not set follow the tree's stable id.
-        adopt_item_ids(&mut self.roots, self.id.get());
+        // A rebuild can hide the focused row without dispatching a toggle.
+        let tree = self.id.get();
+        adopt_item_ids(&mut self.roots, tree, &mut cx.focused, false);
+        if self.state.disabled() && cx.focused.is_some_and(|id| self.contains_id(id)) {
+            cx.focused = None;
+        }
         let mut style = style_to_taffy(&self.style);
         style.size.width = Dimension::Length(self.style.width.unwrap_or(DEFAULT_DATA_WIDTH));
         style.size.height = Dimension::Length(
@@ -653,12 +626,23 @@ impl Element for DataTree {
                 }
                 let right = matches!(action, ActionId::Standard(StandardAction::MoveRight));
                 if !row.item.children.is_empty() && row.item.expanded != right {
+                    // Only move selection if collapsing the focused branch hides it.
+                    let hides_selection = !right
+                        && self.selected_value().is_some_and(|selected| {
+                            selected != row.item.value()
+                                && visible[index + 1..]
+                                    .iter()
+                                    .take_while(|child| child.depth > row.depth)
+                                    .any(|child| child.item.value() == selected)
+                        });
                     let value = row.item.value.clone();
-                    return if self.set_item_expanded(index, &value, right, cx) {
-                        ActionOutcome::handled("advanced_ui.data_tree")
-                    } else {
-                        ActionOutcome::Ignored
-                    };
+                    if !self.set_item_expanded(index, &value, right, cx) {
+                        return ActionOutcome::Ignored;
+                    }
+                    if hides_selection {
+                        return self.select_item_id(focus, cx);
+                    }
+                    return ActionOutcome::handled("advanced_ui.data_tree");
                 }
                 if right {
                     row.item.children.iter().find(|child| child.can_activate())
@@ -724,24 +708,6 @@ fn collect_visible_tree_items<'a>(
     }
 }
 
-/// Gives each item without an id set by the app one derived from its parent.
-fn adopt_item_ids(items: &mut [DataTreeItem], parent: ElementId) {
-    for (index, item) in items.iter_mut().enumerate() {
-        item.id.adopt(ElementId::derived(
-            parent,
-            index as u64,
-            TypeId::of::<DataTreeItem>(),
-        ));
-        adopt_item_ids(&mut item.children, item.id.get());
-    }
-}
-
-fn tree_contains_id(items: &[DataTreeItem], id: ElementId) -> bool {
-    items
-        .iter()
-        .any(|item| item.id.get() == id || tree_contains_id(&item.children, id))
-}
-
 fn tree_item_accessibility(
     item: &DataTreeItem,
     state: &InteractionState,
@@ -794,6 +760,9 @@ where
 {
     DataTree::new(roots)
 }
+
+mod identity;
+mod press;
 
 #[cfg(test)]
 mod tests;

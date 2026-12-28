@@ -28,6 +28,9 @@ impl Element for TextArea {
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
+        if self.state.disabled && cx.focused == Some(self.id.get()) {
+            cx.focused = None;
+        }
         self.update_text_layout(cx.text_measurer());
         let mut style = style_to_taffy(&self.style);
         style.size.height = Dimension::Length(self.height);

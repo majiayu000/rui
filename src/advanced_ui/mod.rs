@@ -565,6 +565,19 @@ pub fn text(content: impl Into<crate::core::SharedStr>) -> Text {
     crate::elements::text(content).accessible()
 }
 
+// A composite used as the root skips AnyElement::layout_at. Keep the
+// unkeyed owner's original id so the rows derived from it stay addressable.
+// Positioned children already have a derived id and layout assigns the next.
+fn keep_row_owner(next: &mut dyn Element, previous: &mut dyn Element) {
+    if let Some(old) = previous.stable_id_mut()
+        && !old.is_explicit()
+        && old.get().is_ephemeral()
+        && let Some(new) = next.stable_id_mut()
+    {
+        new.adopt(old.get());
+    }
+}
+
 /// Carry a press, a drag or an open list over to the control rebuilt in its
 /// place, so a rebuild between press and release, or the render a control's
 /// own `on_change` causes, does not end the gesture. `kind` is the type of
@@ -588,9 +601,20 @@ pub(crate) fn reconcile_transient_state(
     ) {
         next.reconcile_transient_state(previous);
     } else if let (Some(next), Some(previous)) = (
+        next.downcast_mut::<DataTree>(),
+        previous.downcast_mut::<DataTree>(),
+    ) {
+        keep_row_owner(next, previous);
+    } else if let (Some(next), Some(previous)) =
+        (next.downcast_mut::<Menu>(), previous.downcast_mut::<Menu>())
+    {
+        keep_row_owner(next, previous);
+        next.reconcile_transient_state(previous);
+    } else if let (Some(next), Some(previous)) = (
         next.downcast_mut::<Select>(),
         previous.downcast_mut::<Select>(),
     ) {
+        keep_row_owner(next, previous);
         next.reconcile_transient_state(previous);
     } else if let (Some(next), Some(previous)) = (
         next.downcast_mut::<DatePicker>(),
