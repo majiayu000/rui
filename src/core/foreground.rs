@@ -80,10 +80,10 @@ impl AppContext {
         self.foreground.push(priority, Box::new(task));
     }
 
-    /// Render again on the next display refresh, rebuilding the whole tree.
+    /// Rebuild every open window's tree on the next display refresh.
     ///
     /// Call it from every frame that animates. When no frame asks, the display
-    /// stops driving frames and the window goes idle.
+    /// stops driving frames and the app goes idle.
     pub fn request_animation_frame(&mut self) {
         self.animation_frames.whole_app = true;
     }
@@ -163,14 +163,18 @@ impl AppContext {
         if requests.is_empty() {
             return false;
         }
-        if requests.whole_app {
-            self.frame.needs_rebuild = true;
-            self.frame.explicit_rebuild = true;
-        }
         for entity in requests.entities {
             self.notify(entity);
         }
-        self.mark_redraw_from(RedrawSource::AnimationFrame);
+        if requests.whole_app {
+            self.for_each_window_frame(|frame| {
+                frame.needs_rebuild = true;
+                frame.explicit_rebuild = true;
+                frame.mark_redraw(RedrawSource::AnimationFrame);
+            });
+        } else {
+            self.mark_redraw_from(RedrawSource::AnimationFrame);
+        }
         true
     }
 
@@ -324,6 +328,41 @@ mod tests {
         assert!(context.has_frame_work());
         assert!(!context.animation_frame_requested());
         assert_eq!(context.redraw_source_counts().animation_frame, 1);
+    }
+
+    #[test]
+    fn whole_app_animation_advances_every_window_until_the_requester_stops() {
+        let mut app = crate::testing::headless_app();
+        let builds = Rc::new(RefCell::new(Vec::new()));
+        let mut open = |animating: bool| {
+            let builds = builds.clone();
+            let mut step = 0;
+            app.app_context_mut()
+                .open_window(crate::core::WindowOptions::new(), move |cx| {
+                    let counts = cx.redraw_source_counts();
+                    builds
+                        .borrow_mut()
+                        .push((animating, counts.animation_frame, counts.explicit));
+                    if animating && step < 2 {
+                        cx.request_animation_frame();
+                    }
+                    step += 1;
+                    crate::div().w(10.0 * step as f32).h(10.0)
+                })
+        };
+        let first = open(true);
+        let last = open(false);
+        for tick in 0..=2 {
+            if tick > 0 {
+                assert!(app.app_context_mut().begin_animation_frame());
+            }
+            assert_eq!(app.frame().unwrap(), [first, last]);
+            assert_eq!(builds.take(), [(true, tick, 0), (false, tick, 0)]);
+            assert_eq!(app.app_context().animation_frame_requested(), tick < 2);
+            assert!(!app.app_context().any_window_has_frame_work());
+        }
+        assert!(!app.app_context_mut().begin_animation_frame());
+        assert!(app.frame().unwrap().is_empty());
     }
 
     #[test]
