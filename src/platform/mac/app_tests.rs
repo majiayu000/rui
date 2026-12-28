@@ -416,3 +416,101 @@ fn held_events_come_back_before_new_ones_in_arrival_order() {
     // Taking empties the hold.
     assert!(held.take(first, Vec::new()).1.is_none());
 }
+
+#[test]
+fn idle_requests_are_synchronized_before_sleeping() {
+    let mut context = AppContext::new();
+    context.running = true;
+    context.frame.needs_rebuild = false;
+    context.frame.dirty = false;
+    context.set_frame_interval(std::time::Duration::from_secs(10));
+    let mut ticks = Vec::new();
+    let mut pass = |cx: &mut AppContext| {
+        run_between_frames(
+            cx,
+            &HeldEvents::default(),
+            Instant::now(),
+            || false,
+            |cx| ticks.push(cx.animation_frame_requested()),
+        )
+    };
+
+    context.defer(crate::core::TaskPriority::Idle, |cx| {
+        cx.set_menus(vec![crate::core::menu::Menu::new("File")]);
+    });
+    assert!(pass(&mut context));
+    assert!(context.take_menu_bar_update());
+    assert!(!context.has_pending_work());
+
+    context.defer(crate::core::TaskPriority::Idle, |cx| {
+        cx.request_animation_frame();
+    });
+    pass(&mut context);
+    assert!(!context.has_pending_work());
+    assert_eq!(ticks, [false, false, true]);
+}
+
+#[test]
+fn idle_yields_to_held_input_native_events_and_the_frame_budget() {
+    let mut context = AppContext::new();
+    context.running = true;
+    context.set_frame_interval(std::time::Duration::from_secs(10));
+    context.defer(crate::core::TaskPriority::Idle, |cx| cx.quit());
+    let window = WindowId::new(1);
+    let key = PlatformInputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none()));
+    let mut held = HeldEvents::default();
+    held.hold(
+        [window].into_iter(),
+        vec![vec![MacWindowEvent::Platform(PlatformWindowEvent::Input(key))]],
+    );
+    let run = |cx: &mut AppContext, held: &HeldEvents, start, pending| {
+        run_between_frames(cx, held, start, || pending, |_| {})
+    };
+
+    run(&mut context, &held, Instant::now(), false);
+    held.hold([window].into_iter(), vec![Vec::new()]);
+    run(&mut context, &held, Instant::now(), false);
+    assert!(context.is_running() && context.has_idle_work());
+    assert_eq!(held.take(window, Vec::new()).0.len(), 1);
+
+    let now = Instant::now();
+    let expired = now - context.idle_budget();
+    run(&mut context, &held, expired, false);
+    run(&mut context, &held, now, true);
+    assert!(context.is_running() && context.has_idle_work());
+    assert!(!run(&mut context, &held, now, false));
+    assert!(!context.is_running() && !context.has_idle_work());
+}
+
+#[test]
+fn idle_context_menu_waits_for_the_new_windows_frame() {
+    let mut context = AppContext::new();
+    context.running = true;
+    let first = context.register_window(WindowOptions::default());
+    context.frame.needs_rebuild = false;
+    context.frame.dirty = false;
+    context.set_frame_interval(std::time::Duration::from_secs(10));
+    context.defer(crate::core::TaskPriority::Idle, move |cx| {
+        let next = cx.open_window(WindowOptions::default(), |_| crate::elements::div());
+        assert!(cx.close_window(first));
+        assert_eq!(cx.active_window(), Some(next));
+        cx.show_context_menu(crate::core::menu::Menu::new("Edit"), Point::new(4.0, 5.0));
+        cx.request_redraw();
+    });
+
+    let sync_now = run_between_frames(
+        &mut context,
+        &HeldEvents::default(),
+        Instant::now(),
+        || false,
+        |_| {},
+    );
+    assert!(context.has_pending_work());
+    assert!(!sync_now, "only the old native window is available");
+    let pending = context.take_pending_windows();
+    assert_eq!(pending.len(), 1);
+    let request = context
+        .take_context_menu()
+        .expect("menu for the next frame");
+    assert_eq!(request.window, Some(pending[0].id));
+}

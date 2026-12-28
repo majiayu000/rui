@@ -47,18 +47,39 @@ impl HeldEvents {
 /// Window number of application-defined events meant for the app, not a window.
 pub(super) const APP_EVENT_WINDOW_NUMBER: isize = 0;
 
-/// Keep frame ticks running exactly while an animation asks for frames, then
-/// spend what is left of the idle budget on idle work.
-///
-/// Idle work stops at the budget, measured from when this loop iteration
-/// started, and as soon as an event is waiting, so input and the next frame
-/// tick are never queued behind it.
+/// Synchronize the clock before spending the remaining frame budget on idle
+/// work. Return whether menus need syncing before the loop can sleep.
 pub(super) fn run_between_frames(
+    context: &mut AppContext,
+    held: &HeldEvents,
+    iteration_started_at: Instant,
+    mut pending_event: impl FnMut() -> bool,
+    mut sync_ticker: impl FnMut(&mut AppContext),
+) -> bool {
+    let animating = context.animation_frame_requested();
+    sync_ticker(context);
+    // The native queue no longer sees events held until the next display tick.
+    if !held.windows.is_empty() || !context.has_idle_work() {
+        return false;
+    }
+    let deadline = iteration_started_at + context.idle_budget();
+    let ran = context.run_idle_tasks(|| Instant::now() < deadline && !pending_event());
+    if ran == 0 || !context.is_running() {
+        return false;
+    }
+    // An animation request alone won't keep the next poll from sleeping.
+    if !animating && context.animation_frame_requested() {
+        sync_ticker(context);
+    }
+    // If another pass is due, let it open new windows before taking their
+    // context menus. Only a loop about to sleep needs an extra menu sync.
+    !context.has_pending_work()
+}
+
+pub(super) fn sync_frame_ticker(
     context: &mut AppContext,
     frame_ticker: &mut FrameTicker,
     window: Option<&MacWindow>,
-    app: &NSApplication,
-    iteration_started_at: Instant,
     report_frame_ticks: bool,
 ) {
     let animating = context.animation_frame_requested();
@@ -82,11 +103,6 @@ pub(super) fn run_between_frames(
             source,
             context.frame_interval().as_nanos()
         );
-    }
-
-    if context.has_idle_work() {
-        let deadline = iteration_started_at + context.idle_budget();
-        context.run_idle_tasks(|| Instant::now() < deadline && !has_pending_event(app));
     }
 }
 
