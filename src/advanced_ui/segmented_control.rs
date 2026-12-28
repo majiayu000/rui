@@ -482,6 +482,8 @@ impl Element for SegmentedControl {
                 .focused_id()
                 .and_then(|focused| self.option_ids.iter().position(|id| *id == focused))
         {
+            // Arrow keys target the control after a virtual option is activated.
+            cx.request_focus(Some(self.id.get()));
             return self.select_index(index, cx);
         }
 

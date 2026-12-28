@@ -582,21 +582,47 @@ mod tests {
         );
         assert_eq!(tabs.root().selected_value(), "two");
 
-        let mut segments = Presenter::with_root(
-            size,
+        use crate::core::event::{KeyCode, KeyEvent, Modifiers};
+
+        let view = || {
             SegmentedControl::new([("one", "One"), ("two", "Two")], "one")
-                .accessibility_label("View"),
-        );
+                .accessibility_label("View")
+        };
+        let mut segments = Presenter::with_root(size, view());
+        segments.layout(size).unwrap();
+        segments.paint();
+        let published = segments.accessibility_tree().unwrap();
         let target = accessibility_child_id(&segments, 1);
+        let activate = accessibility_request(target, AccessibilityAction::Activate, None);
+        assert!(dispatch_accessibility_action(&mut segments, &activate, Some(&published)).0);
+        assert_eq!(segments.root().selected_value(), "two");
+
+        let mut app = AppContext::new();
+        let left = KeyEvent::new(KeyCode::ArrowLeft, Modifiers::none());
+        let right = KeyEvent::new(KeyCode::ArrowRight, Modifiers::none());
+        let focus = segments.focused_element();
+        let moved = dispatch_key(&mut segments, &mut app, true, &left).0;
+        assert_eq!(
+            (focus, moved, segments.root().selected_value()),
+            (Element::id(segments.root()), true, "one")
+        );
+        assert!(dispatch_key(&mut segments, &mut app, true, &right).0);
+        assert_eq!(segments.root().selected_value(), "two");
+        assert!(dispatch_accessibility_action(&mut segments, &activate, None).0);
+        assert_eq!(segments.focused_element(), Element::id(segments.root()));
+
+        let mut disabled = Presenter::with_root(size, view().disabled(true));
+        let target = accessibility_child_id(&disabled, 1);
         assert!(
-            dispatch_accessibility_action(
-                &mut segments,
+            !dispatch_accessibility_action(
+                &mut disabled,
                 &accessibility_request(target, AccessibilityAction::Activate, None),
                 None,
             )
             .0
         );
-        assert_eq!(segments.root().selected_value(), "two");
+        assert_eq!(disabled.focused_element(), None);
+        assert_eq!(disabled.root().selected_value(), "one");
 
         let row_id = ElementId::from(99);
         let mut row = Presenter::with_root(
