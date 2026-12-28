@@ -690,3 +690,96 @@ fn release_cancels_a_listener_queued_during_render() {
 fn removing_the_last_placement_cancels_a_listener_queued_during_render() {
     assert_eq!(queue_during_render(false, AfterCall::Unmount), [0, 0]);
 }
+
+#[derive(Clone, Copy, PartialEq)]
+enum BuilderEffect {
+    Notify,
+    Emit,
+    Burst,
+}
+
+fn builder_renders(effect: BuilderEffect) -> Vec<u32> {
+    struct Reader(Entity<u32>, Rc<RefCell<Vec<u32>>>);
+
+    impl View for Reader {
+        type Element = crate::Div;
+
+        fn render(&mut self, cx: &mut ViewContext<Self>) -> Self::Element {
+            let value = *cx.app().get(self.0).unwrap();
+            self.1.borrow_mut().push(value);
+            crate::div()
+                .w_full()
+                .h(20.0)
+                .bg(crate::Color::hex(0x123456 + value))
+        }
+    }
+
+    let renders = Rc::new(RefCell::new(Vec::new()));
+    let fire = Cell::new(false);
+    let mut pair = None;
+    let mut session = crate::testing::mount(Size::new(100.0, 50.0), |app| {
+        let (id, model, _watch) = pair.get_or_insert_with(|| {
+            let model = app.create(0u32);
+            let watch = match effect {
+                BuilderEffect::Emit => app.subscribe(model, |m, _: &(), app| {
+                    m.update(app, |value, _| *value += 1).unwrap();
+                }),
+                _ => app.observe(model, move |m, app| {
+                    let value = {
+                        let mut value = app.get_mut(m).unwrap();
+                        *value += 1;
+                        *value
+                    };
+                    if effect == BuilderEffect::Burst && value < 65 {
+                        app.notify(m.id());
+                    }
+                }),
+            };
+            (app.new_view(Reader(model, renders.clone())), model, watch)
+        });
+        if fire.replace(false) {
+            match effect {
+                BuilderEffect::Emit => app.emit(*model, ()),
+                _ => app.notify(model.id()),
+            }
+        }
+        crate::div()
+            .w_full()
+            .h_full()
+            .flex_col()
+            .children([*id, *id].map(crate::elements::view))
+    })
+    .unwrap();
+    let initial = session.primitive_snapshot().unwrap();
+    fire.set(true);
+    session.app_context_mut().request_rebuild();
+    session.frame().unwrap();
+    let after = session.primitive_snapshot().unwrap();
+    let pending = session.app_context().has_frame_work();
+    session.frame().unwrap();
+    assert_ne!(
+        initial, after,
+        "renders after two frames: {renders:?}, pending: {pending}"
+    );
+    assert_eq!(pending, effect == BuilderEffect::Burst);
+    assert!(!session.app_context().has_frame_work());
+    renders.take()
+}
+
+#[test]
+fn a_builder_notification_reaches_observers_before_both_readers_render() {
+    assert_eq!(builder_renders(BuilderEffect::Notify), [0, 0, 1, 1]);
+}
+
+#[test]
+fn a_builder_event_can_notify_a_newly_dirty_reader() {
+    assert_eq!(builder_renders(BuilderEffect::Emit), [0, 0, 1, 1]);
+}
+
+#[test]
+fn a_builder_notification_burst_yields_and_finishes_the_reader_update() {
+    assert_eq!(
+        builder_renders(BuilderEffect::Burst),
+        [0, 0, 64, 64, 65, 65]
+    );
+}

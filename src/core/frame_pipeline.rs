@@ -101,17 +101,16 @@ impl FramePipeline {
         }
         if full {
             let mut next = Self::build_recording_reads(context, build_root);
-            // Unchanged parts of the previous tree are kept, with their layout
-            // and paint; see `reconcile`.
+            // Reconciliation keeps unchanged subtrees with their layout and paint.
             if !reconcile(&mut next, root) {
                 *root = next;
             }
-            // Children see listener updates below. The root must keep
-            // notifications for itself and its reads until the next frame.
+            // The root and unfinished observer chains still need their notifications.
+            let done = context.effects.is_empty();
             let changed: Vec<EntityId> = context.frame.pending_updates.iter().copied().collect();
             for entity in changed {
                 dirty.extend(context.views_reading(entity));
-                if root_id != Some(entity) && !context.frame.root_reads.contains(&entity) {
+                if done && root_id != Some(entity) && !context.frame.root_reads.contains(&entity) {
                     context.frame.pending_updates.remove(&entity);
                 }
             }
@@ -139,13 +138,14 @@ impl FramePipeline {
         root
     }
 
-    /// Build the root, keeping the entities it read as the window's root reads.
+    /// Run the builder's effects outside read tracking and before rendering children.
     fn build_recording_reads<E, F>(context: &mut AppContext, build_root: &mut F) -> E
     where
         F: FnMut(&mut AppContext) -> E,
     {
         let (root, reads) = context.recording_reads(|context| build_root(context));
         context.frame.root_reads = reads.into_iter().collect();
+        context.flush_effects();
         root
     }
 
