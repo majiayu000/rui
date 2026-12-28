@@ -102,10 +102,10 @@ fn publish_text_semantics(
         .map(|range| (range.start(), range.end()))
         .or_else(|| node.a11y_text_caret().map(|caret| (caret, caret)))
         .unwrap_or((0, 0));
-    let native_range = native_text_range(value, range.0, range.1)?;
+    let (native_range, caret) = native_selection_and_caret(value, range, node.a11y_text_caret())?;
     element.setAccessibilitySelectedTextRange(native_range);
     let starts = utf16_line_starts(value);
-    let caret_line = line_for_index(&starts, native_range.location + native_range.length);
+    let caret_line = line_for_index(&starts, caret);
     element.setAccessibilityInsertionPointLineNumber(caret_line as isize);
     *element.ivars().line_starts.borrow_mut() = starts;
     let selected = value
@@ -304,6 +304,21 @@ fn find_accessibility_node(
             .then_some(node)
             .or_else(|| find_accessibility_node(node.a11y_children(), id))
     })
+}
+
+fn native_selection_and_caret(
+    value: &str,
+    (start, end): (usize, usize),
+    caret: Option<usize>,
+) -> Result<(NSRange, usize), AccessibilityError> {
+    let selection = native_text_range(value, start, end)?;
+    // The selection is ordered, but its active end can be on either side.
+    let offset = match caret.unwrap_or(end) {
+        i if i == start => selection.location,
+        i if i == end => selection.location + selection.length,
+        i => native_text_range(value, i, i)?.location,
+    };
+    Ok((selection, offset))
 }
 
 fn native_text_range(
