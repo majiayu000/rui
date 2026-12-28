@@ -42,6 +42,7 @@ struct State {
     width: f32,
     offset: f32,
     total: f32,
+    metrics_dirty: bool,
     pending: Option<ScrollTarget>,
 }
 
@@ -69,6 +70,7 @@ impl VariableListHandle {
     /// invalidated editor no longer writes to the model through its old callback.
     pub fn invalidate(&self, id: ElementId) {
         let mut s = self.0.borrow_mut();
+        s.metrics_dirty = true;
         s.heights.remove(&id);
         s.invalid.insert(id);
     }
@@ -103,17 +105,29 @@ pub struct VariableList {
     parent_moved: bool,
 }
 
+// A contiguous prepend or append preserves the validated old sequence.
+fn added_ids<'a>(old: &[ElementId], new: &'a [ElementId]) -> Option<&'a [ElementId]> {
+    new.strip_prefix(old).or_else(|| new.strip_suffix(old))
+}
+
 pub fn variable_list<E: Into<AnyElement>>(
     handle: &VariableListHandle,
     ids: impl IntoIterator<Item = ElementId>,
     row: impl Fn(ElementId) -> E + 'static,
 ) -> VariableList {
     let ids: Vec<_> = ids.into_iter().collect();
-    let unique: HashSet<_> = ids.iter().copied().collect();
-    assert!(
-        unique.len() == ids.len() && ids.iter().all(|id| !id.is_ephemeral()),
-        "VariableList requires unique stable item IDs"
-    );
+    let previous = &handle.0.borrow().ids;
+    if *previous != ids {
+        let valid = if ids.len() == previous.len() + 1
+            && let Some([id]) = added_ids(previous, &ids)
+        {
+            !id.is_ephemeral() && !previous.contains(id)
+        } else {
+            let unique: HashSet<_> = ids.iter().copied().collect();
+            unique.len() == ids.len() && ids.iter().all(|id| !id.is_ephemeral())
+        };
+        assert!(valid, "VariableList requires unique stable item IDs");
+    }
     VariableList {
         id: StableId::new(),
         style: Style::default(),
@@ -337,7 +351,10 @@ impl VariableList {
             height.is_finite() && height > 0.0,
             "VariableList rows must measure to finite positive heights"
         );
-        self.handle.0.borrow_mut().heights.insert(id, height);
+        let mut s = self.handle.0.borrow_mut();
+        if s.heights.insert(id, height) != Some(height) {
+            s.metrics_dirty = true;
+        }
         (row, node, height)
     }
 }
@@ -381,23 +398,29 @@ impl Element for VariableList {
             // Input can trigger a second layout in the same frame. Only edits
             // to the ID sequence need membership checks and a new order snapshot.
             if s.ids != self.ids {
-                let live: HashSet<_> = self.ids.iter().copied().collect();
-                if let Some((id, _)) = s.anchor
-                    && !live.contains(&id)
-                {
-                    let old = s.ids.iter().position(|v| *v == id).unwrap_or(0);
-                    let replacement = s.ids[old..]
-                        .iter()
-                        .chain(s.ids[..old].iter().rev())
-                        .find(|id| live.contains(id))
-                        .copied();
-                    s.anchor = replacement.map(|id| (id, 0.0));
+                // Pure prepends and appends keep every old item alive. An
+                // invalidation can name an ID outside the old sequence.
+                if !s.invalid.is_empty() || added_ids(&s.ids, &self.ids).is_none() {
+                    let live: HashSet<_> = self.ids.iter().copied().collect();
+                    if let Some((id, _)) = s.anchor
+                        && !live.contains(&id)
+                    {
+                        let old = s.ids.iter().position(|v| *v == id).unwrap_or(0);
+                        let replacement = s.ids[old..]
+                            .iter()
+                            .chain(s.ids[..old].iter().rev())
+                            .find(|id| live.contains(id))
+                            .copied();
+                        s.anchor = replacement.map(|id| (id, 0.0));
+                    }
+                    s.heights.retain(|id, _| live.contains(id));
+                    s.invalid.retain(|id| live.contains(id));
                 }
-                s.heights.retain(|id, _| live.contains(id));
-                s.invalid.retain(|id| live.contains(id));
                 s.ids.clone_from(&self.ids);
+                s.metrics_dirty = true;
             }
             if s.width != self.width {
+                s.metrics_dirty = true;
                 s.heights.clear();
                 s.width = self.width;
             }
@@ -556,14 +579,20 @@ impl Element for VariableList {
         self.parent_moved = false;
         {
             let mut s = self.handle.0.borrow_mut();
-            s.anchor = self.ids.get(anchor_index).map(|id| (*id, within));
-            let mut heights = self
-                .ids
-                .iter()
-                .map(|id| s.heights.get(id).copied().unwrap_or(ESTIMATE));
-            let prefix = heights.by_ref().take(anchor_index).sum::<f32>();
-            s.total = heights.fold(prefix, |sum, h| sum + h);
-            s.offset = prefix + within;
+            let anchor = self.ids.get(anchor_index).map(|id| (*id, within));
+            // Wheel dispatch may run layout twice. Reuse only identical
+            // estimates, otherwise preserve the original ordered f32 sums.
+            if s.metrics_dirty || s.anchor != anchor {
+                s.anchor = anchor;
+                let mut heights = self
+                    .ids
+                    .iter()
+                    .map(|id| s.heights.get(id).copied().unwrap_or(ESTIMATE));
+                let prefix = heights.by_ref().take(anchor_index).sum::<f32>();
+                s.total = heights.fold(prefix, |sum, h| sum + h);
+                s.offset = prefix + within;
+                s.metrics_dirty = false;
+            }
         }
         let mut style = style_to_taffy(&self.style);
         style.flex_shrink = 0.0;
