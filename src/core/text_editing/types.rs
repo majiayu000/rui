@@ -167,9 +167,20 @@ pub struct TextComposition {
     original_text: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CompositionRollback {
+    pub(crate) anchor_utf16: usize,
+    pub(crate) head_utf16: usize,
+    pub(crate) mask_count: usize,
+    pub(crate) insertion: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextInputSnapshot {
     text: String,
+    // The displayed document uses one mask per grapheme, including preedit.
+    pub(crate) mask: Option<char>,
+    pub(crate) rollback: Option<CompositionRollback>,
     selection: TextSelection,
     composition: Option<TextRange>,
     caret_bounds: Option<Bounds>,
@@ -186,6 +197,8 @@ impl TextInputSnapshot {
     ) -> Self {
         Self {
             text: text.into(),
+            mask: None,
+            rollback: None,
             selection,
             composition,
             caret_bounds: None,
@@ -206,6 +219,11 @@ impl TextInputSnapshot {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn into_text(self) -> String {
+        self.text
     }
 
     pub fn selection(&self) -> TextSelection {
@@ -299,6 +317,11 @@ pub enum TextInputCommand {
         replacement_range: Utf16TextRange,
     },
     CommitComposition(String),
+    /// Finish the editor's current mark without replacing it. Only legacy
+    /// TextInputEvent consumers need the text supplied by the input method.
+    CommitCurrentComposition {
+        legacy_text: String,
+    },
     CommitCompositionReplacing {
         text: String,
         replacement_range: Utf16TextRange,
@@ -323,7 +346,9 @@ impl TextInputCommand {
             Self::UpdateComposition(text) | Self::UpdateCompositionReplacing { text, .. } => {
                 Some(TextInputEvent::UpdateComposition(text))
             }
-            Self::CommitComposition(text) | Self::CommitCompositionReplacing { text, .. } => {
+            Self::CommitComposition(text)
+            | Self::CommitCurrentComposition { legacy_text: text }
+            | Self::CommitCompositionReplacing { text, .. } => {
                 Some(TextInputEvent::CommitComposition(text))
             }
             Self::SetCompositionSelection(_)

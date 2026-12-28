@@ -17,14 +17,16 @@ impl Element for TextArea {
 
     fn text_input_snapshot(&self, focused: ElementId) -> Option<TextInputSnapshot> {
         (self.id.get() == focused).then(|| {
-            TextInputSnapshot::new(
+            let mut snapshot = TextInputSnapshot::new(
                 self.state.value.clone(),
                 self.state_selection(),
                 self.state.composition_range,
             )
             .with_editable(self.can_edit())
             .with_caret_bounds(self.painted_caret.map(|(bounds, _)| bounds))
-            .with_geometry(self.native_text_input_geometry())
+            .with_geometry(self.native_text_input_geometry());
+            snapshot.rollback = self.editor.composition_rollback(false);
+            snapshot
         })
     }
 

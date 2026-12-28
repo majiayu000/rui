@@ -4,9 +4,7 @@ use crate::core::ElementId;
 use crate::core::presenter::Presenter;
 use crate::core::text_editing::{TextInputCommand, TextInputSnapshot, TextRange, Utf16TextRange};
 use crate::elements::element::Element;
-use crate::platform::frame_driver::{
-    dispatch_text_input_event_to, dispatch_text_input_with_selection,
-};
+use crate::platform::frame_driver::{dispatch_text_input_batch, dispatch_text_input_event_to};
 use winit::event::Ime;
 
 #[derive(Clone, Copy)]
@@ -126,7 +124,7 @@ impl ImeSession {
                     Utf16TextRange::from_text_range(text, range).ok()
                 });
                 let outcome =
-                    dispatch_text_input_with_selection(presenter, owner, &command, selection);
+                    dispatch_text_input_batch(presenter, owner, &command, selection, None);
                 if outcome.0 && snapshot.editable.is_some() {
                     *self = Self::Composing(owner);
                 }

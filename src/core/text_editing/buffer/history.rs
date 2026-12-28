@@ -1,3 +1,4 @@
+use super::super::types::CompositionRollback;
 use super::*;
 use std::sync::Arc;
 use unicode_segmentation::GraphemeCursor;
@@ -9,6 +10,43 @@ pub(super) struct EditSnapshot {
 }
 
 impl TextEditBuffer {
+    // Share only display coordinates with the platform. Never copy the undo
+    // document or a password's original text into a public input snapshot.
+    pub(crate) fn composition_rollback(&self, masked: bool) -> Option<CompositionRollback> {
+        let before = self.composition_before.as_ref()?;
+        let mark = self.composition.as_ref()?.replacement_range();
+        let mask_count = if masked {
+            before.text.graphemes(true).count()
+        } else {
+            0
+        };
+        let offset = |at| {
+            let prefix = &before.text[..at];
+            if masked && at == before.text.len() {
+                mask_count
+            } else if masked {
+                prefix.graphemes(true).count()
+            } else {
+                prefix.encode_utf16().count()
+            }
+        };
+        let anchor_utf16 = offset(before.selection.anchor());
+        let head_utf16 = if before.selection.is_collapsed() {
+            anchor_utf16
+        } else {
+            offset(before.selection.head())
+        };
+        let insertion = !masked
+            && before.text.strip_prefix(&self.text[..mark.start()])
+                == Some(&self.text[mark.end()..]);
+        Some(CompositionRollback {
+            anchor_utf16,
+            head_utf16,
+            mask_count,
+            insertion,
+        })
+    }
+
     pub(super) fn snapshot(&self) -> EditSnapshot {
         // Adjacent edits normally have the same text at their shared boundary,
         // but a cursor move may give that text a different directed selection.

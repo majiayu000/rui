@@ -2,6 +2,7 @@ use crate::core::geometry::{Bounds, Point};
 use crate::core::text_editing::{
     TextEditError, TextInputCommand, TextInputSnapshot, Utf16TextRange,
 };
+use crate::elements::element::{NativeTextCoordinates, NativeTextEvent};
 use crate::platform::mac::events::{MAC_REDRAW_EVENT_DATA, MacWindowEvent, post_application_event};
 use crate::platform::mac::file_drop::{self, FileDropTarget};
 use crate::platform::window::{PlatformInputEvent, PlatformWindowEvent};
@@ -15,6 +16,8 @@ use objc2_foundation::{
 };
 use std::cell::RefCell;
 use std::collections::VecDeque;
+mod projection;
+use projection::PendingMask;
 
 /// Log target for the NSTextInputClient calls AppKit makes, at trace level.
 const IME_LOG_TARGET: &str = "rui::ime";
@@ -72,14 +75,33 @@ fn appkit_view_rect(bounds: Bounds, view_height: f64) -> NSRect {
 }
 
 #[derive(Debug)]
+struct PreeditOrigin {
+    selection: NSRange,
+    caret: NSRange,
+    // Move the last confirmed snapshot here on the first sync, without its layout.
+    snapshot: Option<TextInputSnapshot>,
+    pending_text: Option<String>,
+    pending_prefix: Option<(usize, usize)>,
+}
+
+#[derive(Debug)]
 struct MacImeSession {
-    events: VecDeque<TextInputCommand>,
+    events: VecDeque<NativeTextEvent>,
+    masked_batch: Option<projection::MaskedBatch>,
+    pending_mask: Option<PendingMask>,
     marked_text: Option<String>,
     selected_range: NSRange,
     marked_range: NSRange,
     caret_range: NSRange,
     caret_bounds: Option<Bounds>,
     snapshot: Option<TextInputSnapshot>,
+    // Text after callbacks still awaiting an editor snapshot. Geometry and
+    // attributed substrings always come from the accepted snapshot.
+    pending_text: Option<String>,
+    // For edits at the end, leave the unchanged prefix in the snapshot.
+    // Its lengths in bytes and UTF-16 units locate the pending suffix.
+    pending_prefix: Option<(usize, usize)>,
+    preedit_origin: Option<PreeditOrigin>,
     /// Set while the view hands a key event to the input context. The window
     /// drains the commands right after that event.
     in_key_event: bool,
@@ -91,12 +113,17 @@ impl Default for MacImeSession {
     fn default() -> Self {
         Self {
             events: VecDeque::new(),
+            masked_batch: None,
+            pending_mask: None,
             marked_text: None,
             selected_range: not_found_range(),
             marked_range: not_found_range(),
             caret_range: not_found_range(),
             caret_bounds: None,
             snapshot: None,
+            pending_text: None,
+            pending_prefix: None,
+            preedit_origin: None,
             in_key_event: false,
             wake_posted: false,
         }
@@ -113,20 +140,12 @@ impl MacImeSession {
         wants
     }
 
-    fn insert_text(&mut self, text: &str, replacement_range: NSRange) -> Result<(), TextEditError> {
-        let replacement_range = appkit_replacement_range(replacement_range)?;
-        let had_marked_text = self.marked_text.is_some();
-        let insertion_start = replacement_range
-            .map(Utf16TextRange::location)
-            .or_else(|| {
-                had_marked_text
-                    .then_some(self.marked_range.location)
-                    .filter(|location| *location != NSNotFound as NSUInteger)
-            })
-            .or_else(|| {
-                (self.selected_range.location != NSNotFound as NSUInteger)
-                    .then_some(self.selected_range.location)
-            });
+    fn insert_text(&mut self, text: &str, native_range: NSRange) -> Result<(), TextEditError> {
+        let had_marked_text = self.continuing_mark();
+        let (replacement_range, target, uncertain) =
+            self.callback_replacement(native_range, self.marked_text.is_some())?;
+        let coordinates =
+            self.callback_coordinates(replacement_range, native_range, text, uncertain, false)?;
         let event = if had_marked_text {
             replacement_range.map_or_else(
                 || TextInputCommand::CommitComposition(text.to_string()),
@@ -144,14 +163,20 @@ impl MacImeSession {
                 },
             )
         };
-        let selected_range = match insertion_start {
-            Some(start) => {
-                let location = Utf16TextRange::new(start, text.encode_utf16().count())?.end();
-                NSRange::new(location, 0)
-            }
-            None => not_found_range(),
+        if matches!(coordinates, Some(NativeTextCoordinates::Unprojected(_))) {
+            self.events.push_back((event, coordinates));
+            return Ok(());
+        }
+        let selected_range = if target == not_found_range() {
+            Some(not_found_range())
+        } else {
+            let end = Utf16TextRange::new(target.location, text.encode_utf16().count())?.end();
+            self.committed_caret(target, text, NSRange::new(end, 0))
         };
-        self.events.push_back(event);
+        self.events.push_back((event, coordinates));
+        let Some(selected_range) = selected_range else {
+            return Ok(());
+        };
         self.marked_text = None;
         self.marked_range = not_found_range();
         self.selected_range = selected_range;
@@ -163,33 +188,37 @@ impl MacImeSession {
         &mut self,
         text: &str,
         selected_range: NSRange,
-        replacement_range: NSRange,
+        native_range: NSRange,
     ) -> Result<(), TextEditError> {
-        let replacement_range = appkit_replacement_range(replacement_range)?;
+        let update = self.continuing_mark();
+        let (replacement_range, target, uncertain) =
+            self.callback_replacement(native_range, true)?;
         let marked_selection = Utf16TextRange::new(selected_range.location, selected_range.length)?;
         marked_selection.to_text_range(text)?;
-        let marked_start = replacement_range
-            .map(Utf16TextRange::location)
-            .or_else(|| {
-                (self.marked_range.location != NSNotFound as NSUInteger)
-                    .then_some(self.marked_range.location)
-            })
-            .or_else(|| {
-                (self.selected_range.location != NSNotFound as NSUInteger)
-                    .then_some(self.selected_range.location)
-            });
-        let document_ranges = match marked_start {
-            Some(marked_start) => {
-                let marked_range = Utf16TextRange::new(marked_start, text.encode_utf16().count())?;
-                let selected_location =
-                    Utf16TextRange::new(marked_start, marked_selection.location())?.end();
-                let selected_range =
-                    Utf16TextRange::new(selected_location, marked_selection.length())?;
-                (ns_range(Some(selected_range)), ns_range(Some(marked_range)))
-            }
-            None => (not_found_range(), not_found_range()),
+        let document_ranges = if target == not_found_range() {
+            (not_found_range(), not_found_range())
+        } else {
+            let marked_start = target.location;
+            let marked_range = Utf16TextRange::new(marked_start, text.encode_utf16().count())?;
+            let selected_location =
+                Utf16TextRange::new(marked_start, marked_selection.location())?.end();
+            let selected_range = Utf16TextRange::new(selected_location, marked_selection.length())?;
+            (ns_range(Some(selected_range)), ns_range(Some(marked_range)))
         };
-        let event = if self.marked_text.is_some() {
+        let coordinates =
+            self.callback_coordinates(replacement_range, native_range, text, uncertain, !update)?;
+        let allowed = !matches!(coordinates, Some(NativeTextCoordinates::Unprojected(_)));
+        if allowed && self.marked_text.is_none() {
+            self.preedit_origin = Some(PreeditOrigin {
+                selection: self.selected_range,
+                caret: self.caret_range,
+                snapshot: None,
+                pending_text: self.pending_text.clone(),
+                pending_prefix: self.pending_prefix,
+            });
+        }
+        let projected = allowed && self.project_edit(target, text).is_some();
+        let event = if update {
             replacement_range.map_or_else(
                 || TextInputCommand::UpdateComposition(text.to_string()),
                 |replacement_range| TextInputCommand::UpdateCompositionReplacing {
@@ -206,35 +235,64 @@ impl MacImeSession {
                 },
             )
         };
+        self.events.push_back((event, coordinates));
+        self.events.push_back((
+            TextInputCommand::SetCompositionSelection(marked_selection),
+            None,
+        ));
+        // Forward even an invalid replacement to the editor, but keep the
+        // previous mark for callbacks that arrive before dispatch.
+        if !allowed || (!projected && self.snapshot.is_some() && self.marked_text.is_some()) {
+            return Ok(());
+        }
         self.marked_text = Some(text.to_string());
-        self.events.push_back(event);
-        self.events
-            .push_back(TextInputCommand::SetCompositionSelection(marked_selection));
         self.selected_range = document_ranges.0;
         self.marked_range = document_ranges.1;
         self.caret_range = collapsed_at_end(self.selected_range);
         Ok(())
     }
 
-    fn cancel_composition(&mut self) {
-        if self.marked_text.take().is_some() {
-            self.events.push_back(TextInputCommand::CancelComposition);
-        }
-        self.marked_range = not_found_range();
+    fn needs_preedit_snapshot(&self, event: &TextInputCommand) -> bool {
+        matches!(
+            event,
+            TextInputCommand::BeginComposition(_)
+                | TextInputCommand::BeginCompositionReplacing { .. }
+        ) && self.marked_text.is_some()
     }
 
-    fn commit_marked_text(&mut self) {
-        if let Some(text) = self.marked_text.take() {
-            self.events
-                .push_back(TextInputCommand::CommitComposition(text));
-            self.selected_range = collapsed_at_end(self.marked_range);
-            self.caret_range = self.selected_range;
-            self.marked_range = not_found_range();
+    fn save_preedit_snapshot(&mut self, snapshot: Option<TextInputSnapshot>) {
+        // The focused field and its contents may have changed since the callback.
+        // Replace the old public snapshot; the first sync moves it to the origin.
+        let Some(origin) = &mut self.preedit_origin else {
+            return;
+        };
+        if origin.pending_text.is_none() && self.snapshot == snapshot {
+            return;
+        }
+        self.snapshot = snapshot.and_then(|snapshot| {
+            let (selection, None, caret) = super::ime_state::text_input_ranges(&snapshot).ok()?
+            else {
+                return None;
+            };
+            origin.selection = ns_range(Some(selection));
+            origin.caret = ns_range(Some(caret));
+            Some(snapshot.with_geometry(None))
+        });
+        self.pending_text = None;
+        self.pending_prefix = None;
+        origin.pending_text = None;
+        origin.pending_prefix = None;
+        if self.snapshot.is_none() {
+            self.preedit_origin = None;
         }
     }
 
     fn discard_marked_text(&mut self) -> bool {
         let had_marked_text = self.marked_text.take().is_some();
+        self.pending_text = None;
+        self.masked_batch = None;
+        self.pending_mask = None;
+        self.preedit_origin = None;
         self.marked_range = not_found_range();
         had_marked_text
     }
@@ -271,18 +329,38 @@ impl MacImeSession {
         self.marked_range = marked_range;
         self.caret_range = caret_range;
         self.caret_bounds = caret_bounds;
+        if marked_range == not_found_range() {
+            self.preedit_origin = None;
+        } else if let Some(origin) = &mut self.preedit_origin
+            && origin.snapshot.is_none()
+        {
+            origin.snapshot = self.snapshot.take().map(|old| old.with_geometry(None));
+        }
         self.snapshot = snapshot;
+        // Refresh only an active native mark. A rejected update can leave the
+        // last callback text different from the accepted (possibly masked) text.
+        if (self.marked_text.is_some() || self.pending_mask.is_some())
+            && marked_range != not_found_range()
+        {
+            self.restore_marked_text_from_snapshot();
+        }
+        self.pending_text = None;
+        self.pending_prefix = None;
+        self.masked_batch = None;
+        self.pending_mask = None;
         changed
     }
 
     fn restore_marked_text_from_snapshot(&mut self) {
-        // Only rejected terminal commands restore native composition, after snapshot
-        // ranges have been validated and the logical owner has been restored.
-        self.marked_text = self.snapshot.as_ref().and_then(|snapshot| {
+        // Only the rejected-terminal path may re-arm a cleared native mark.
+        let accepted = self.snapshot.as_ref().and_then(|snapshot| {
             snapshot
                 .composition()
-                .map(|range| snapshot.text()[range.start()..range.end()].to_string())
+                .map(|range| &snapshot.text()[range.start()..range.end()])
         });
+        if self.marked_text.as_deref() != accepted {
+            self.marked_text = accepted.map(str::to_owned);
+        }
     }
 
     fn attributed_substring(&self, range: NSRange) -> Option<(NSRange, String)> {
@@ -320,7 +398,7 @@ impl MacImeSession {
         (self.caret_range, self.caret_bounds)
     }
 
-    fn drain_events(&mut self) -> Vec<TextInputCommand> {
+    fn drain_native_events(&mut self) -> Vec<NativeTextEvent> {
         self.wake_posted = false;
         self.events.drain(..).collect()
     }
@@ -620,8 +698,8 @@ impl RuiContentView {
             .collect()
     }
 
-    pub(crate) fn drain_ime_events(&self) -> Vec<TextInputCommand> {
-        self.ivars().ime.borrow_mut().drain_events()
+    pub(crate) fn drain_ime_events(&self) -> Vec<NativeTextEvent> {
+        self.ivars().ime.borrow_mut().drain_native_events()
     }
 
     /// Wake the window for commands an input method sent outside a key event;
@@ -635,6 +713,19 @@ impl RuiContentView {
         };
         if let Err(err) = post_application_event(window.windowNumber(), MAC_REDRAW_EVENT_DATA) {
             log::error!("failed to wake the window for input method text: {err}");
+        }
+    }
+
+    pub(crate) fn capture_preedit_snapshot(
+        &self,
+        event: &TextInputCommand,
+        snapshot: impl FnOnce() -> Option<TextInputSnapshot>,
+    ) {
+        let ime = &self.ivars().ime;
+        let needed = ime.borrow().needs_preedit_snapshot(event);
+        if needed {
+            let snapshot = snapshot();
+            ime.borrow_mut().save_preedit_snapshot(snapshot);
         }
     }
 
@@ -673,9 +764,9 @@ impl RuiContentView {
     }
 }
 
-pub(crate) fn suppress_key_down_for_ime(
+pub(crate) fn suppress_key_down_for_ime<T>(
     events: &mut Vec<PlatformWindowEvent>,
-    ime_events: &[TextInputCommand],
+    ime_events: &[T],
 ) -> bool {
     if ime_events.is_empty() {
         return false;

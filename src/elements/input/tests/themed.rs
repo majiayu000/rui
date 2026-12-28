@@ -392,3 +392,52 @@ fn themed_input_paints_invalid_border() {
         )
     }));
 }
+
+#[test]
+fn public_password_commands_use_offsets_in_the_original_value() {
+    let id = ElementId::new();
+    let mut presenter = Presenter::with_root(
+        Size::new(240., 80.),
+        input().id(id).password().value("💻ABC"),
+    );
+    presenter.set_focused_element(Some(id));
+
+    // The laptop takes two UTF-16 units in the value and just one mask on screen.
+    let range = Utf16TextRange::new(2, 1).unwrap();
+    let mut send = |command: TextInputCommand, expected: &str| {
+        let (handled, _) =
+            presenter.with_event_context(|root, cx| root.handle_text_input_command(cx, &command));
+        assert!(handled);
+        assert_eq!(presenter.root().get_value(), expected);
+    };
+    send(
+        TextInputCommand::InsertTextReplacing {
+            text: "Z".into(),
+            replacement_range: range,
+        },
+        "💻ZBC",
+    );
+    send(TextInputCommand::Undo, "💻ABC");
+    send(
+        TextInputCommand::BeginCompositionReplacing {
+            text: "n".into(),
+            replacement_range: range,
+        },
+        "💻nBC",
+    );
+    send(
+        TextInputCommand::UpdateCompositionReplacing {
+            text: "ni".into(),
+            replacement_range: range,
+        },
+        "💻niBC",
+    );
+    send(
+        TextInputCommand::CommitCompositionReplacing {
+            text: "你".into(),
+            replacement_range: Utf16TextRange::new(2, 2).unwrap(),
+        },
+        "💻你BC",
+    );
+    send(TextInputCommand::Undo, "💻ABC");
+}

@@ -1,6 +1,7 @@
 //! Events: pointer events and the context elements handle events in.
 
 use super::*;
+use crate::core::text_editing::{TextRange, Utf16TextRange};
 use crate::renderer::Overlay;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +43,42 @@ enum Invalidation {
     Layout,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NativeTextSpan {
+    pub(crate) range: TextRange,
+    // An echoed insertion can follow a grapheme the editor joined to its right.
+    pub(crate) after_join: bool,
+}
+
+/// Only positions of text accepted since the last native snapshot.
+/// A mark can be cancelled, so keep the positions that preceded its begin.
+#[derive(Debug, Default)]
+pub(crate) struct NativeTextRanges {
+    pub(crate) owner: Option<ElementId>,
+    pub(crate) spans: Vec<NativeTextSpan>,
+    pub(crate) before_mark: Option<Vec<NativeTextSpan>>,
+    // A lock cancelled the editor's mark before AppKit finished it.
+    pub(crate) discarding_mark: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum NativeTextCoordinates {
+    Value,
+    // No optimistic native edit to discard or restore if dispatch fails.
+    Unprojected(Rc<RefCell<NativeTextRanges>>),
+    Masked {
+        raw: Option<Utf16TextRange>,
+        accepted: Rc<RefCell<NativeTextRanges>>,
+        // A tentative commit or the next callback that depends on its outcome.
+        check_mark: bool,
+    },
+}
+
+pub(crate) type NativeTextEvent = (TextInputCommand, Option<NativeTextCoordinates>);
+
 pub struct EventContext<'a> {
     pub(crate) bounds: Bounds,
+    pub(crate) native_text: Option<&'a NativeTextEvent>,
     /// Optional absolute-space clip for pointer hit-testing.
     ///
     /// Layout coordinates (`bounds` / `child_bounds`) stay unclipped so nested
@@ -108,6 +143,7 @@ impl<'a> EventContext<'a> {
     ) -> Self {
         Self {
             bounds,
+            native_text: None,
             hit_clip: None,
             hit_suppressed: false,
             force_hit_suppressed: false,
@@ -355,6 +391,7 @@ impl<'a> EventContext<'a> {
             focused: self.focused,
             transferring_focus: self.transferring_focus,
             key_target: self.key_target,
+            native_text: self.native_text,
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
             cursor: Rc::clone(&self.cursor),
@@ -393,6 +430,7 @@ impl<'a> EventContext<'a> {
             focused: self.focused,
             transferring_focus: self.transferring_focus,
             key_target: self.key_target,
+            native_text: self.native_text,
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
             cursor: Rc::clone(&self.cursor),
@@ -511,6 +549,7 @@ impl<'a> EventContext<'a> {
             focused: self.focused,
             transferring_focus: self.transferring_focus,
             key_target: self.key_target,
+            native_text: self.native_text,
             hit_target: self.hit_target,
             previous_hit_target: self.previous_hit_target,
             cursor: Rc::clone(&self.cursor),

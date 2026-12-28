@@ -2,6 +2,18 @@
 
 All notable project changes should be recorded here.
 
+## Unreleased
+
+### Text input
+
+- On macOS, queued input method edits now use the ranges accepted by the
+  editor. Cancelling a composition restores its selection. Ending it keeps
+  the last accepted text, even if a later candidate was rejected.
+- Code that matches every `TextInputCommand` variant needs an arm for
+  `CommitCurrentComposition { .. }`. Finish the existing composition
+  without inserting the text again. `TextInputEvent` callbacks still
+  receive `CommitComposition`.
+
 ## 0.3.0-rc.2
 
 ### Installation
