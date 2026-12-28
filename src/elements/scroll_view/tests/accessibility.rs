@@ -122,6 +122,48 @@ fn scroll_view_accessibility_scroll_position_tracks_scroll_state() {
 }
 
 #[test]
+fn scrollbar_hits_leave_accessibility_bounds_at_the_viewport() {
+    let viewport = Bounds::from_xywh(10.0, 10.0, 100.0, 100.0);
+    let size = Size::new(120.0, 120.0);
+    let view = ElementId::new();
+    let content = ElementId::new();
+    for (direction, thumb, expected) in [
+        (ScrollDirection::Vertical, (106.0, 15.0), (0.0, 300.0)),
+        (ScrollDirection::Horizontal, (15.0, 106.0), (300.0, 0.0)),
+        (ScrollDirection::Both, (106.0, 15.0), (0.0, 300.0)),
+    ] {
+        let mut session = crate::testing::mount(size, |_| {
+            let body = crate::elements::canvas(|_, _| {})
+                .id(content)
+                .w(400.0)
+                .h(400.0)
+                .on_pointer(|_| {});
+            let scrollable = scroll_view()
+                .id(view)
+                .direction(direction)
+                .size(viewport.size)
+                .child(body);
+            crate::elements::div().size(size).p(10.0).child(scrollable)
+        })
+        .expect("mount");
+
+        let tree = session.accessibility_tree().expect("initial tree");
+        assert_eq!(tree.find(view).unwrap().a11y_bounds(), Some(viewport));
+        assert_eq!(session.scene().hit_test(thumb.into()), Some(view));
+        assert!(session.pointer_down(thumb.into()));
+        session.pointer_move(Point::new(106.0, 106.0));
+        session.pointer_up(Point::new(106.0, 106.0));
+
+        let tree = session.accessibility_tree().expect("scrolled tree");
+        let node = tree.find(view).unwrap();
+        assert_eq!(node.a11y_bounds(), Some(viewport));
+        let position = node.a11y_scroll_position().expect("measured");
+        assert_eq!((position.offset_x(), position.offset_y()), expected);
+        assert_eq!(session.scene().hit_test(viewport.center()), Some(content));
+    }
+}
+
+#[test]
 fn accessibility_scroll_action_uses_the_horizontal_axis() {
     let id = ElementId::new();
     let scrollable = scroll_view()
