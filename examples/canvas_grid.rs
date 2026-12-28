@@ -77,13 +77,20 @@ impl View for GridView {
             canvas(move |bounds, painter| {
                 fixed_cells::paint(bounds, painter, cell_width, baseline, sentinel);
                 let grid = painted.borrow();
-                for row in 0..ROWS {
+                for (row, cells) in grid.cells.chunks_exact(COLUMNS).enumerate() {
                     let y = bounds.y() + FIXTURE_HEIGHT + row as f32 * CELL_HEIGHT;
-                    for column in 0..COLUMNS {
+                    let mut column = 0;
+                    // Paint the backgrounds of a glyph and its continuation cells
+                    // together, before the glyph draws across them.
+                    for run in cells.chunk_by(|_, next| next.is_none()) {
                         let x = bounds.x() + column as f32 * cell_width;
-                        let cell = Bounds::from_xywh(x, y, cell_width, CELL_HEIGHT);
-                        painter.fill(cell, cell_color(row, column));
-                        let Some(glyph) = grid.cells[row * COLUMNS + column] else {
+                        for _ in run {
+                            let cell_x = bounds.x() + column as f32 * cell_width;
+                            let cell = Bounds::from_xywh(cell_x, y, cell_width, CELL_HEIGHT);
+                            painter.fill(cell, cell_color(row, column));
+                            column += 1;
+                        }
+                        let Some(glyph) = run[0] else {
                             continue;
                         };
                         let advance = glyph.advance(FONT_SIZE);
@@ -134,4 +141,41 @@ fn main() {
             sentinel,
         },
     );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn wide_glyph_follows_both_cell_backgrounds() {
+    use rui::renderer::Primitive;
+
+    let mut grid = Grid::new();
+    let (cell_width, baseline) = fixed_cells::cell_metrics(&mut grid.resolver);
+    let wide = grid.resolver.resolve('中').expect("a CJK fallback face");
+    let session = rui::testing::mount_view(
+        Size::new(
+            COLUMNS as f32 * cell_width + 32.0,
+            FIXTURE_HEIGHT + ROWS as f32 * CELL_HEIGHT + 32.0,
+        ),
+        GridView {
+            grid: Rc::new(RefCell::new(grid)),
+            cell_width,
+            baseline,
+            sentinel: None,
+        },
+    )
+    .expect("mount grid");
+    let primitives = session.primitives();
+    let first_wide = primitives
+        .iter()
+        .position(|p| matches!(p, Primitive::Glyph { glyph, .. } if *glyph == wide))
+        .expect("first 中");
+    for column in 20..=21 {
+        let color = cell_color(5, column).to_rgba();
+        assert!(
+            primitives[..first_wide].iter().any(|p| matches!(
+                p, Primitive::Quad { background, .. } if *background == color
+            )),
+            "missing background before 中 in column {column}"
+        );
+    }
 }
