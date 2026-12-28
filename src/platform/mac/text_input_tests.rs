@@ -5,15 +5,84 @@ use crate::core::text_editing::{
 };
 use objc2_foundation::{NSNotFound, NSRange};
 
-fn utf16_range(location: usize, length: usize) -> Utf16TextRange {
-    match Utf16TextRange::new(location, length) {
-        Ok(range) => range,
-        Err(err) => panic!("test range construction failed: {err}"),
+impl MacImeSession {
+    fn drain_events(&mut self) -> Vec<TextInputCommand> {
+        self.drain_native_events()
+            .into_iter()
+            .map(|(command, _)| command)
+            .collect()
     }
+}
+
+fn utf16_range(location: usize, length: usize) -> Utf16TextRange {
+    Utf16TextRange::new(location, length).expect("valid UTF-16 test range")
 }
 
 fn selection_event(location: usize, length: usize) -> TextInputCommand {
     TextInputCommand::SetCompositionSelection(utf16_range(location, length))
+}
+
+#[test]
+fn cancelling_a_multiline_mark_keeps_the_public_prefix_until_sync() {
+    use crate::core::{ElementId, Size, presenter::Presenter};
+    use crate::elements::text_area;
+    for (target, expected) in [(not_found_range(), "a\n💻"), (NSRange::new(2, 0), "a\n")] {
+        let owner = ElementId::new();
+        let field = text_area().id(owner).value("a\n💻");
+        let mut p = Presenter::with_root(Size::new(200., 80.), field);
+        p.set_focused_element(Some(owner));
+        let mut s = MacImeSession::default();
+        let mut ime = crate::platform::mac::ime_state::NativeImeState::default();
+        sync_session_snapshot(&mut s, &p, owner);
+        s.set_marked_text("字", NSRange::new(0, 0), target).unwrap();
+        assert!(dispatch_session_events(&mut s, &mut p, &mut ime)[0].0);
+        sync_session_snapshot(&mut s, &p, owner);
+        s.cancel_composition();
+        let r = NSRange::new(0, expected.encode_utf16().count());
+        assert_eq!(s.attributed_substring(r), Some((r, expected.into())));
+    }
+}
+
+#[test]
+fn cancelling_a_replacement_after_hiding_the_value_keeps_masked_offsets() {
+    use crate::elements::input;
+    let (owner, mut p, mut s, mut ime) = batch_tests::session(input().value("💻ABC"));
+    s.set_marked_text("x", NSRange::new(1, 0), NSRange::new(2, 1))
+        .unwrap();
+    assert!(dispatch_session_events(&mut s, &mut p, &mut ime)[0].0);
+    sync_session_snapshot(&mut s, &p, owner);
+    let mut next = input().password().id(owner);
+    next.reconcile_editing_state(p.root_mut());
+    *p.root_mut() = next;
+    sync_session_snapshot(&mut s, &p, owner);
+    s.cancel_composition();
+    let r = NSRange::new(0, 4);
+    assert_eq!(s.attributed_substring(r), Some((r, "••••".into())));
+    s.insert_text("🌱q", not_found_range()).unwrap();
+    s.insert_text("Z", NSRange::new(4, 2)).unwrap();
+    assert!(
+        dispatch_session_events(&mut s, &mut p, &mut ime)
+            .iter()
+            .all(|v| v.0)
+    );
+    assert_eq!(p.root().get_value(), "💻ABCZq");
+}
+
+#[test]
+fn native_replacement_keeps_visibility_at_callback_even_if_sync_runs_before_dispatch() {
+    use crate::elements::input;
+    for (masked, expected) in [(true, "💻AZ"), (false, "💻ZB")] {
+        let field = input().value("💻AB");
+        let (owner, mut p, mut s, mut ime) =
+            batch_tests::session(if masked { field.password() } else { field });
+        s.insert_text("Z", NSRange::new(2, 1)).unwrap();
+        let mut next = if masked { input() } else { input().password() }.id(owner);
+        next.reconcile_editing_state(p.root_mut());
+        *p.root_mut() = next;
+        sync_session_snapshot(&mut s, &p, owner);
+        assert!(dispatch_session_events(&mut s, &mut p, &mut ime)[0].0);
+        assert_eq!(p.root().get_value(), expected);
+    }
 }
 
 #[test]
@@ -152,7 +221,9 @@ fn ime_session_unmark_commits_current_marked_text() {
         vec![
             TextInputCommand::BeginComposition("pending".to_string()),
             selection_event(7, 0),
-            TextInputCommand::CommitComposition("pending".to_string()),
+            TextInputCommand::CommitCurrentComposition {
+                legacy_text: "pending".to_string()
+            },
         ]
     );
     assert!(!session.has_marked_text());
@@ -233,7 +304,9 @@ fn ime_session_keeps_empty_marked_text_until_commit_or_cancel() {
             selection_event(5, 0),
             TextInputCommand::UpdateComposition(String::new()),
             selection_event(0, 0),
-            TextInputCommand::CommitComposition(String::new()),
+            TextInputCommand::CommitCurrentComposition {
+                legacy_text: String::new()
+            },
         ]
     );
 
@@ -353,28 +426,35 @@ fn ime_session_answers_document_substring_range_and_point_queries() {
     }
 }
 
-fn dispatch_session_events(
+fn dispatch_session_events<E: crate::elements::Element>(
     session: &mut MacImeSession,
-    presenter: &mut crate::core::presenter::Presenter<crate::elements::Input>,
+    presenter: &mut crate::core::presenter::Presenter<E>,
     ime_state: &mut crate::platform::mac::ime_state::NativeImeState,
 ) -> Vec<(bool, bool, bool)> {
     session
-        .drain_events()
+        .drain_native_events()
         .iter()
-        .map(|event| {
-            crate::platform::mac::ime_state::dispatch_text_input_event_for_owner(
-                presenter, ime_state, event,
+        .map(|packet| {
+            let event = &packet.0;
+            if session.needs_preedit_snapshot(event) {
+                session.save_preedit_snapshot(
+                    presenter
+                        .focused_element()
+                        .and_then(|owner| presenter.root().text_input_snapshot(owner)),
+                );
+            }
+            crate::platform::mac::ime_state::dispatch_native_text_for_owner(
+                presenter, ime_state, packet,
             )
         })
         .collect()
 }
 
-fn sync_session_snapshot(
+fn sync_session_snapshot<E: crate::elements::Element>(
     session: &mut MacImeSession,
-    presenter: &crate::core::presenter::Presenter<crate::elements::Input>,
+    presenter: &crate::core::presenter::Presenter<E>,
     owner: crate::core::ElementId,
 ) {
-    use crate::elements::element::Element;
     let snapshot = presenter
         .root()
         .text_input_snapshot(owner)
@@ -396,18 +476,9 @@ fn sync_session_snapshot(
 
 #[test]
 fn ime_session_failed_commit_retains_owner_for_update() {
-    use crate::core::presenter::Presenter;
-    use crate::core::{ElementId, Size};
     use crate::elements::{element::Element, input};
-    use crate::platform::mac::ime_state::NativeImeState;
-
-    let owner = ElementId::new();
-    let mut presenter =
-        Presenter::with_root(Size::new(200.0, 80.0), input().id(owner).value("hello"));
-    presenter.set_focused_element(Some(owner));
-    let mut ime_state = NativeImeState::default();
-    let mut session = MacImeSession::default();
-    sync_session_snapshot(&mut session, &presenter, owner);
+    let (owner, mut presenter, mut session, mut ime_state) =
+        batch_tests::session(input().value("hello"));
     session
         .set_marked_text("draft", NSRange::new(5, 0), not_found_range())
         .expect("begin");
@@ -437,24 +508,15 @@ fn ime_session_failed_commit_retains_owner_for_update() {
 
 #[test]
 fn ime_session_failed_commit_restores_marked_text_from_editor() {
-    use crate::core::presenter::Presenter;
-    use crate::core::{ElementId, Size};
     use crate::elements::{element::Element, input};
-    use crate::platform::mac::ime_state::NativeImeState;
-
     for (marked_text, committed_text, replacement) in [
         ("draft", "rejected", NSRange::new(100, 1)),
         ("😀draft", "rejected", NSRange::new(6, 1)),
         ("e\u{301}", "rejected", NSRange::new(5, 1)),
         ("draft", "\n", not_found_range()),
     ] {
-        let owner = ElementId::new();
-        let mut presenter =
-            Presenter::with_root(Size::new(200.0, 80.0), input().id(owner).value("hello"));
-        presenter.set_focused_element(Some(owner));
-        let mut ime_state = NativeImeState::default();
-        let mut session = MacImeSession::default();
-        sync_session_snapshot(&mut session, &presenter, owner);
+        let (owner, mut presenter, mut session, mut ime_state) =
+            batch_tests::session(input().value("hello"));
         session
             .set_marked_text(marked_text, NSRange::new(0, 0), not_found_range())
             .expect("begin");
@@ -539,19 +601,10 @@ fn ime_session_failed_commit_restores_marked_text_from_editor() {
 
 #[test]
 fn ime_session_successful_commit_finishes_both_session_layers() {
-    use crate::core::presenter::Presenter;
-    use crate::core::{ElementId, Size};
     use crate::elements::{element::Element, input};
-    use crate::platform::mac::ime_state::NativeImeState;
-
     for replacement in [not_found_range(), NSRange::new(5, 5)] {
-        let owner = ElementId::new();
-        let mut presenter =
-            Presenter::with_root(Size::new(200.0, 80.0), input().id(owner).value("hello"));
-        presenter.set_focused_element(Some(owner));
-        let mut ime_state = NativeImeState::default();
-        let mut session = MacImeSession::default();
-        sync_session_snapshot(&mut session, &presenter, owner);
+        let (owner, mut presenter, mut session, mut ime_state) =
+            batch_tests::session(input().value("hello"));
         session
             .set_marked_text("draft", NSRange::new(5, 0), not_found_range())
             .expect("begin");
@@ -610,21 +663,13 @@ fn ime_session_invalid_commit_does_not_end_marked_text_before_dispatch() {
 
 #[test]
 fn ime_session_snapshot_does_not_create_marked_text_without_owner() {
-    use crate::core::presenter::Presenter;
-    use crate::core::{ElementId, Size};
     use crate::elements::input;
-    use crate::platform::mac::ime_state::NativeImeState;
-
-    let owner = ElementId::new();
-    let mut presenter =
-        Presenter::with_root(Size::new(200.0, 80.0), input().id(owner).value("hello"));
-    presenter.set_focused_element(Some(owner));
+    let (owner, mut presenter, mut session, mut ime_state) =
+        batch_tests::session(input().value("hello"));
     presenter
         .root_mut()
         .apply_text_input_command(TextInputCommand::BeginComposition("draft".into()))
         .expect("public editor API begins composition independently of native ownership");
-    let mut session = MacImeSession::default();
-    let mut ime_state = NativeImeState::default();
     sync_session_snapshot(&mut session, &presenter, owner);
     assert!(
         !session.has_marked_text(),
@@ -746,5 +791,9 @@ fn ime_session_wakes_once_for_commands_sent_outside_a_key_event() {
     );
 }
 
+#[path = "text_input/batch_tests.rs"]
+mod batch_tests;
+#[path = "text_input/masked_tests.rs"]
+mod masked_tests;
 #[path = "text_input_ownership_tests.rs"]
 mod ownership;

@@ -17,7 +17,7 @@ const MAC_APPLICATION_EVENT_SUBTYPE: i16 = 0;
 
 pub(crate) enum MacWindowEvent {
     Platform(PlatformWindowEvent),
-    Text(TextInputCommand),
+    Text(crate::elements::element::NativeTextEvent),
     Accessibility(MacAccessibilityActionRequest),
     /// Files dragged over the window from another app.
     FileDrag(FileDragEvent),
@@ -41,7 +41,7 @@ impl MacWindowEvent {
     pub(crate) fn into_public_event(self) -> MacPlatformEvent {
         match self {
             Self::Platform(event) => MacPlatformEvent::Platform(event),
-            Self::Text(command) => MacPlatformEvent::Text(command),
+            Self::Text((command, _)) => MacPlatformEvent::Text(command),
             Self::Accessibility(request) => MacPlatformEvent::Accessibility(request),
             Self::FileDrag(event) => MacPlatformEvent::FileDrag(event),
             Self::DisplayTick => MacPlatformEvent::Platform(PlatformWindowEvent::RedrawRequested),
@@ -54,7 +54,7 @@ impl MacWindowEvent {
         match self {
             Self::Platform(event) => Ok(event),
             Self::DisplayTick => Ok(PlatformWindowEvent::RedrawRequested),
-            Self::Text(command) if command_has_lossless_legacy_representation(&command) => {
+            Self::Text((command, _)) if command_has_lossless_legacy_representation(&command) => {
                 let Some(event) = command.into_legacy_event() else {
                     return Err(PlatformWindowError::backend(
                         "macos",
@@ -97,6 +97,7 @@ fn command_has_lossless_legacy_representation(command: &TextInputCommand) -> boo
             | TextInputCommand::BeginComposition(_)
             | TextInputCommand::UpdateComposition(_)
             | TextInputCommand::CommitComposition(_)
+            | TextInputCommand::CommitCurrentComposition { .. }
             | TextInputCommand::CancelComposition
     )
 }

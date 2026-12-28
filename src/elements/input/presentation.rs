@@ -2,7 +2,6 @@ use super::{
     INPUT_CARET_WIDTH, INPUT_HORIZONTAL_PADDING, INPUT_MARKED_UNDERLINE_HEIGHT, Input, InputType,
     PASSWORD_MASK,
 };
-use crate::core::ElementId;
 use crate::core::action::{ActionId, ActionOutcome, StandardAction};
 use crate::core::color::{Color, Rgba};
 use crate::core::event::Modifiers;
@@ -11,7 +10,7 @@ use crate::core::geometry::{Bounds, Edges, Point};
 use crate::core::style::Corners;
 use crate::core::text_editing::{
     TextEditBuffer, TextEditError, TextEditLayout, TextEditOutcome, TextEditPaintStyle,
-    TextInputCommand, TextInputGeometry, TextInputSnapshot, TextRange, TextSelection,
+    TextInputCommand, TextRange, TextSelection,
 };
 use crate::elements::element::{EventContext, PaintContext};
 use crate::renderer::Primitive;
@@ -75,7 +74,7 @@ impl Input {
         if !cx.is_focused(Some(self.id.get())) && !self.state.focused {
             return false;
         }
-        match self.apply_text_input_command(command.clone()) {
+        match self.apply_native_text_input_command(cx, command.clone()) {
             Ok(_) => {
                 cx.request_redraw();
                 true
@@ -214,63 +213,6 @@ impl Input {
         })
     }
 
-    pub(super) fn native_text_input_snapshot(
-        &self,
-        focused: ElementId,
-    ) -> Option<TextInputSnapshot> {
-        (self.id.get() == focused).then(|| {
-            if self.input_type == InputType::Password {
-                let display = self.display_text();
-                let selection = self.state_selection();
-                let anchor = self
-                    .display_offset_for_value_offset(selection.anchor())
-                    .unwrap_or(display.len());
-                let head = self
-                    .display_offset_for_value_offset(selection.head())
-                    .unwrap_or(display.len());
-                let composition = self
-                    .state
-                    .composition_range
-                    .and_then(|range| self.display_range_for_value_range(range));
-                TextInputSnapshot::new(display, TextSelection::new(anchor, head), composition)
-                    .with_editable(self.can_edit())
-                    .with_caret_bounds(self.caret_bounds)
-            } else {
-                TextInputSnapshot::new(
-                    self.state.value.clone(),
-                    self.state_selection(),
-                    self.state.composition_range,
-                )
-                .with_editable(self.can_edit())
-                .with_caret_bounds(self.caret_bounds)
-                .with_geometry(self.native_text_input_geometry())
-            }
-        })
-    }
-
-    pub(super) fn native_text_input_geometry(&self) -> Option<TextInputGeometry> {
-        if self.input_type == InputType::Password {
-            return None;
-        }
-        let layout = self.current_text_layout()?;
-        let display_head = self.display_offset_for_value_offset(self.state_selection().head())?;
-        let caret = match self
-            .visual_caret
-            .filter(|caret| caret.offset() == display_head)
-        {
-            Some(caret) => layout.caret_geometry_for_visual_caret(caret).ok()?,
-            None => layout.caret_for_offset(display_head).ok()?,
-        };
-        let bounds = self.caret_bounds?;
-        Some(
-            TextInputGeometry::new(
-                layout.clone(),
-                Point::new(bounds.x() - caret.position.x, bounds.y() - caret.position.y),
-            )
-            .with_visual_caret(self.visual_caret),
-        )
-    }
-
     pub(super) fn display_offset_for_value_offset(&self, offset: usize) -> Option<usize> {
         if offset > self.state.value.len() || !self.state.value.is_char_boundary(offset) {
             return None;
@@ -289,7 +231,7 @@ impl Input {
         TextRange::new(start, end).ok()
     }
 
-    fn value_offset_for_display_offset(&self, offset: usize) -> Option<usize> {
+    pub(super) fn value_offset_for_display_offset(&self, offset: usize) -> Option<usize> {
         if self.input_type != InputType::Password {
             return (offset <= self.state.value.len() && self.state.value.is_char_boundary(offset))
                 .then_some(offset);

@@ -14,7 +14,11 @@ fn append_test_ime_events(
     let consumed = suppress_key_down_for_ime(platform_events, &commands);
     let mut events = Vec::new();
     append_platform_events(&mut events, std::mem::take(platform_events));
-    events.extend(commands.into_iter().map(MacWindowEvent::Text));
+    events.extend(
+        commands
+            .into_iter()
+            .map(|command| MacWindowEvent::Text((command, None))),
+    );
     (consumed, events)
 }
 
@@ -55,22 +59,22 @@ fn public_mac_poll_event_preserves_rich_text_commands() {
     };
 
     assert!(matches!(
-        MacWindowEvent::Text(command.clone()).into_public_event(),
+        MacWindowEvent::Text((command.clone(),None)).into_public_event(),
         MacPlatformEvent::Text(actual) if actual == command
     ));
     assert!(
-        MacWindowEvent::Text(command)
+        MacWindowEvent::Text((command, None))
             .try_into_platform_event()
             .is_err()
     );
 
     let selection = TextInputCommand::SetCompositionSelection(replacement_range);
     assert!(matches!(
-        MacWindowEvent::Text(selection.clone()).into_public_event(),
+        MacWindowEvent::Text((selection.clone(),None)).into_public_event(),
         MacPlatformEvent::Text(actual) if actual == selection
     ));
     assert!(
-        MacWindowEvent::Text(selection)
+        MacWindowEvent::Text((selection, None))
             .try_into_platform_event()
             .is_err()
     );
@@ -127,7 +131,7 @@ fn native_ime_callbacks_suppress_consumed_key_down_without_duplication() {
     assert!(consumed);
     assert!(matches!(
         &events[..],
-        [MacWindowEvent::Text(TextInputCommand::InsertText(text))] if text == "a"
+        [MacWindowEvent::Text((TextInputCommand::InsertText(text),_))] if text == "a"
     ));
 }
 
@@ -145,7 +149,7 @@ fn native_ime_commit_suppresses_the_raw_confirmation_key() {
     assert!(consumed);
     assert!(matches!(
         &events[..],
-        [MacWindowEvent::Text(TextInputCommand::CommitComposition(text))] if text == "你"
+        [MacWindowEvent::Text((TextInputCommand::CommitComposition(text),_))] if text == "你"
     ));
 }
 
@@ -166,9 +170,9 @@ fn native_ime_callbacks_preserve_full_composition_order() {
     assert!(matches!(
         &events[..],
         [
-            MacWindowEvent::Text(TextInputCommand::BeginComposition(begin)),
-            MacWindowEvent::Text(TextInputCommand::UpdateComposition(update)),
-            MacWindowEvent::Text(TextInputCommand::CancelComposition),
+            MacWindowEvent::Text((TextInputCommand::BeginComposition(begin),_)),
+            MacWindowEvent::Text((TextInputCommand::UpdateComposition(update),_)),
+            MacWindowEvent::Text((TextInputCommand::CancelComposition,_)),
         ] if begin == "你" && update == "你好"
     ));
 }
@@ -185,7 +189,10 @@ fn native_composition_cancel_suppresses_the_raw_escape_key() {
     assert!(consumed);
     assert!(matches!(
         &events[..],
-        [MacWindowEvent::Text(TextInputCommand::CancelComposition)]
+        [MacWindowEvent::Text((
+            TextInputCommand::CancelComposition,
+            _
+        ))]
     ));
 }
 
@@ -209,4 +216,37 @@ fn poll_dequeues_every_event_type_for_input_methods() {
     ] {
         assert!(mask.contains(kind), "{kind:?} is not dequeued");
     }
+}
+
+#[test]
+fn native_ime_unmark_releases_its_owner_and_delivers_one_commit() {
+    use crate::core::text_editing::TextInputEvent;
+    use crate::platform::mac::ime_state::NativeImeState;
+    use crate::platform::window::PlatformImeEvent;
+
+    let owner = ElementId::new();
+    let mut ime = NativeImeState::default();
+    let begin = TextInputCommand::BeginComposition("你好".into());
+    let unmark = TextInputCommand::CommitCurrentComposition {
+        legacy_text: "你好".into(),
+    };
+    assert_eq!(ime.target_for_event(&begin, Some(owner)), Some(owner));
+    assert_eq!(ime.target_for_event(&unmark, None), Some(owner));
+    assert_eq!(ime.target_for_event(&unmark, Some(owner)), None);
+    assert_eq!(
+        unmark.clone().into_legacy_event(),
+        Some(TextInputEvent::CommitComposition("你好".into()))
+    );
+    let mut keys = vec![PlatformWindowEvent::Input(PlatformInputEvent::KeyDown(
+        KeyEvent::new(KeyCode::Enter, Modifiers::none()),
+    ))];
+    let (consumed, mut events) = append_test_ime_events(&mut keys, vec![unmark]);
+    assert!(consumed);
+    assert_eq!(events.len(), 1);
+    assert!(matches!(
+        events.pop().unwrap().try_into_platform_event(),
+        Ok(PlatformWindowEvent::Input(PlatformInputEvent::Ime(
+            PlatformImeEvent::Commit(text)
+        ))) if text == "你好"
+    ));
 }

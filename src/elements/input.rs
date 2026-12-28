@@ -1,5 +1,6 @@
 //! Text input element
 
+mod native;
 mod presentation;
 mod state;
 

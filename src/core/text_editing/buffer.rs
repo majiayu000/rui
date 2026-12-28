@@ -436,6 +436,10 @@ impl TextEditBuffer {
                 self.commit_composition(&text)?;
                 Ok(changed())
             }
+            TextInputCommand::CommitCurrentComposition { .. } => {
+                self.commit_current_composition()?;
+                Ok(changed())
+            }
             TextInputCommand::CommitCompositionReplacing {
                 text,
                 replacement_range,
@@ -620,11 +624,14 @@ impl TextEditBuffer {
         Ok(())
     }
 
+    pub(crate) fn is_single_line(text: &str) -> bool {
+        !text.contains(['\n', '\r'])
+    }
+
     fn ensure_text_allowed(&self, text: &str) -> Result<(), TextEditError> {
-        if !self.multiline && text.contains(['\n', '\r']) {
-            return Err(TextEditError::MultilineDisabled);
-        }
-        Ok(())
+        (self.multiline || Self::is_single_line(text))
+            .then_some(())
+            .ok_or(TextEditError::MultilineDisabled)
     }
 
     fn ensure_valid_range(&self, range: TextRange) -> Result<(), TextEditError> {

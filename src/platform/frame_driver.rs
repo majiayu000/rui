@@ -8,7 +8,9 @@ use crate::core::event::{KeyEvent, Modifiers, ScrollEvent};
 use crate::core::geometry::Size;
 use crate::core::presenter::Presenter;
 use crate::core::text_editing::{TextInputCommand, Utf16TextRange};
-use crate::elements::element::{Element, PointerEvent, PointerEventKind, element_by_id_mut};
+use crate::elements::element::{
+    Element, NativeTextEvent, PointerEvent, PointerEventKind, element_by_id_mut,
+};
 use crate::platform::window::{
     PlatformInputEvent, PlatformMouseEventKind, PlatformWindow, PlatformWindowEvent,
 };
@@ -76,9 +78,10 @@ pub(crate) fn append_input_event(
         }),
         #[cfg(all(target_os = "macos", feature = "metal"))]
         PlatformInputEvent::Ime(event) => {
-            ordered_input_events.push(OrderedInputEvent::Text(
+            ordered_input_events.push(OrderedInputEvent::Text((
                 event.into_text_input_event().into(),
-            ));
+                None,
+            )));
         }
         #[cfg(not(all(target_os = "macos", feature = "metal")))]
         PlatformInputEvent::Ime(_) => {}
@@ -113,7 +116,7 @@ pub(crate) enum OrderedInputEvent {
         event: KeyEvent,
     },
     #[cfg(all(target_os = "macos", feature = "metal"))]
-    Text(TextInputCommand),
+    Text(NativeTextEvent),
     #[cfg(feature = "winit")]
     WinitIme(winit::event::Ime),
     #[cfg(feature = "winit")]
@@ -130,16 +133,17 @@ pub(crate) fn dispatch_text_input_event_to<E: Element>(
     target: ElementId,
     command: &TextInputCommand,
 ) -> (bool, bool) {
-    dispatch_text_input_with_selection(presenter, target, command, None)
+    dispatch_text_input_batch(presenter, target, command, None, None)
 }
 
-/// A winit preedit and its optional selection share one target and one
-/// lookup of the overlays in this layout.
-pub(crate) fn dispatch_text_input_with_selection<E: Element>(
+/// Keep preedit and selection on one target. On macOS, also pass the
+/// original command so a masked field can map its replacement range.
+pub(crate) fn dispatch_text_input_batch<E: Element>(
     presenter: &mut Presenter<E>,
     target: ElementId,
     command: &TextInputCommand,
     selection: Option<Utf16TextRange>,
+    source: Option<&NativeTextEvent>,
 ) -> (bool, bool) {
     // A new modal can cover the focused editor before paint updates focus.
     // Cancellation still has to undo the old owner's provisional text.
@@ -173,7 +177,13 @@ pub(crate) fn dispatch_text_input_with_selection<E: Element>(
             root
         };
         let focused = cx.focused.replace(target);
-        let handled = recipient.handle_text_input_command(cx, command);
+        let handled = if let Some(packet) = source {
+            let mut delivery = cx.with_bounds(cx.layout_bounds());
+            delivery.native_text = Some(packet);
+            recipient.handle_text_input_command(&mut delivery, command)
+        } else {
+            recipient.handle_text_input_command(cx, command)
+        };
         if handled && let Some(range) = selection {
             recipient
                 .handle_text_input_command(cx, &TextInputCommand::SetCompositionSelection(range));

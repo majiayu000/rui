@@ -213,7 +213,7 @@ fn ime_commit_events_are_forwarded_as_text_input_events() {
     );
 
     match ordered_input_events.as_slice() {
-        [OrderedInputEvent::Text(TextInputCommand::CommitComposition(text))] => {
+        [OrderedInputEvent::Text((TextInputCommand::CommitComposition(text), None))] => {
             assert_eq!(text, "你好");
         }
         other => panic!("expected one committed text input event, got {other:?}"),
@@ -254,7 +254,7 @@ fn key_and_text_input_events_preserve_platform_order() {
     assert!(matches!(
         ordered_input_events.as_slice(),
         [
-            OrderedInputEvent::Text(TextInputCommand::CommitComposition(text)),
+            OrderedInputEvent::Text((TextInputCommand::CommitComposition(text), None)),
             OrderedInputEvent::Pointer(pointer, _),
             OrderedInputEvent::Scroll(scroll),
             OrderedInputEvent::Key {
