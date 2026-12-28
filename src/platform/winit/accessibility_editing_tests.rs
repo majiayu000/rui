@@ -316,6 +316,89 @@ fn replace_selected_text_replaces_only_the_selection() {
 }
 
 #[test]
+fn replace_selected_text_respects_the_selection_inside_preedit() {
+    use super::ime::ImeSession;
+    use winit::event::Ime;
+
+    let field = input().id(FIELD).accessibility_label("Name");
+    let mut presenter = Presenter::with_root(SIZE, div().child(field));
+    presenter.set_focused_element(Some(FIELD));
+    let mut session = ImeSession::Waiting(FIELD);
+    session.dispatch(&mut presenter, &Ime::Enabled);
+    let preedit = Ime::Preedit("abc".into(), None);
+    assert!(session.dispatch(&mut presenter, &preedit).0);
+    frame(&mut presenter);
+
+    let mut reader = Reader::new();
+    let tree = reader.read(&presenter);
+    assert!(reader.perform(&mut presenter, select(&tree, FIELD, 1, 2)));
+    let tree = reader.read(&presenter);
+    assert_eq!(node(&tree, FIELD).text_selection().unwrap().text(), "b");
+    let replace = request(
+        FIELD,
+        Action::ReplaceSelectedText,
+        Some(ActionData::Value("x".into())),
+    );
+    assert!(reader.perform(&mut presenter, replace));
+    assert_eq!(value(&presenter, FIELD), "axc");
+    let snapshot = presenter.root().text_input_snapshot(FIELD).unwrap();
+    assert!(snapshot.composition().is_none());
+    assert_eq!(snapshot.selection().head(), 2);
+    assert!(
+        !session
+            .dispatch(&mut presenter, &Ime::Commit("abc".into()))
+            .0
+    );
+    assert_eq!(value(&presenter, FIELD), "axc");
+}
+
+#[test]
+fn replace_selected_text_at_the_end_of_preedit_follows_a_joined_grapheme() {
+    use super::ime::ImeSession;
+    use crate::core::text_editing::{TextInputCommand, TextSelection};
+    use winit::event::Ime;
+
+    let observed = [("💻", "👩\u{200d}"), ("🇳", "🇨")].map(|(suffix, prefix)| {
+        let field = input().id(FIELD).accessibility_label("Name").value(suffix);
+        let mut presenter = Presenter::with_root(SIZE, div().child(field));
+        frame(&mut presenter);
+        let mut reader = Reader::new();
+        let tree = reader.read(&presenter);
+        assert!(reader.perform(&mut presenter, select(&tree, FIELD, 0, 0)));
+        reader.read(&presenter);
+
+        // No new publication or selection between preedit and replacement.
+        let mut session = ImeSession::Waiting(FIELD);
+        session.dispatch(&mut presenter, &Ime::Enabled);
+        let preedit = Ime::Preedit(prefix.into(), None);
+        assert!(session.dispatch(&mut presenter, &preedit).0);
+        let marked = presenter.root().text_input_snapshot(FIELD).unwrap();
+        assert_eq!(marked.selection(), TextSelection::collapsed(prefix.len()));
+        assert_eq!(marked.composition().unwrap().end(), prefix.len());
+
+        let replace = request(
+            FIELD,
+            Action::ReplaceSelectedText,
+            Some(ActionData::Value("x".into())),
+        );
+        let handled = reader.perform(&mut presenter, replace);
+        let edited = presenter.root().text_input_snapshot(FIELD).unwrap();
+        let undo = TextInputCommand::Undo;
+        assert!(
+            presenter
+                .with_event_context(|root, cx| root.handle_text_input_command(cx, &undo))
+                .0
+        );
+        assert_eq!(value(&presenter, FIELD), suffix);
+        (handled, edited.text().to_owned(), edited.composition())
+    });
+    assert_eq!(
+        observed,
+        [(true, "👩‍💻x".into(), None), (true, "🇨🇳x".into(), None)]
+    );
+}
+
+#[test]
 fn a_number_sets_a_slider() {
     let volume = Rc::new(Cell::new(0.0));
     let mut presenter = editing_window(&volume);
