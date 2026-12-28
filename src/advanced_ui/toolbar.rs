@@ -203,7 +203,11 @@ impl Element for Toolbar {
     }
 
     fn text_input_snapshot(&self, focused: ElementId) -> Option<TextInputSnapshot> {
-        self.inner.text_input_snapshot(focused)
+        // The native IME releases a retained editor when its snapshot disappears.
+        self.state
+            .can_activate()
+            .then(|| self.inner.text_input_snapshot(focused))
+            .flatten()
     }
 
     fn handle_window_event(&mut self, event: &crate::core::event::Event) -> bool {

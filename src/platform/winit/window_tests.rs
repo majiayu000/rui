@@ -430,8 +430,9 @@ fn check_inactive_toolbar_input(read_only: bool) {
         p.rebuild_if_needed(&mut app, &mut |_| view(inactive));
         p.layout(size).unwrap();
         assert_eq!(p.focused_element(), Some(field));
+        // Check the dialog directly even when the toolbar hides it from the IME.
         let text = |p: &Presenter<crate::advanced_ui::Toolbar>| {
-            p.root()
+            p.root().children()[0]
                 .text_input_snapshot(field)
                 .unwrap()
                 .text()
@@ -492,12 +493,28 @@ fn a_dialog_inside_selectable_text_can_cancel_the_same_preedit_it_received() {
 
 #[test]
 fn disabling_an_ancestor_cannot_trap_preedit_in_a_dialog() {
+    check_inactive_toolbar(|tools| tools.disabled(true), true);
+}
+
+#[test]
+fn an_inactive_toolbar_releases_preedit_without_an_ime_disabled_event() {
+    check_inactive_toolbar(|tools| tools.disabled(true), false);
+    check_inactive_toolbar(|tools| tools.read_only(true), false);
+}
+
+fn check_inactive_toolbar(
+    deactivate: impl Fn(crate::advanced_ui::Toolbar) -> crate::advanced_ui::Toolbar,
+    send_disabled: bool,
+) {
     use crate::advanced_ui::{dialog, toolbar};
+    use crate::elements::element::element_by_id_mut;
     use crate::elements::selection_scope;
 
     let field = ElementId::new();
-    let view = |disabled| {
-        selection_scope(toolbar("Tools").disabled(disabled).child(dialog(
+    let view = |inactive| {
+        let tools = toolbar("Tools");
+        let tools = if inactive { deactivate(tools) } else { tools };
+        selection_scope(tools.child(dialog(
             "Edit",
             input().id(field).accessibility_label("Name"),
         )))
@@ -514,8 +531,23 @@ fn disabling_an_ancestor_cannot_trap_preedit_in_a_dialog() {
     app.request_window_rebuild();
     p.rebuild_if_needed(&mut app, &mut |_| view(true));
     p.layout(size).unwrap();
-    assert_eq!(p.root().text_input_snapshot(field).unwrap().text(), "拼");
-    ime.dispatch(&mut p, &Ime::Disabled);
+    assert_eq!(p.focused_element(), Some(field));
+    // The editor retains its mark until the platform cancels it.
+    let editor = element_by_id_mut(p.root_mut(), field).unwrap();
+    assert_eq!(editor.text_input_snapshot(field).unwrap().text(), "拼");
+    let owner = p
+        .focused_element()
+        .filter(|id| p.root().text_input_snapshot(*id).is_some());
+    if send_disabled {
+        assert!(ime.dispatch(&mut p, &Ime::Disabled).0);
+    } else {
+        assert_eq!(ime.release_if_focus_changed(&mut p, owner), (true, true));
+    }
+
+    app.request_window_rebuild();
+    p.rebuild_if_needed(&mut app, &mut |_| view(false));
+    p.layout(size).unwrap();
+    assert!(!ime.dispatch(&mut p, &Ime::Commit("迟".into())).0);
     let snapshot = p.root().text_input_snapshot(field).unwrap();
     assert_eq!(snapshot.text(), "");
     assert!(snapshot.composition().is_none());

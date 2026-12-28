@@ -715,7 +715,12 @@ impl AnyElement {
         &self,
         cx: &AccessibilityContext,
     ) -> Result<Vec<AccessibilityNode>, AccessibilityError> {
-        self.inner.accessibility_nodes(cx)
+        match self.inner.accessibility_nodes(cx) {
+            // A malformed sibling cannot revoke a published target's permissions.
+            // Building a tree for publication still reports every error.
+            Err(_) if cx.request_target.is_some_and(|id| !self.contains_id(id)) => Ok(Vec::new()),
+            result => result,
+        }
     }
 }
 

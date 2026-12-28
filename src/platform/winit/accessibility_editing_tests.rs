@@ -237,6 +237,46 @@ fn a_screen_reader_selects_text_and_reads_the_selection_back() {
 }
 
 #[test]
+fn reversing_a_selection_moves_the_screen_reader_caret_to_its_start() {
+    let mut presenter = editing_window(&Rc::new(Cell::new(0.0)));
+    let mut reader = Reader::new();
+    let mut tree = reader.read(&presenter);
+
+    for id in [FIELD, NOTES, READ_ONLY] {
+        // Keep the selected text unchanged. In Notes the endpoints are on different lines.
+        assert!(reader.perform(&mut presenter, select(&tree, id, 1, 4)));
+        tree = reader.read(&presenter);
+        let field = node(&tree, id);
+        let forward = *field.data().text_selection().expect("forward selection");
+        assert_eq!(
+            field.text_selection_focus().unwrap().to_global_usv_index(),
+            4
+        );
+        let reverse = accesskit::TextSelection {
+            anchor: forward.focus,
+            focus: forward.anchor,
+        };
+        let action = request(
+            id,
+            Action::SetTextSelection,
+            Some(ActionData::SetTextSelection(reverse)),
+        );
+        assert!(reader.perform(&mut presenter, action));
+        assert_eq!(
+            selection(&presenter, id),
+            Some(AccessibilityTextRange::new(1, 4))
+        );
+        tree = reader.read(&presenter);
+        let field = node(&tree, id);
+        assert_eq!(
+            field.text_selection_focus().unwrap().to_global_usv_index(),
+            1
+        );
+        assert_eq!(field.data().text_selection(), Some(&reverse));
+    }
+}
+
+#[test]
 fn replace_selected_text_replaces_only_the_selection() {
     let mut presenter = editing_window(&Rc::new(Cell::new(0.0)));
     let mut reader = Reader::new();

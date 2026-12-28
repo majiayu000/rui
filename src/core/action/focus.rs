@@ -4,7 +4,7 @@ use super::{ActionId, SYNC_ACCESSIBILITY_FOCUS_ACTION};
 use crate::core::ElementId;
 use crate::core::accessibility::{AccessibilityContext, AccessibilityNode, AccessibilityRole};
 use crate::elements::Element;
-use crate::elements::element::EventContext;
+use crate::elements::element::{EventContext, element_by_id, implicit_modal_members};
 
 /// Focus the next (or previous) enabled control after the focused one, in
 /// tree order, wrapping around. Returns whether focus moved. Inside an open
@@ -45,8 +45,8 @@ pub(crate) fn move_focus<E: Element>(root: &mut E, cx: &mut EventContext, forwar
     true
 }
 
-/// The controls Tab moves between, in tree order: those inside `scope` when
-/// it is in the tree, else all of them. `None` when the tree cannot say.
+/// The controls Tab moves between, in tree order, limited to the active modal.
+/// A custom modal may paint an overlay without emitting its own semantic node.
 pub(crate) fn focus_order<E: Element>(
     root: &E,
     focused: Option<ElementId>,
@@ -59,17 +59,24 @@ pub(crate) fn focus_order<E: Element>(
             return None;
         }
     };
+    let (nodes, members) = match scope {
+        Some(id) => match find_node(&nodes, id) {
+            Some(node) => (node.a11y_children(), None),
+            // Keep the window's nodes so disabled ancestors still take effect.
+            None => (
+                nodes.as_slice(),
+                Some(implicit_modal_members(root, id, &nodes)?),
+            ),
+        },
+        None => (nodes.as_slice(), None),
+    };
     let mut order = Vec::new();
-    match scope.and_then(|scope| find_node(&nodes, scope)) {
-        Some(scope) => collect_focusable(scope.a11y_children(), &mut order),
-        None => collect_focusable(&nodes, &mut order),
-    }
+    collect_focusable(nodes, members.as_ref(), &mut order);
     Some(order)
 }
 
-/// Whether focus can go back to `id`: it is still in the tree and not
-/// disabled, and is `scope` or inside it when `scope` is in the tree. An
-/// element without an accessibility node counts as enabled, but not as inside.
+/// Focus can return to an enabled element still in the tree if it belongs to
+/// the active modal, if any. A missing accessibility node counts as enabled.
 pub(crate) fn can_refocus<E: Element>(root: &E, id: ElementId, scope: Option<ElementId>) -> bool {
     if !root.contains_id(id) {
         return false;
@@ -85,7 +92,11 @@ pub(crate) fn can_refocus<E: Element>(root: &E, id: ElementId, scope: Option<Ele
         Some(scope) => {
             find_node(std::slice::from_ref(scope), id).is_some_and(AccessibilityNode::a11y_enabled)
         }
-        None => find_node(&nodes, id).is_none_or(AccessibilityNode::a11y_enabled),
+        None => {
+            scope.is_none_or(|scope| {
+                element_by_id(root, scope).is_some_and(|owner| owner.contains_id(id))
+            }) && find_node(&nodes, id).is_none_or(AccessibilityNode::a11y_enabled)
+        }
     }
 }
 
@@ -94,8 +105,10 @@ pub(crate) fn scope_contains<E: Element>(root: &E, scope: ElementId, id: Element
     let Ok(nodes) = root.accessibility_nodes(&AccessibilityContext::new(None)) else {
         return false;
     };
-    find_node(&nodes, scope)
-        .is_some_and(|scope| find_node(std::slice::from_ref(scope), id).is_some())
+    match find_node(&nodes, scope) {
+        Some(node) => find_node(std::slice::from_ref(node), id).is_some(),
+        None => element_by_id(root, scope).is_some_and(|owner| owner.contains_id(id)),
+    }
 }
 
 fn find_node(nodes: &[AccessibilityNode], id: ElementId) -> Option<&AccessibilityNode> {
@@ -134,14 +147,19 @@ fn takes_focus(role: AccessibilityRole) -> bool {
     )
 }
 
-fn collect_focusable(nodes: &[AccessibilityNode], order: &mut Vec<ElementId>) {
+fn collect_focusable(
+    nodes: &[AccessibilityNode],
+    members: Option<&std::collections::HashSet<ElementId>>,
+    order: &mut Vec<ElementId>,
+) {
     for node in nodes {
-        if takes_focus(node.a11y_role()) {
+        if takes_focus(node.a11y_role()) && members.is_none_or(|ids| ids.contains(&node.a11y_id()))
+        {
             if node.a11y_enabled() {
                 order.push(node.a11y_id());
             }
             continue;
         }
-        collect_focusable(node.a11y_children(), order);
+        collect_focusable(node.a11y_children(), members, order);
     }
 }
