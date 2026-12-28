@@ -481,10 +481,6 @@ impl TextMeasureCache {
             return Err(font_io_text_error(error));
         }
 
-        if self.fonts.is_empty() {
-            return Err(TextError::MissingFont);
-        }
-
         if let Some(family) = family
             && !matches!(family, "system" | "default")
             && !self
@@ -509,6 +505,10 @@ impl TextMeasureCache {
                     self.refreshed_missing_families.insert(family.to_string());
                 }
             }
+        }
+
+        if self.fonts.is_empty() {
+            return Err(TextError::MissingFont);
         }
 
         Ok(())
@@ -765,3 +765,14 @@ mod tests;
 
 #[cfg(test)]
 mod bidi_tests;
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "loads Menlo into the process-wide font set; run separately"]
+fn an_empty_font_set_can_find_an_installed_family_by_name() {
+    let mut cache = TextMeasureCache::without_font();
+    let request = TextRequest::new("0", 18.0, 400, Some("Menlo"), 1.2);
+    let plan = cache.shape_single_line(request).expect("installed Menlo");
+    assert_eq!(plan.glyphs()[0].font_family, "Menlo");
+    assert!(cache.unknown_font_families().is_empty());
+}
