@@ -127,11 +127,12 @@ impl FramePipeline {
         E: Element,
         F: FnMut(&mut AppContext) -> E,
     {
-        // The new tree shows everything notified so far, and is the full
-        // build a new window's frame state asks for.
+        // The first build covers changes already applied, but an observer
+        // still waiting to run can change what the new window displays.
         context.frame.needs_rebuild = false;
         context.frame.explicit_rebuild = false;
         context.frame.pending_updates.clear();
+        context.keep_deferred_notifications();
         let mut root = Self::build_recording_reads(context, build_root);
         Self::render_views(&mut root, context, &DirtyViews::default());
         context.frame.dirty = true;
