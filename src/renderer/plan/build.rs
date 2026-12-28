@@ -1,14 +1,14 @@
 //! Planning a frame: the scene becomes instance data and a plan of draws.
 
 use super::frame::{ItemKind, Pages};
-use super::order::Rect;
+use super::order::{Rect, overlaps};
 use super::path_cache::PathPrimitive;
 use super::retained::{damage_scissor, intersect_scissors};
 use super::*;
 use crate::core::geometry::Bounds;
 use crate::elements::fit_bounds;
 use crate::renderer::Scene;
-use crate::renderer::primitives::Primitive;
+use crate::renderer::primitives::{Primitive, Reach};
 use crate::renderer::quad_reach;
 use crate::renderer::text::TextRequest;
 use crate::{ImageFit, ImageSource};
@@ -43,8 +43,11 @@ impl<T> FrameData<T> {
             (scissor.y + scissor.height) as f32,
         ];
         let frame = self.clip_edges.first().copied().unwrap_or(edges);
-        self.clip_bounds
-            .push(simple::clip_bounds(edges, frame, scale_factor));
+        self.clip_bounds.push(simple::clip_bounds(
+            edges,
+            frame,
+            [scale_factor, self.vertical_scale],
+        ));
         self.clip_edges.push(edges);
         (self.scissors.len() - 1) as u32
     }
@@ -53,25 +56,30 @@ impl<T> FrameData<T> {
     // inlined into `push_quad` changed with unrelated code elsewhere in the crate.
     #[inline]
     pub(super) fn push_item(&mut self, kind: ItemKind, clip: u32, rect: Rect, scale_factor: f32) {
-        if let Some(rect) = visible_rect(&self.clip_edges, rect, clip, scale_factor) {
+        if let Some(rect) = visible_rect(
+            &self.clip_edges,
+            rect,
+            clip,
+            [scale_factor, self.vertical_scale],
+        ) {
             self.plan.push(kind, clip, Some(rect));
         }
     }
 
     pub(super) fn push_quad(&mut self, mut quad: GpuQuad, clip: u32, scale_factor: f32) {
+        let scale = [scale_factor, self.vertical_scale];
         let rect = bounds_rect(quad.bounds);
         let start = self.quads.len() as u32;
         // Without branches: most quads are plain and aligned, or most are not.
-        let aligned = quad.is_plain() & simple::on_device_pixels(rect, scale_factor);
+        let aligned = quad.is_plain() & simple::on_device_pixels(rect, scale);
         quad.gradient_params[2] = f32::from(u8::from(aligned));
         self.quads.push(quad);
-        let Some(visible) = visible_rect(&self.clip_edges, rect, clip, scale_factor) else {
+        let Some(visible) = visible_rect(&self.clip_edges, rect, clip, scale) else {
             return;
         };
         // The wgpu shader checks the origin and size. Near a pixel edge
         // they can round differently from the rectangle's two ends.
-        let aligned_for_both_backends =
-            aligned && simple::on_device_pixels(quad.bounds, scale_factor);
+        let aligned_for_both_backends = aligned && simple::on_device_pixels(quad.bounds, scale);
         // Most clips cut nothing the scissor does not; in the others a quad
         // the clip leaves whole needs no clip test.
         let inside = self.clip_bounds[clip as usize].is_none() || visible == rect;
@@ -91,14 +99,14 @@ pub(super) fn visible_rect(
     clip_edges: &[[f32; 4]],
     rect: Rect,
     clip: u32,
-    scale_factor: f32,
+    [sx, sy]: [f32; 2],
 ) -> Option<Rect> {
     let edges = clip_edges[clip as usize];
     let visible = [
-        rect[0].max(edges[0] / scale_factor),
-        rect[1].max(edges[1] / scale_factor),
-        rect[2].min(edges[2] / scale_factor),
-        rect[3].min(edges[3] / scale_factor),
+        rect[0].max(edges[0] / sx),
+        rect[1].max(edges[1] / sy),
+        rect[2].min(edges[2] / sx),
+        rect[3].min(edges[3] / sy),
     ];
     (visible[0] < visible[2] && visible[1] < visible[3]).then_some(visible)
 }
@@ -128,7 +136,7 @@ pub(super) fn union(a: Rect, b: Rect) -> Rect {
 }
 
 /// The device pixels `clip` keeps, or the whole drawable without one.
-fn scissor_rect(clip: Option<Bounds>, scale_factor: f32, drawable_size: Size) -> ScissorRect {
+fn scissor_rect(clip: Option<Bounds>, [sx, sy]: [f32; 2], drawable_size: Size) -> ScissorRect {
     let Some(bounds) = clip else {
         return ScissorRect {
             x: 0,
@@ -148,40 +156,109 @@ fn scissor_rect(clip: Option<Bounds>, scale_factor: f32, drawable_size: Size) ->
 
     // What lies left of or above the drawable is cut off, not moved into it.
     let cut = |start: f32, length: f32| (start.max(0.0), length + start.min(0.0));
-    let device = |value: f32| (value * scale_factor).round().max(0.0) as u64;
+    let device = |value: f32, scale: f32| (value * scale).round().max(0.0) as u64;
     let (left, visible_width) = cut(bounds.x(), bounds.width());
     let (top, visible_height) = cut(bounds.y(), bounds.height());
-    let (x, y) = (device(left), device(top));
-    let (mut width, mut height) = (device(visible_width), device(visible_height));
-
-    let max_w = drawable_size.width as u64;
-    let max_h = drawable_size.height as u64;
-
-    if x + width > max_w {
-        width = max_w.saturating_sub(x);
-    }
-    if y + height > max_h {
-        height = max_h.saturating_sub(y);
-    }
+    let (x, y) = (device(left, sx), device(top, sy));
+    let remaining_width = (drawable_size.width as u64).saturating_sub(x);
+    let remaining_height = (drawable_size.height as u64).saturating_sub(y);
 
     ScissorRect {
         x,
         y,
-        width,
-        height,
+        width: device(visible_width, sx).min(remaining_width),
+        height: device(visible_height, sy).min(remaining_height),
     }
+}
+
+/// A full redraw can clear the attachment and reuse planned pictures.
+/// Include both rounded projections when choosing the rows to clear.
+fn partial_damage(
+    damage: Bounds,
+    viewport: Bounds,
+    scale_factor: f32,
+    drawable_size: Size,
+) -> Option<ScissorRect> {
+    let mut rect = damage_scissor(damage, scale_factor, drawable_size);
+    if !damage.is_empty() && rect.height < drawable_size.height as u64 && viewport.height() > 0. {
+        let vertical = drawable_size.height / viewport.height();
+        if vertical != scale_factor {
+            let vertices = damage_scissor(damage, vertical, drawable_size);
+            let bottom = (rect.y + rect.height).max(vertices.y + vertices.height);
+            rect.y = rect.y.min(vertices.y);
+            rect.height = bottom - rect.y;
+        }
+    }
+    let full_pixels = rect.x == 0
+        && rect.y == 0
+        && Size::new(rect.width as f32, rect.height as f32) == drawable_size;
+    let full =
+        !damage.is_empty() && !drawable_size.is_empty() && (damage == viewport || full_pixels);
+    (!full).then_some(rect)
 }
 
 /// Where a walk through a scene's primitives is: what is seen, and the clips.
 pub(super) struct Walk {
     pub viewport: Bounds,
-    /// In a retained frame, the damage, which is all that is drawn.
-    pub redrawn: Option<Bounds>,
+    /// What the current clip and damage leave visible to the planner.
+    visible: Option<Bounds>,
+    /// Pictures and images can introduce a separately rounded clip.
+    nested: Option<Bounds>,
     pub scale_factor: f32,
     pub drawable_size: Size,
+    clip_vertical_scale: f32,
     pub clip_stack: Vec<Bounds>,
     /// The frame's clip in effect.
     pub clip: u32,
+}
+
+impl Walk {
+    fn set_clip<T>(&mut self, frame: &mut FrameData<T>) {
+        let bounds = self.clip_stack.last().copied();
+        let sx = self.scale_factor;
+        let sy = frame.vertical_scale;
+        let clip = scissor_rect(bounds, [sx, self.clip_vertical_scale], self.drawable_size);
+        self.clip = frame.push_clip(clip, sx);
+        // A child clip recomputes its size from the intersected endpoints.
+        // That can round up to a pixel even when the parent's size did not.
+        let bounds = bounds.unwrap_or(self.viewport);
+        if bounds.intersection(&self.viewport).is_none() {
+            self.visible = None;
+            self.nested = None;
+            return;
+        }
+        let visible_at = |sy: f32| match frame.damage {
+            None => Some(bounds),
+            Some(d) if d.width == 0 || d.height == 0 => None,
+            Some(d) => {
+                // Rounding a clip's origin and size separately can extend
+                // its right or bottom by one pixel, even past its parent.
+                // Keep the logical test a full redraw would apply.
+                let overlap = |extra: f32| {
+                    bounds.intersection(&Bounds::from_xywh(
+                        (d.x as f32 - extra) / sx,
+                        (d.y as f32 - extra) / sy,
+                        (d.width as f32 + extra) / sx,
+                        (d.height as f32 + extra) / sy,
+                    ))
+                };
+                overlap(0.).or_else(|| overlap(1.))
+            }
+        };
+        let visible = visible_at(sy);
+        // A fitted image can extend past its container, even inside a picture.
+        // Test both the vertex and clip projections before rejecting it.
+        self.nested = if frame.damage.is_none() || self.clip_vertical_scale == sy {
+            visible
+        } else {
+            match (visible, visible_at(self.clip_vertical_scale)) {
+                (Some(a), Some(b)) => Some(a.union(&b)),
+                (a, b) => a.or(b),
+            }
+        };
+        let scissor = frame.scissors[self.clip as usize];
+        self.visible = visible.filter(|_| scissor.width != 0 && scissor.height != 0);
+    }
 }
 
 impl<T: Clone> FramePlanner<T> {
@@ -200,28 +277,30 @@ impl<T: Clone> FramePlanner<T> {
     ) -> Result<(), RendererError> {
         frame.clear();
         self.path_cache.sync_arena(frame);
-        frame.damage = damage.map(|damage| damage_scissor(damage, scale_factor, drawable_size));
-        // The damage as the device pixels it covers, which is what gets drawn.
-        let redrawn = frame.damage.map(|scissor| {
-            Bounds::from_xywh(
-                scissor.x as f32 / scale_factor,
-                scissor.y as f32 / scale_factor,
-                scissor.width as f32 / scale_factor,
-                scissor.height as f32 / scale_factor,
-            )
-        });
+        let viewport = Bounds::from_xywh(0.0, 0.0, viewport_size.width, viewport_size.height);
+        frame.damage =
+            damage.and_then(|d| partial_damage(d, viewport, scale_factor, drawable_size));
+        let vertical = drawable_size.height / viewport_size.height;
+        frame.vertical_scale = vertical;
+        // Keep the same half-pixel rounding on both axes when that scale
+        // produces both extents. Otherwise a full-height clip can miss rows.
+        let clip_vertical_scale =
+            if (viewport_size.height * scale_factor).round() == drawable_size.height {
+                scale_factor
+            } else {
+                vertical
+            };
         let mut walk = Walk {
-            viewport: Bounds::from_xywh(0.0, 0.0, viewport_size.width, viewport_size.height),
-            redrawn,
+            viewport,
+            visible: None,
+            nested: None,
             scale_factor,
             drawable_size,
+            clip_vertical_scale,
             clip_stack: Vec::new(),
             clip: 0,
         };
-        walk.clip = frame.push_clip(
-            scissor_rect(None, scale_factor, drawable_size),
-            scale_factor,
-        );
+        walk.set_clip(frame);
         for primitive in scene.primitives() {
             self.build_primitive(frame, primitive, &mut walk, upload)?;
         }
@@ -247,7 +326,7 @@ impl<T: Clone> FramePlanner<T> {
                     .iter()
                     .map(|glyph| bounds_rect(glyph.bounds))
                     .reduce(union)?;
-                visible_rect(clip_edges, rect, clip, scale_factor)
+                visible_rect(clip_edges, rect, clip, [scale_factor, vertical])
             },
         );
         Ok(())
@@ -275,12 +354,16 @@ impl<T: Clone> FramePlanner<T> {
         walk: &mut Walk,
         upload: &impl TextureUpload<Texture = T>,
     ) -> Result<(), RendererError> {
-        // Nothing a primitive outside the current clip draws can be seen,
-        // nor, in a retained frame, anything outside the damage.
-        let visible = walk.clip_stack.last().copied().unwrap_or(walk.viewport);
-        let visible = match walk.redrawn {
-            Some(redrawn) => visible.intersection(&redrawn),
-            None => Some(visible),
+        let visible = match primitive {
+            Primitive::Picture { .. }
+            | Primitive::Image {
+                fit: ImageFit::Cover | ImageFit::None,
+                ..
+            } => walk.nested,
+            // Other fits stay inside their container. Its independent
+            // rounding still matters if the outer scissor missed the edge.
+            Primitive::Image { .. } => walk.visible.or(walk.nested),
+            _ => walk.visible,
         };
         // A path is found among the kept ones before its reach is measured, and
         // a quad, the most common primitive, is tested where it is built.
@@ -292,7 +375,25 @@ impl<T: Clone> FramePlanner<T> {
                 | Primitive::Quad { .. }
         );
         if culled && !visible.is_some_and(|visible| primitive.may_touch(&visible)) {
-            return Ok(());
+            if !matches!(primitive, Primitive::Picture { .. })
+                || visible.is_none()
+                || walk.clip_stack.is_empty()
+            {
+                return Ok(());
+            }
+            // Paths test device pixels. A clip inside the picture can
+            // round its origin and size up separately, extending the
+            // parent's right or bottom edge by one pixel.
+            let Reach::Within(b) = primitive.reach() else {
+                return Ok(());
+            };
+            let sx = walk.scale_factor;
+            let sy = frame.vertical_scale;
+            let reach = [b.x() * sx, b.y() * sy, b.max_x() * sx, b.max_y() * sy];
+            let [x, y, right, bottom] = frame.clip_edges[walk.clip as usize];
+            if !overlaps(reach, [x, y, right + 1., bottom + 1.]) {
+                return Ok(());
+            }
         }
         match primitive {
             Primitive::Shadow {
@@ -390,7 +491,7 @@ impl<T: Clone> FramePlanner<T> {
                     *opacity,
                     walk.clip,
                     walk.clip_stack.last().copied(),
-                    walk.scale_factor,
+                    [walk.scale_factor, walk.clip_vertical_scale],
                     walk.drawable_size,
                     upload,
                 )?;
@@ -453,7 +554,8 @@ impl<T: Clone> FramePlanner<T> {
                     color: *color,
                     stroke_width: *stroke_width,
                 };
-                self.build_path_primitive(frame, path, visible, walk.clip, walk.scale_factor)?;
+                let scale = [walk.scale_factor, frame.vertical_scale];
+                self.build_path_primitive(frame, path, visible, walk.clip, scale)?;
             }
             Primitive::Picture { picture, offset } => {
                 self.build_picture(frame, picture, *offset, walk, upload)?;
@@ -466,25 +568,11 @@ impl<T: Clone> FramePlanner<T> {
                     *bounds
                 };
                 walk.clip_stack.push(new_clip);
-                walk.clip = frame.push_clip(
-                    scissor_rect(
-                        walk.clip_stack.last().copied(),
-                        walk.scale_factor,
-                        walk.drawable_size,
-                    ),
-                    walk.scale_factor,
-                );
+                walk.set_clip(frame);
             }
             Primitive::PopClip => {
                 walk.clip_stack.pop();
-                walk.clip = frame.push_clip(
-                    scissor_rect(
-                        walk.clip_stack.last().copied(),
-                        walk.scale_factor,
-                        walk.drawable_size,
-                    ),
-                    walk.scale_factor,
-                );
+                walk.set_clip(frame);
             }
         }
         Ok(())
@@ -501,11 +589,17 @@ impl<T: Clone> FramePlanner<T> {
         opacity: f32,
         clip: u32,
         current_clip: Option<Bounds>,
-        scale_factor: f32,
+        clip_scale: [f32; 2],
         drawable_size: Size,
         upload: &impl TextureUpload<Texture = T>,
     ) -> Result<(), RendererError> {
+        let scale_factor = clip_scale[0];
+        let empty = |s: ScissorRect| s.width == 0 || s.height == 0;
+        let outer_empty = empty(frame.scissors[clip as usize]);
         if let ImageSource::Texture(id) = source {
+            if outer_empty {
+                return Ok(());
+            }
             let Some(texture) = self.textures.get(*id).cloned() else {
                 log::warn!("missing external texture {id}; rendering broken-image fallback");
                 self.push_broken_image_fallback(
@@ -530,6 +624,17 @@ impl<T: Clone> FramePlanner<T> {
             return Ok(());
         }
 
+        let container = current_clip.map_or(*bounds, |outer| {
+            outer.intersection(bounds).unwrap_or_default()
+        });
+        let image_clip = frame.push_clip(
+            scissor_rect(Some(container), clip_scale, drawable_size),
+            scale_factor,
+        );
+        // A broken image uses the outer clip. Skip loading only if neither can draw.
+        if outer_empty && empty(frame.scissors[image_clip as usize]) {
+            return Ok(());
+        }
         let entry = match self.image_cache.resolve(source) {
             Ok(entry) => entry,
             Err(err) if err.is_pressure() => return Err(err.into()),
@@ -552,19 +657,6 @@ impl<T: Clone> FramePlanner<T> {
                 .ensure(entry.handle.id.as_u32(), entry.size, &entry.pixels, upload)?;
 
         let dest_bounds = fit_bounds(*bounds, entry.size, fit);
-
-        // Clip to container for cover/contain
-        let container_clip = if let Some(prev) = current_clip {
-            prev.intersection(bounds)
-                .unwrap_or(Bounds::from_xywh(0.0, 0.0, 0.0, 0.0))
-        } else {
-            *bounds
-        };
-        let image_clip = frame.push_clip(
-            scissor_rect(Some(container_clip), scale_factor, drawable_size),
-            scale_factor,
-        );
-
         let instance = GpuImage::new(dest_bounds, corner_radii, [1.0, 1.0, 1.0, 1.0], opacity);
         let rect = bounds_rect(instance.bounds);
         frame.images.push(ImageDraw {
@@ -586,6 +678,8 @@ impl<T: Clone> FramePlanner<T> {
         clip: u32,
         scale_factor: f32,
     ) {
+        // Stop recording this picture so the next frame retries the image.
+        frame.recording = false;
         let alpha = opacity.clamp(0.0, 1.0);
         let quad = GpuQuad::solid(
             bounds,
@@ -701,20 +795,4 @@ impl<T: Clone> FramePlanner<T> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn edges(clip: Bounds) -> [u64; 4] {
-        let rect = scissor_rect(Some(clip), 2.0, Size::new(200.0, 100.0));
-        [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height]
-    }
-
-    #[test]
-    fn a_clip_past_the_left_or_top_ends_where_its_bounds_do() {
-        let clip = Bounds::from_xywh;
-        assert_eq!(edges(clip(-10.0, -5.0, 30.0, 25.0)), [0, 0, 40, 40]);
-        assert_eq!(edges(clip(-30.0, 5.0, 20.0, 10.0))[2], 0, "all of it past");
-        assert_eq!(edges(clip(10.0, 5.0, 30.0, 25.0)), [20, 10, 80, 60]);
-        assert_eq!(edges(clip(90.0, 40.0, 30.0, 25.0)), [180, 80, 200, 100]);
-    }
-}
+mod tests;

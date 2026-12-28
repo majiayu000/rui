@@ -7,7 +7,7 @@ fn geometry(points: &[(f32, f32)], stroke_width: Option<f32>) -> PathGeometry {
     let vertices: Vec<PathVertex> = points.iter().map(|&(x, y)| PathVertex::new(x, y)).collect();
     let mut geometry = PathGeometry::default();
     geometry
-        .set(&vertices, [0.0; 2], stroke_width, 1.0)
+        .set(&vertices, [0.0; 2], stroke_width, [1.0; 2])
         .expect("valid path");
     geometry
 }
@@ -131,7 +131,14 @@ fn tiled_with(
     scratch: &mut TileScratch,
 ) -> (Vec<GpuPathTile>, Vec<[f32; 4]>) {
     let (mut tiles, mut edges) = (Vec::new(), Vec::new());
-    geometry.push_tiles(Rgba::WHITE, 1.0, visible, scratch, &mut tiles, &mut edges);
+    geometry.push_tiles(
+        Rgba::WHITE,
+        [1.0; 2],
+        visible,
+        scratch,
+        &mut tiles,
+        &mut edges,
+    );
     (tiles, edges)
 }
 
@@ -300,7 +307,7 @@ fn kept_tiles_match_new_ones_in_the_new_color() {
         kept.begin_frame();
         // Something drawn first, so edge offsets must move.
         let (mut tiles, mut edges) = (Vec::new(), vec![[0.0; 4]; frame]);
-        kept.push(&path, red, 1.0, visible, &mut tiles, &mut edges);
+        kept.push(&path, red, [1.0; 2], visible, &mut tiles, &mut edges);
         assert_eq!(tiles.len(), fresh.len());
         assert_eq!(&edges[frame..], &fresh_edges[..]);
         for (tile, new) in tiles.iter().zip(&fresh) {
@@ -320,18 +327,18 @@ fn kept_tiles_match_new_ones_in_the_new_color() {
 fn invalid_paths_fail_explicitly() {
     let mut geometry = PathGeometry::default();
     let point = [PathVertex::new(0.0, 0.0)];
-    assert!(geometry.set(&point, [0.0; 2], None, 1.0).is_err());
-    assert!(geometry.set(&point, [0.0; 2], Some(1.0), 1.0).is_err());
+    assert!(geometry.set(&point, [0.0; 2], None, [1.0; 2]).is_err());
+    assert!(geometry.set(&point, [0.0; 2], Some(1.0), [1.0; 2]).is_err());
     let line = [PathVertex::new(0.0, 0.0), PathVertex::new(1.0, 1.0)];
-    assert!(geometry.set(&line, [0.0; 2], Some(0.0), 1.0).is_err());
+    assert!(geometry.set(&line, [0.0; 2], Some(0.0), [1.0; 2]).is_err());
     let same = [PathVertex::new(1.0, 1.0), PathVertex::new(1.0, 1.0)];
-    assert!(geometry.set(&same, [0.0; 2], Some(1.0), 1.0).is_err());
+    assert!(geometry.set(&same, [0.0; 2], Some(1.0), [1.0; 2]).is_err());
     let nan = [
         PathVertex::new(0.0, 0.0),
         PathVertex::new(f32::NAN, 1.0),
         PathVertex::new(1.0, 0.0),
     ];
-    assert!(geometry.set(&nan, [0.0; 2], None, 1.0).is_err());
+    assert!(geometry.set(&nan, [0.0; 2], None, [1.0; 2]).is_err());
 }
 
 #[test]
@@ -642,4 +649,31 @@ fn extreme_edges_outside_the_clip_do_not_enter_any_column() {
     let (tiles, edges) = tiled(&path, [0.0, 0.0, 100.0, 100.0]);
     assert!(edges.is_empty());
     assert_eq!(tile_coverage(&tiles, &edges, [50.5, 50.5]), 1.0);
+}
+
+#[test]
+fn stroke_width_projects_with_the_outline() {
+    let mut path = PathGeometry::default();
+    let line = [PathVertex::new(4., 6.), PathVertex::new(10., 6.)];
+    path.set(&line, [0.; 2], Some(2.), [2., 1.]).unwrap();
+    assert_eq!(path.bounds, [7., 4., 21., 8.]);
+}
+
+#[test]
+fn matching_device_edges_still_need_the_vertical_scale_for_logical_tiles() {
+    let path = geometry(&[(3., 5.), (19., 6.), (8., 13.)], None);
+    let mut kept = PathTiles::default();
+    for sy in [1., 1., 2., 2.] {
+        kept.begin_frame();
+        let mut tiles = Vec::new();
+        kept.push(
+            &path,
+            Rgba::WHITE,
+            [1., sy],
+            [0., 0., 80., 80.],
+            &mut tiles,
+            &mut Vec::new(),
+        );
+        assert_eq!(tiles[0].bounds, [2., 4. / sy, 18., 10. / sy]);
+    }
 }

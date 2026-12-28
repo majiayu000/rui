@@ -129,19 +129,28 @@ impl HitIndex {
         let y1 = bounds.origin.y;
         let x2 = x1 + bounds.size.width;
         let y2 = y1 + bounds.size.height;
+        // A reversed horizontal span would leave a tall grid of empty rows.
+        if x2 < x1 {
+            return;
+        }
         let (Some((cx1, cy1)), Some((cx2, cy2))) = (Self::cell_of(x1, y1), Self::cell_of(x2, y2))
         else {
             self.oversized.push(location);
             return;
         };
-        let span = |from: i32, to: i32| (i64::from(to) - i64::from(from) + 1).max(0);
-        if span(cx1, cx2) * span(cy1, cy2) > HIT_MAX_CELLS_PER_REGION {
+        // Each span fits in i64, but their product may not. Bound the
+        // positive column count before multiplying by the number of rows.
+        let span = |from: i32, to: i32| i64::from(to) - i64::from(from) + 1;
+        let columns = span(cx1, cx2);
+        if columns > HIT_MAX_CELLS_PER_REGION || columns * span(cy1, cy2) > HIT_MAX_CELLS_PER_REGION
+        {
             self.oversized.push(location);
             return;
         }
-        for cy in cy1..=cy2 {
-            for cx in cx1..=cx2 {
-                self.cells.entry((cx, cy)).or_default().push(location);
+        for dy in 0..span(cy1, cy2) {
+            for dx in 0..columns {
+                let cell = (cx1 + dx as i32, cy1 + dy as i32);
+                self.cells.entry(cell).or_default().push(location);
             }
         }
     }
@@ -166,4 +175,51 @@ pub(super) fn topmost<'a>(
         .filter(|region| region.contains(point))
         .max_by_key(|region| (region.z_index, region.order))
         .map(|region| region.id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::renderer::Scene;
+
+    #[test]
+    fn grid_limit_counts_inclusive_edges_and_skips_inverted_boxes() {
+        let mut index = HitIndex::default();
+        let row = |width| Bounds::from_xywh(0.0, 0.0, width, 0.0);
+        let limit = HIT_MAX_CELLS_PER_REGION as f32;
+        index.insert((0, 0), row((limit - 1.0) * HIT_CELL_WIDTH));
+        index.insert((0, 1), row(limit * HIT_CELL_WIDTH));
+        index.insert((0, 2), Bounds::from_xywh(1.0, 0.0, -1.0, 10.0));
+        assert_eq!(index.cells.len(), HIT_MAX_CELLS_PER_REGION as usize);
+        assert_eq!(index.oversized, [(0, 1)]);
+        assert_eq!(index.candidates(Point::ZERO).count(), 2);
+    }
+
+    #[test]
+    fn huge_in_grid_region_keeps_inclusive_edges_and_overlay_order() {
+        // Both corners fit the grid, but the cell count exceeds i64::MAX.
+        let x = 1_600_000_000.0 * HIT_CELL_WIDTH;
+        let y = 1_600_000_000.0 * HIT_CELL_HEIGHT;
+        let background = ElementId::from(1);
+        let overlay = ElementId::from(2);
+        let mut scene = Scene::new();
+        scene.register_hit_region(background, Bounds::from_xywh(-x, -y, 2.0 * x, 2.0 * y));
+        scene.register_hit_region(overlay, Bounds::from_xywh(0.0, 0.0, 10.0, 10.0));
+
+        let mut index = HitIndex::default();
+        index.build(scene.layers());
+        assert_eq!(index.oversized, [(0, 0)]);
+        assert_eq!(index.cells.len(), 1);
+        for point in [
+            Point::ZERO,
+            Point::new(-x, -y),
+            Point::new(x, y),
+            Point::new(1.1 * x, y),
+        ] {
+            let candidates = index
+                .candidates(point)
+                .map(|(layer, slot)| &scene.layers()[layer].hit_regions()[slot]);
+            assert_eq!(topmost(candidates, point), scene.hit_test(point));
+        }
+    }
 }

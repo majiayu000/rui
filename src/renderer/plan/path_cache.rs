@@ -10,6 +10,7 @@
 
 use super::build::bounds_rect;
 use super::frame::{ItemKind, Pages};
+use super::order::{Rect, overlaps};
 use super::path::{GpuPathTile, HashKeyed, PathGeometry};
 use super::path_arena::PathArena;
 use super::sprites::{SpriteCell, SpriteLookup};
@@ -31,7 +32,7 @@ pub(super) struct PathKey {
     vertices: usize,
     offset: [u32; 2],
     stroke_width: Option<u32>,
-    scale_factor: u32,
+    scale_factor: [u32; 2],
 }
 
 impl PathKey {
@@ -39,13 +40,13 @@ impl PathKey {
         vertices: &Arc<[PathVertex]>,
         offset: Point,
         stroke_width: Option<f32>,
-        scale_factor: f32,
+        scale_factor: [f32; 2],
     ) -> Self {
         Self {
             vertices: Arc::as_ptr(vertices) as *const PathVertex as usize,
             offset: [offset.x.to_bits(), offset.y.to_bits()],
             stroke_width: stroke_width.map(f32::to_bits),
-            scale_factor: scale_factor.to_bits(),
+            scale_factor: scale_factor.map(f32::to_bits),
         }
     }
 
@@ -53,7 +54,8 @@ impl PathKey {
         let mut hash = (self.vertices as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         for word in [
             u64::from(self.offset[0]) << 32 | u64::from(self.offset[1]),
-            u64::from(self.stroke_width.unwrap_or(u32::MAX)) << 32 | u64::from(self.scale_factor),
+            u64::from(self.stroke_width.unwrap_or(u32::MAX) ^ self.scale_factor[1]) << 32
+                | u64::from(self.scale_factor[0]),
         ] {
             hash = (hash ^ word)
                 .wrapping_mul(0xff51_afd7_ed55_8ccd)
@@ -166,8 +168,11 @@ impl<T: Clone> FramePlanner<T> {
         path: PathPrimitive<'_>,
         visible: Option<Bounds>,
         clip: u32,
-        scale_factor: f32,
+        scale_factor: [f32; 2],
     ) -> Result<(), RendererError> {
+        // A separately rounded clip origin and size can keep a pixel past
+        // the logical edge. Test both fresh and kept paths against that clip.
+        let visible = visible.map(|_| frame.clip_edges[clip as usize]);
         let key = PathKey::new(path.vertices, path.offset, path.stroke_width, scale_factor);
         let hash = key.hash();
         let cache = &mut self.path_cache;
@@ -180,7 +185,16 @@ impl<T: Clone> FramePlanner<T> {
             None => {
                 let reach = path_reach(path.vertices, path.offset, path.stroke_width);
                 let seen = match (reach, visible) {
-                    (Reach::Within(reach), Some(visible)) => reach.intersects(&visible),
+                    (Reach::Within(reach), Some(visible)) => {
+                        let [sx, sy] = scale_factor;
+                        let rect = [
+                            reach.x() * sx,
+                            reach.y() * sy,
+                            (reach.x() + reach.width()) * sx,
+                            (reach.y() + reach.height()) * sy,
+                        ];
+                        overlaps(rect, visible)
+                    }
                     (Reach::Nothing, _) | (_, None) => false,
                     (Reach::Unbounded, Some(_)) => true,
                 };
@@ -250,22 +264,17 @@ impl<T: Clone> FramePlanner<T> {
         hash: u64,
         index: usize,
         color: Rgba,
-        visible: Option<Bounds>,
+        visible: Option<Rect>,
         clip: u32,
-        scale_factor: f32,
+        scale_factor: [f32; 2],
     ) -> Result<(), RendererError> {
         let cache = &mut self.path_cache;
         let kept = &mut cache.kept.get_mut(&hash).expect("kept path")[index];
         kept.last_used = cache.frame;
-        let Some(visible) = visible else {
+        let Some(visible_edges) = visible else {
             return Ok(());
         };
-        let [x0, y0, x1, y1] = kept.geometry.bounds.map(|value| value / scale_factor);
-        if x1 < visible.x()
-            || y1 < visible.y()
-            || x0 > visible.x() + visible.width()
-            || y0 > visible.y() + visible.height()
-        {
+        if !overlaps(kept.geometry.bounds, visible_edges) {
             return Ok(());
         }
         if let KeptSprite::Placed(slot, generation, cell) = kept.sprite {
@@ -291,7 +300,6 @@ impl<T: Clone> FramePlanner<T> {
 
         let cache = &mut self.path_cache;
         let kept = &mut cache.kept.get_mut(&hash).expect("kept path")[index];
-        let visible_edges = frame.clip_edges[clip as usize];
         let start = frame.path_tiles.len() as u32;
         let base = frame.path_edges.len() as u32;
         let fresh = kept
@@ -394,7 +402,7 @@ impl<T: Clone> FramePlanner<T> {
             pages: Pages::default(),
             simple: false,
         };
-        frame.push_item(kind, clip, rect, scale_factor);
+        frame.push_item(kind, clip, rect, scale_factor[0]);
         Ok(())
     }
 
@@ -450,7 +458,7 @@ impl<T: Clone> FramePlanner<T> {
         cell: SpriteCell,
         color: Rgba,
         clip: u32,
-        scale_factor: f32,
+        scale_factor: [f32; 2],
     ) -> Result<(), RendererError> {
         let (page_width, page_height) =
             self.text_cache
@@ -462,10 +470,10 @@ impl<T: Clone> FramePlanner<T> {
         let rect = slot.rect;
         let sprite = GpuGlyph {
             bounds: [
-                cell.origin[0] / scale_factor,
-                cell.origin[1] / scale_factor,
-                cell.width as f32 / scale_factor,
-                cell.height as f32 / scale_factor,
+                cell.origin[0] / scale_factor[0],
+                cell.origin[1] / scale_factor[1],
+                cell.width as f32 / scale_factor[0],
+                cell.height as f32 / scale_factor[1],
             ],
             uv: [
                 rect.x as f32 / page_width as f32,
@@ -483,7 +491,7 @@ impl<T: Clone> FramePlanner<T> {
             simple: false,
         };
         frame.glyphs.push(sprite);
-        frame.push_item(kind, clip, bounds_rect(sprite.bounds), scale_factor);
+        frame.push_item(kind, clip, bounds_rect(sprite.bounds), scale_factor[0]);
         Ok(())
     }
 
@@ -495,7 +503,7 @@ impl<T: Clone> FramePlanner<T> {
         path: &PathGeometry,
         color: Rgba,
         clip: u32,
-        scale_factor: f32,
+        scale_factor: [f32; 2],
     ) -> Result<(), RendererError> {
         if let Some((slot, _, cell)) = self.place_path_sprite(path)? {
             return self.push_path_sprite(frame, slot, cell, color, clip, scale_factor);
@@ -517,7 +525,7 @@ impl<T: Clone> FramePlanner<T> {
                 pages: Pages::default(),
                 simple: false,
             };
-            frame.push_item(kind, clip, rect, scale_factor);
+            frame.push_item(kind, clip, rect, scale_factor[0]);
         }
         Ok(())
     }
@@ -550,7 +558,7 @@ fn retaining_an_interleaved_solid_path_keeps_local_edges() {
                     },
                     Some(Bounds::from_xywh(0., 0., 300., 300.)),
                     0,
-                    1.,
+                    [1.; 2],
                 )
                 .unwrap();
         }
@@ -572,4 +580,52 @@ fn retaining_an_interleaved_solid_path_keeps_local_edges() {
         assert_eq!(original.color, Rgba::GREEN.to_array());
         assert_eq!(original.edges, [tile.edges[0] + base as u32, tile.edges[1]]);
     }
+}
+
+#[test]
+fn fresh_and_kept_paths_reach_the_rounded_clip_edge() {
+    use crate::renderer::{Primitive, Scene};
+
+    struct NoImages;
+    impl TextureUpload for NoImages {
+        type Texture = ();
+        fn upload(&self, _: Size, _: &[u8]) {
+            unreachable!()
+        }
+    }
+
+    // The origin and height round separately to 1 and 100. Both fills
+    // cover part of row 100 despite starting beyond the logical clip.
+    let draws = [
+        (Size::new(321.5, 800.), 80, 2., 400., 401.25),
+        (Size::new(80., 100.24), 160, 0.25, 50., 50.55),
+    ]
+    .map(|(size, width, y, end, top)| {
+        let mut planner = FramePlanner::new(&RendererResourceLimits::default());
+        let mut frame = FrameData::default();
+        let mut scene = Scene::new();
+        scene.push_layer(Bounds::from_xywh(0., y, 40., end - y));
+        scene.insert(Primitive::Path {
+            vertices: Arc::from([
+                PathVertex::new(8., top),
+                PathVertex::new(32., top),
+                PathVertex::new(32., top + 8.),
+                PathVertex::new(8., top + 8.),
+            ]),
+            offset: Point::ZERO,
+            color: Rgba::WHITE,
+            stroke_width: None,
+        });
+        scene.pop_layer();
+        let damage = Bounds::from_xywh(10., end - 1., 12., 3.);
+        [None, None, Some(damage)].map(|region| {
+            planner.begin_frame(None).unwrap();
+            planner
+                .build(&mut frame, &scene, (width, 200), size, region, &NoImages)
+                .unwrap();
+            assert_eq!(frame.clip_edges[1][3], 101.);
+            frame.plan.refs.len()
+        })
+    });
+    assert_eq!(draws, [[1; 3]; 2]);
 }

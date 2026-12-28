@@ -12,7 +12,7 @@ pub(super) struct TiledPath {
     /// The path's device edges and the visible rectangle it was tiled for.
     edges: Vec<[f32; 4]>,
     visible: [f32; 4],
-    scale_factor: f32,
+    scale_factor: [f32; 2],
     tiles: Vec<GpuPathTile>,
     /// The edges the tiles list, from 0.
     listed: Vec<[f32; 4]>,
@@ -52,14 +52,15 @@ impl PathTiles {
         &mut self,
         geometry: &PathGeometry,
         color: Rgba,
-        scale_factor: f32,
+        scale_factor: [f32; 2],
         visible: [f32; 4],
         tiles: &mut Vec<GpuPathTile>,
         edges: &mut Vec<[f32; 4]>,
     ) -> Option<[f32; 4]> {
         let hash = hash_edges(&geometry.edges)
             ^ hash_edges(&[visible]).rotate_left(1)
-            ^ u64::from(scale_factor.to_bits());
+            ^ u64::from(scale_factor[0].to_bits())
+            ^ (u64::from(scale_factor[1].to_bits()) << 32);
         let frame = self.frame;
         let kept = self.entries.get_mut(&hash).and_then(|paths| {
             paths.iter().position(|path| {

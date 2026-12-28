@@ -142,6 +142,8 @@ pub(crate) struct FrameData<T> {
     /// the whole frame, or the damage of a retained one.
     pub scissors: Vec<ScissorRect>,
     pub clip_edges: Vec<[f32; 4]>,
+    /// Device rows per logical pixel, after rounding the drawable height.
+    vertical_scale: f32,
     /// Per clip, the flipped device pixel bounds a sprite lies within when none
     /// of its pixels needs the clip test: see `simple::clip_bounds`.
     pub(super) clip_bounds: Vec<Option<[f32; 4]>>,
@@ -166,6 +168,7 @@ impl<T> Default for FrameData<T> {
             path: PathGeometry::default(),
             scissors: Vec::new(),
             clip_edges: Vec::new(),
+            vertical_scale: 1.,
             clip_bounds: Vec::new(),
             damage: None,
         }

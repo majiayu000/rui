@@ -7,7 +7,6 @@ use crate::core::style::Corners;
 use crate::elements::fit_bounds;
 use crate::elements::text::TextAlign;
 use crate::renderer::Picture;
-use crate::renderer::picture::moved;
 use crate::renderer::text::{BaseDirection, FontFeatures, FontGlyph};
 use crate::{ImageFit, ImageSource};
 use bytemuck::{Pod, Zeroable};
@@ -270,55 +269,66 @@ impl Primitive {
 
     /// Everything the primitive can draw on.
     pub fn reach(&self) -> Reach {
+        self.reach_with(|p| p)
+    }
+
+    /// Follow the same order as translate, without cloning image data.
+    #[inline]
+    pub(super) fn reach_with(&self, mut place: impl FnMut(Point) -> Point) -> Reach {
+        let mut shifted = |b: &Bounds| Bounds::new(place(b.origin), b.size);
         Reach::Within(match self {
             Self::Quad { bounds, .. }
             | Self::LinearGradient { bounds, .. }
-            | Self::RadialGradient { bounds, .. } => quad_reach(*bounds),
+            | Self::RadialGradient { bounds, .. } => quad_reach(shifted(bounds)),
             Self::Shadow {
                 bounds,
                 blur_radius,
                 ..
             } => {
                 let blur = blur_radius.max(0.0) * 3.0 + EDGE;
-                outset(*bounds, blur, blur)
+                outset(shifted(bounds), blur, blur)
             }
             Self::Text {
                 bounds, font_size, ..
-            } => text_reach(*bounds, *font_size),
+            } => text_reach(shifted(bounds), *font_size),
             Self::Glyph {
                 glyph,
                 origin,
                 font_size,
                 ..
-            } => glyph_reach(glyph, *origin, *font_size),
+            } => glyph_reach(glyph, place(*origin), *font_size),
             Self::Path {
                 vertices,
                 offset,
                 stroke_width,
                 ..
-            } => return path_reach(vertices, *offset, *stroke_width),
+            } => return path_reach(vertices, place(*offset), *stroke_width),
             Self::Picture { picture, offset } => {
-                return moved(picture.reach(), offset.x, offset.y);
+                return picture.reach_at(place(*offset));
             }
-            // The renderer clips an image to its bounds, so a fit that lands
-            // past them (cover, none) draws no further. With its size known, a
-            // fit that letterboxes (contain, scale down) draws less.
+            // Letterboxing only narrows the reach of a valid image. The
+            // broken-image placeholder fills the entire container.
             Self::Image {
                 bounds,
                 source,
                 fit,
                 ..
             } => {
+                let bounds = &shifted(bounds);
+                let fitted = |w: u32, h: u32| {
+                    let size = Size::new(w as f32, h as f32);
+                    fit_bounds(*bounds, size, *fit).intersection(bounds)
+                };
                 let drawn = match source {
-                    ImageSource::Data { width, height, .. } => {
-                        let size = Size::new(*width as f32, *height as f32);
-                        fit_bounds(*bounds, size, *fit).intersection(bounds)
+                    ImageSource::Data {
+                        width,
+                        height,
+                        data,
+                    } if crate::DecodedImage::rgba_len(*width, *height) == Some(data.len()) => {
+                        fitted(*width, *height)
                     }
-                    ImageSource::Decoded(image) => {
-                        let size = Size::new(image.width() as f32, image.height() as f32);
-                        fit_bounds(*bounds, size, *fit).intersection(bounds)
-                    }
-                    ImageSource::File(_) | ImageSource::Texture(_) => Some(*bounds),
+                    ImageSource::Decoded(image) => fitted(image.width(), image.height()),
+                    _ => Some(*bounds),
                 };
                 match drawn {
                     Some(drawn) if !drawn.is_empty() => outset(drawn, EDGE, EDGE),
@@ -363,10 +373,36 @@ pub(crate) fn path_reach(
     }
     // A miter reaches up to half the miter limit in widths past its vertex.
     let pad = stroke_width.unwrap_or(0.0).max(0.0) * MITER_REACH + EDGE;
-    Reach::Within(outset(
-        Bounds::from_xywh(x0 + offset.x, y0 + offset.y, x1 - x0, y1 - y0),
-        pad,
-        pad,
+    reach_from_edges([
+        -add_up(add_up(-x0, -offset.x), pad),
+        -add_up(add_up(-y0, -offset.y), pad),
+        add_up(add_up(x1, offset.x), pad),
+        add_up(add_up(y1, offset.y), pad),
+    ])
+}
+
+/// Round a bound upwards only when the sum falls short. Subtracting
+/// the larger operand recovers how much of the smaller one survived.
+pub(super) fn add_up(a: f32, b: f32) -> f32 {
+    let sum = a + b;
+    if sum - a < b || sum - b < a {
+        sum.next_up()
+    } else {
+        sum
+    }
+}
+
+/// Keep both extrema when the width is added back to a distant origin.
+pub(super) fn reach_from_edges([x, y, right, bottom]: [f32; 4]) -> Reach {
+    // A negative infinite origin plus an infinite size has no usable end.
+    if !x.is_finite() || !y.is_finite() {
+        return Reach::Unbounded;
+    }
+    Reach::Within(Bounds::from_xywh(
+        x,
+        y,
+        add_up(right, -x),
+        add_up(bottom, -y),
     ))
 }
 
@@ -396,19 +432,29 @@ fn glyph_reach(glyph: &FontGlyph, origin: Point, font_size: f32) -> Bounds {
 }
 
 /// Antialiasing reaches about one pixel past an edge.
-const EDGE: f32 = 1.0;
+pub(super) const EDGE: f32 = 1.0;
 
 /// How many stroke widths a stroke reaches past its vertices: half the miter
 /// limit of 4, where a miter is cut to a bevel.
 const MITER_REACH: f32 = 2.0;
 
 fn outset(bounds: Bounds, dx: f32, dy: f32) -> Bounds {
+    // If padding moves the origin but disappears from the extent, the far
+    // edge can retreat. Keep at least one representable step of growth.
+    let grow = |size: f32, pad: f32| {
+        let expanded = size + pad * 2.;
+        if expanded == size && size > 0. {
+            size.next_up()
+        } else {
+            expanded
+        }
+    };
     let (x, width) = if dx.is_infinite() {
         (f32::MIN / 4.0, f32::MAX / 2.0)
     } else {
-        (bounds.x() - dx, bounds.width() + dx * 2.0)
+        (bounds.x() - dx, grow(bounds.width(), dx))
     };
-    Bounds::from_xywh(x, bounds.y() - dy, width, bounds.height() + dy * 2.0)
+    Bounds::from_xywh(x, bounds.y() - dy, width, grow(bounds.height(), dy))
 }
 
 /// Vertex for path rendering
@@ -580,6 +626,9 @@ impl GpuShadow {
         }
     }
 }
+
+#[cfg(test)]
+mod precision_tests;
 
 #[cfg(test)]
 mod tests {

@@ -53,11 +53,19 @@ pub struct DecodedImage {
 }
 
 impl DecodedImage {
+    pub(crate) fn rgba_len(width: u32, height: u32) -> Option<usize> {
+        (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)
+            .filter(|bytes| *bytes > 0)
+    }
+
     /// `pixels` are `width * height` RGBA pixels.
     pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, String> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-        let expected = width as usize * height as usize * 4;
-        if width == 0 || height == 0 || pixels.len() != expected {
+        let expected = Self::rgba_len(width, height)
+            .ok_or_else(|| format!("invalid RGBA image dimensions {width} x {height}"))?;
+        if pixels.len() != expected {
             return Err(format!(
                 "a {width} x {height} image needs {expected} RGBA bytes, got {}",
                 pixels.len()
