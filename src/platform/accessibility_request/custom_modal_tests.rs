@@ -468,3 +468,66 @@ fn implicit_dialog_indexes_options_of_an_open_select_once() {
     assert_eq!(snapshot.implicit_members.len(), 514);
     assert_eq!(OWNERSHIP_PROBES.get(), 0);
 }
+
+#[test]
+fn implicit_dialog_recognizes_anonymous_text_without_per_item_lookups() {
+    use crate::elements::{span, styled_text, text};
+    let mut content = div().child(text("Skip").accessibility_hidden());
+    for _ in 0..256 {
+        content = content
+            .child(text("Name"))
+            .child(styled_text([span("Value")]));
+    }
+    let owner = ElementId::new();
+    let mut ui = Presenter::with_root(
+        SIZE,
+        Modal {
+            owner,
+            pane: content.into(),
+        },
+    );
+    ui.layout(SIZE).unwrap();
+    ui.paint();
+    OWNERSHIP_PROBES.set(0);
+    let snapshot = ui.accessibility_tree().unwrap();
+    assert_eq!(snapshot.roots().len(), 512);
+    assert_eq!(OWNERSHIP_PROBES.get(), 0);
+    for node in &snapshot.roots()[..2] {
+        let id = node.a11y_id();
+        assert!(snapshot.implicit_members.contains(&id));
+        assert!(
+            dispatch_accessibility_request(
+                &mut ui,
+                id,
+                &AccessibilityRequest::Focus(true),
+                Some(&snapshot),
+                "test"
+            )
+            .0
+        );
+        assert_eq!(ui.focused_element(), Some(id));
+    }
+}
+
+#[test]
+fn implicit_dialog_indexes_an_open_calendar_and_its_days_once() {
+    use crate::advanced_ui::{CalendarDate, DatePicker};
+    let id = ElementId::new();
+    let picker = DatePicker::new("Due date", CalendarDate::new(2026, 6, 12)).id(id);
+    let mut ui = Presenter::with_root(
+        SIZE,
+        Modal {
+            owner: ElementId::new(),
+            pane: picker.into(),
+        },
+    );
+    ui.layout(SIZE).unwrap();
+    ui.paint();
+    assert_eq!(request(&mut ui, id, None), [true; 2]);
+    ui.layout(SIZE).unwrap();
+    ui.paint();
+    OWNERSHIP_PROBES.set(0);
+    let snapshot = ui.accessibility_tree().unwrap();
+    assert_eq!(snapshot.implicit_members.len(), 44);
+    assert_eq!(OWNERSHIP_PROBES.get(), 0);
+}

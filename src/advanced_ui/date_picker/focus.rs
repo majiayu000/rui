@@ -23,11 +23,18 @@ pub(super) fn day_id(picker: ElementId, date: CalendarDate) -> ElementId {
 impl DatePicker {
     /// The day the open calendar shows in the cell `id`.
     pub(super) fn day_of(&self, id: ElementId) -> Option<CalendarDate> {
+        self.find_day(&mut |cell| cell == id)
+    }
+
+    pub(super) fn find_day(
+        &self,
+        matches: &mut dyn FnMut(ElementId) -> bool,
+    ) -> Option<CalendarDate> {
         self.active?;
         let calendar = self.calendar(Bounds::default(), Bounds::default());
         (0..GRID_DAYS)
             .map(|index| calendar.day(index))
-            .find(|&day| day_id(self.id.get(), day) == id)
+            .find(|&day| matches(day_id(self.id.get(), day)))
     }
 
     /// Whether focus is on the field or, where assistive technology puts it,
