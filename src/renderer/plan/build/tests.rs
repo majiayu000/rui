@@ -291,18 +291,40 @@ fn a_cover_image_keeps_the_last_rounded_row_when_replayed() {
     assert_eq!(frame.plan.items().len(), 2);
 }
 
+struct NoImages;
+impl TextureUpload for NoImages {
+    type Texture = ();
+    fn upload(&self, _: Size, _: &[u8]) {
+        unreachable!()
+    }
+}
+
+#[test]
+fn a_reused_clip_stack_starts_each_frame_without_a_clip() {
+    let mut planner = FramePlanner::<()>::new(&RendererResourceLimits::default());
+    let mut frame = FrameData::default();
+    let viewport = Size::new(80., 80.);
+    let mut scene = Scene::new();
+    // Leave the first scene inside a deep layer. The next scene is independent.
+    for depth in [16, 0] {
+        scene.clear();
+        for _ in 0..depth {
+            scene.push_layer(Bounds::from_xywh(0., 0., 10., 10.));
+        }
+        scene.insert(solid(Bounds::from_xywh(40., 40., 5., 5.), Rgba::RED));
+        planner.begin_frame(None).unwrap();
+        planner
+            .build(&mut frame, &scene, (80, 80), viewport, None, &NoImages)
+            .unwrap();
+        assert_eq!(frame.plan.refs.len(), usize::from(depth == 0));
+        assert!(frame.clip_stack.capacity() >= 16);
+    }
+}
+
 #[test]
 fn path_tiles_and_cached_sprites_follow_the_target_height() {
     use crate::core::{color::Rgba, geometry::Point};
     use crate::renderer::PathVertex;
-    struct NoImages;
-    impl TextureUpload for NoImages {
-        type Texture = ();
-        fn upload(&self, _: Size, _: &[u8]) {
-            unreachable!()
-        }
-    }
-
     let mut scene = Scene::new();
     scene.insert(Primitive::Path {
         vertices: Arc::from([

@@ -2,6 +2,7 @@
 
 use crate::core::app::AppContext;
 use crate::core::entity::{Entity, EntityId};
+use smallvec::SmallVec;
 use std::any::{Any, TypeId};
 use std::cell::Cell;
 use std::rc::Rc;
@@ -26,7 +27,7 @@ struct Listener<F> {
 
 #[derive(Default)]
 pub(crate) struct Effects {
-    queue: Vec<Effect>,
+    queue: SmallVec<[Effect; 2]>,
     // Only the next frame can resume a batch that hit the round limit.
     deferred: bool,
     observers: Vec<Listener<ObserverFn>>,
@@ -132,7 +133,7 @@ impl AppContext {
         self.flush_effects();
     }
 
-    pub(super) fn take_frame_notifications(&mut self) -> Vec<EntityId> {
+    pub(super) fn take_frame_notifications(&mut self) -> SmallVec<[EntityId; 2]> {
         let current = self.frame.pending_updates.drain().collect();
         self.keep_deferred_notifications();
         current

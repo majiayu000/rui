@@ -27,7 +27,7 @@ pub(crate) use instances::{GpuGlyph, GpuImage};
 pub(crate) use path::GpuPathTile;
 pub(crate) use retained::{RetainedFrame, ScissorRect};
 
-use crate::core::geometry::Size;
+use crate::core::geometry::{Bounds, Size};
 use crate::renderer::primitives::{GpuQuad, GpuShadow};
 use crate::renderer::text::TextGlyphCache;
 use crate::renderer::{
@@ -147,6 +147,8 @@ pub(crate) struct FrameData<T> {
     /// Per clip, the flipped device pixel bounds a sprite lies within when none
     /// of its pixels needs the clip test: see `simple::clip_bounds`.
     pub(super) clip_bounds: Vec<Option<[f32; 4]>>,
+    /// Scratch stack for the walk, retained between frames.
+    clip_stack: Vec<Bounds>,
     /// The device pixels a retained frame draws again; every clip is cut to it.
     pub damage: Option<ScissorRect>,
 }
@@ -170,6 +172,7 @@ impl<T> Default for FrameData<T> {
             clip_edges: Vec::new(),
             vertical_scale: 1.,
             clip_bounds: Vec::new(),
+            clip_stack: Vec::new(),
             damage: None,
         }
     }

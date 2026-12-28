@@ -27,6 +27,7 @@ impl<T> FrameData<T> {
         self.scissors.clear();
         self.clip_edges.clear();
         self.clip_bounds.clear();
+        self.clip_stack.clear();
     }
 
     /// Adds a clip rectangle and returns its index.
@@ -297,13 +298,14 @@ impl<T: Clone> FramePlanner<T> {
             scale_factor,
             drawable_size,
             clip_vertical_scale,
-            clip_stack: Vec::new(),
+            clip_stack: std::mem::take(&mut frame.clip_stack),
             clip: 0,
         };
         walk.set_clip(frame);
         for primitive in scene.primitives() {
             self.build_primitive(frame, primitive, &mut walk, upload)?;
         }
+        frame.clip_stack = walk.clip_stack;
 
         if !frame.kept_quads.is_empty() {
             frame.plan.place_kept_quads(frame.quads.len() as u32);
