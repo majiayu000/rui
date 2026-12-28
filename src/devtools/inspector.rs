@@ -165,10 +165,15 @@ impl Inspection {
         self,
         scene: &Scene,
         accessibility: &Result<AccessibilityTree, AccessibilityError>,
+        window: Bounds,
     ) -> Vec<InspectedElement> {
         let entries = self.elements.into_inner();
         let mut elements: Vec<InspectedElement> = Vec::with_capacity(entries.len());
         for (mut element, slot) in entries {
+            // Overlays escape ancestor clips, but still stop at the window.
+            element.visible_bounds = element
+                .visible_bounds
+                .and_then(|bounds| bounds.intersection(&window));
             let record = slot
                 .filter(|(frame, _)| *frame == scene.frame())
                 .and_then(|(frame, index)| scene.paint_record(frame, index));
@@ -203,7 +208,8 @@ impl Inspection {
 /// pinned element again unpins it.
 pub struct Inspector {
     elements: Vec<InspectedElement>,
-    hovered: Option<ElementId>,
+    // Scrolling and layout can move a different element under a stationary pointer.
+    pointer_position: Option<Point>,
     selected: Option<ElementId>,
     /// Takes the paint the inspector walks the tree with.
     scratch: Scene,
@@ -213,7 +219,7 @@ impl std::fmt::Debug for Inspector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Inspector")
             .field("elements", &self.elements.len())
-            .field("hovered", &self.hovered)
+            .field("hovered", &self.hovered().map(|element| element.id))
             .field("selected", &self.selected)
             .finish()
     }
@@ -223,7 +229,7 @@ impl Inspector {
     pub(crate) fn new() -> Self {
         Self {
             elements: Vec::new(),
-            hovered: None,
+            pointer_position: None,
             selected: None,
             scratch: Scene::new(),
         }
@@ -249,7 +255,7 @@ impl Inspector {
 
     /// The element under the pointer.
     pub fn hovered(&self) -> Option<&InspectedElement> {
-        self.find(self.hovered?)
+        self.element_at(self.pointer_position?)
     }
 
     /// The element pinned with a press.
@@ -261,15 +267,16 @@ impl Inspector {
     /// overlay changed.
     pub(crate) fn pointer(&mut self, event: &PointerEvent) -> bool {
         let at = self.element_at(event.position).map(|element| element.id);
-        match event.kind {
-            PointerEventKind::Move => std::mem::replace(&mut self.hovered, at) != at,
+        let changed = match event.kind {
+            PointerEventKind::Move => self.hovered().map(|element| element.id) != at,
             PointerEventKind::Down => {
-                self.hovered = at;
                 self.selected = if self.selected == at { None } else { at };
                 true
             }
-            PointerEventKind::Up => false,
-        }
+            PointerEventKind::Up => return false,
+        };
+        self.pointer_position = Some(event.position);
+        changed
     }
 
     /// Walk the tree `scene` was just painted from by painting it again
@@ -279,22 +286,20 @@ impl Inspector {
         root: &mut E,
         taffy: &TaffyTree<ElementId>,
         bounds: Bounds,
+        viewport: Size,
         scene: &Scene,
         accessibility: &Result<AccessibilityTree, AccessibilityError>,
     ) {
+        let window = Bounds::new(Point::ZERO, viewport);
         let inspection = Inspection::default();
         inspection.enter_root(&*root, bounds);
         self.scratch.clear();
-        self.scratch.push_layer(bounds);
-        root.paint(&mut PaintContext::inspecting(
-            &mut self.scratch,
-            bounds,
-            taffy,
-            &inspection,
-        ));
-        self.scratch.pop_layer();
+        root.paint(
+            &mut PaintContext::inspecting(&mut self.scratch, bounds, taffy, &inspection)
+                .with_window(window),
+        );
         inspection.exit();
-        self.elements = inspection.finish(scene, accessibility);
+        self.elements = inspection.finish(scene, accessibility, window);
     }
 
     /// Outline the hovered and pinned elements and draw the panel.
@@ -552,7 +557,11 @@ fn edges(edges: Edges) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::short_type_name;
+    use super::*;
+    use crate::core::color::Color;
+    use crate::core::event::{Modifiers, ScrollEvent};
+    use crate::elements::{div, scroll_view};
+    use crate::testing::mount;
 
     #[test]
     fn type_names_drop_module_paths() {
@@ -562,5 +571,81 @@ mod tests {
             "List<Row, String>"
         );
         assert_eq!(short_type_name("Plain"), "Plain");
+    }
+
+    #[test]
+    fn inspector_clips_visible_overflow_to_the_window() {
+        let child = ElementId(701);
+        let mut session = mount(Size::new(100.0, 80.0), |_| {
+            div().w(50.0).h(40.0).child(
+                div()
+                    .id(child)
+                    .w(140.0)
+                    .h(35.0)
+                    .flex_shrink(0.0)
+                    .bg(Color::RED),
+            )
+        })
+        .expect("mount");
+        session.app_context_mut().toggle_inspector();
+        session.frame().expect("inspect");
+
+        assert_eq!(session.root_bounds().width(), 50.0);
+        let inspector = session.inspector().expect("on");
+        let picked = inspector
+            .element_at(Point::new(80.0, 20.0))
+            .expect("overflow");
+        assert_eq!(picked.id, child);
+        assert_eq!(picked.bounds.width(), 140.0);
+        assert_eq!(picked.visible_bounds.unwrap().width(), 100.0);
+        assert!(inspector.element_at(Point::new(110.0, 20.0)).is_none());
+
+        session.resize(Size::new(30.0, 80.0));
+        session.frame().expect("inspect after resize");
+        let inspector = session.inspector().expect("on");
+        assert!(inspector.element_at(Point::new(40.0, 20.0)).is_none());
+        assert_eq!(
+            inspector.elements()[0].visible_bounds.unwrap().width(),
+            30.0
+        );
+    }
+
+    #[test]
+    fn inspector_follows_stationary_pointer_when_scrolling() {
+        let first = ElementId(710);
+        let second = ElementId(711);
+        let mut session = mount(Size::new(100.0, 40.0), |_| {
+            let rows = div()
+                .w(100.0)
+                .h(80.0)
+                .flex_col()
+                .flex_shrink(0.0)
+                .child(div().id(first).w(100.0).h(40.0).bg(Color::RED))
+                .child(div().id(second).w(100.0).h(40.0).bg(Color::BLUE));
+            scroll_view().w(100.0).h(40.0).child(rows)
+        })
+        .expect("mount");
+        session.app_context_mut().toggle_inspector();
+        session.frame().expect("inspect");
+        let position = Point::new(10.0, 20.0);
+        let wheel = |delta_y| ScrollEvent {
+            position,
+            delta_x: 0.0,
+            delta_y,
+            modifiers: Modifiers::none(),
+        };
+        // Both moves initially pick the first row. Only the second point changes rows.
+        session.pointer_move(Point::new(10.0, 5.0));
+        session.pointer_move(position);
+        assert_eq!(session.inspector().unwrap().hovered().unwrap().id, first);
+        assert!(session.dispatch_scroll_event(&wheel(30.0)));
+        assert_eq!(session.inspector().unwrap().hovered().unwrap().id, second);
+
+        session.pointer_down(position);
+        session.pointer_up(position);
+        assert!(session.dispatch_scroll_event(&wheel(-30.0)));
+        let inspector = session.inspector().expect("on");
+        assert_eq!(inspector.hovered().unwrap().id, first);
+        assert_eq!(inspector.selected().unwrap().id, second);
     }
 }
