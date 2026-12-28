@@ -57,8 +57,16 @@ impl PathTiles {
         tiles: &mut Vec<GpuPathTile>,
         edges: &mut Vec<[f32; 4]>,
     ) -> Option<[f32; 4]> {
-        let hash = hash_edges(&geometry.edges)
-            ^ hash_edges(&[visible]).rotate_left(1)
+        // Four parallel FNV-style lanes, one per coordinate, seeded by the clip.
+        // Fold the high bits down so pairs of sign changes don't cancel.
+        let mut lanes = visible.map(f32::to_bits);
+        for edge in &geometry.edges {
+            for i in 0..4 {
+                let bits = edge[i].to_bits();
+                lanes[i] = (lanes[i] ^ bits ^ (bits >> 16)).wrapping_mul(0x0100_0193);
+            }
+        }
+        let hash = hash_edges(&[lanes.map(f32::from_bits)])
             ^ u64::from(scale_factor[0].to_bits())
             ^ (u64::from(scale_factor[1].to_bits()) << 32);
         let frame = self.frame;
@@ -117,5 +125,41 @@ impl PathTiles {
             ..*tile
         }));
         path.covered
+    }
+}
+
+#[test]
+fn only_returning_geometry_is_kept_across_frames() {
+    use crate::renderer::primitives::PathVertex;
+
+    let mut cache = PathTiles::default();
+    let mut geometry = PathGeometry::default();
+    let (mut tiles, mut edges) = (Vec::new(), Vec::new());
+    // Two interior points change sign together. The bounds and outer edges
+    // stay fixed, and drawing twice in one frame is still a first sighting.
+    for (x, kept) in [(8.0, 0), (-8.0, 0), (8.0, 1), (-8.0, 2)] {
+        cache.begin_frame();
+        let vertices = [
+            PathVertex::new(-96.0, 0.0),
+            PathVertex::new(96.0, 0.0),
+            PathVertex::new(x, 24.0),
+            PathVertex::new(x, 48.0),
+            PathVertex::new(96.0, 80.0),
+            PathVertex::new(-96.0, 80.0),
+        ];
+        geometry.set(&vertices, [0.0; 2], None, [1.0; 2]).unwrap();
+        for _ in 0..2 {
+            tiles.clear();
+            edges.clear();
+            cache.push(
+                &geometry,
+                Rgba::RED,
+                [1.0; 2],
+                [-100.0, 0.0, 100.0, 96.0],
+                &mut tiles,
+                &mut edges,
+            );
+            assert_eq!(cache.entries.len(), kept);
+        }
     }
 }

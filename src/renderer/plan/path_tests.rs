@@ -677,3 +677,33 @@ fn matching_device_edges_still_need_the_vertical_scale_for_logical_tiles() {
         assert_eq!(tiles[0].bounds, [2., 4. / sy, 18., 10. / sy]);
     }
 }
+
+#[test]
+fn the_last_column_lists_active_edges_before_new_edges() {
+    // The left slope reaches the first column from its right. At -44 a
+    // vertical edge enters that column, while the edge at -48 only leaves.
+    let path = geometry(
+        &[
+            (-48.0, 3.0),
+            (-16.0, 12.0),
+            (48.0, 12.0),
+            (80.0, 3.0),
+            (-44.0, 3.0),
+            (-44.0, 6.0),
+            (-48.0, 6.0),
+        ],
+        None,
+    );
+    let mut scratch = TileScratch::default();
+    let (tiles, edges) = tiled_with(&path, [-48.0, 0.0, 80.0, 16.0], &mut scratch);
+    assert_eq!(tiles.len(), 5);
+    assert_eq!(tiles[4].edges, [3, 2]);
+    assert_eq!(edges, [2, 2, 0, 0, 4].map(|i| path.edges[i]));
+
+    // Reuse the columns after trimming one from each end.
+    let (tiles, edges) = tiled_with(&path, [-32.0, 0.0, 64.0, 16.0], &mut scratch);
+    assert_eq!(tiles.len(), 3);
+    assert_eq!(edges, [path.edges[2], path.edges[0]]);
+    assert_eq!(tiles[1].bounds, [-16.0, 2.0, 64.0, 11.0]);
+    assert_eq!(tiles[1].backdrop[4], -1.0);
+}
