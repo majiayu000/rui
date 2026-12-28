@@ -65,7 +65,7 @@ impl FramePipeline {
         context.apply_handle_updates();
         context.poll_foreground_tasks();
         context.run_frame_tasks();
-        context.flush_effects();
+        context.begin_frame_effects();
         context.notify_queued_views();
         if context.consume_runtime_view_notification() {
             context.mark_redraw_from(crate::core::app::RedrawSource::ViewNotification);
@@ -152,9 +152,10 @@ impl FramePipeline {
     /// Render the views new to `root` and the ones in `dirty`, then release
     /// the views no tree places any more.
     fn render_views<E: Element>(root: &mut E, context: &mut AppContext, dirty: &DirtyViews) {
+        let before = context.apply_listeners_before_render(dirty);
         refresh_views(root, context, dirty);
         context.release_unplaced_views();
-        // Notifications this frame handled no longer ask for another.
+        context.defer_view_listeners(dirty, before);
         let frame = &mut context.frame;
         frame.needs_rebuild = frame.explicit_rebuild || !frame.pending_updates.is_empty();
     }

@@ -181,7 +181,13 @@ impl WindowFrameState {
     }
 
     pub(crate) fn has_frame_work(&self) -> bool {
-        self.dirty || self.needs_rebuild || !self.pending_updates.is_empty()
+        self.dirty
+            || self.needs_rebuild
+            || !self.pending_updates.is_empty()
+            || self
+                .runtime_view_notifier
+                .as_ref()
+                .is_some_and(|(_, notifier)| notifier.is_notified())
     }
 }
 
@@ -328,15 +334,16 @@ impl AppContext {
         entity
     }
 
-    /// Render the child view `id`, recording what it reads.
-    pub(crate) fn render_child_view(&mut self, id: EntityId) -> crate::elements::AnyElement {
-        let Some(mut view) = self.child_views.remove(&id) else {
-            panic!(
-                "view {id:?} is placed in a tree but was released, or never created with new_view"
-            );
-        };
+    /// Render the child view `id`, unless it was released before its turn.
+    pub(crate) fn render_child_view(
+        &mut self,
+        id: EntityId,
+    ) -> Option<crate::elements::AnyElement> {
+        let mut view = self.child_views.remove(&id)?;
         let (element, reads) = self.recording_reads(|app| view.render_any(app));
-        self.child_views.insert(id, view);
+        if !self.restore_child_view(id, view) {
+            return Some(element);
+        }
         for old in self.view_reads.remove(&id).unwrap_or_default() {
             if old != id
                 && let Some(views) = self.observers.get_mut(&old)
@@ -348,7 +355,7 @@ impl AppContext {
             self.observers.entry(*read).or_default().insert(id);
         }
         self.view_reads.insert(id, reads);
-        element
+        Some(element)
     }
 
     /// The child views that render again because `notified` changed, or
@@ -543,7 +550,14 @@ impl<V: View> RuntimeView<V> {
     }
 
     pub(crate) fn render(&mut self, app: &mut AppContext) -> V::Element {
-        self.apply_updates(app);
+        // The window owns its root even if a listener removes the entity marker.
+        self.apply_updates(app, false);
+        // So the next render already shows what observers derive from them.
+        app.flush_effects();
+        self.render_after_updates(app)
+    }
+
+    pub(super) fn render_after_updates(&mut self, app: &mut AppContext) -> V::Element {
         let mut view_cx = self.context(app);
         // Under `dx serve --hot-patch` this calls the latest patched `render`.
         #[cfg(feature = "hot-reload")]
@@ -553,9 +567,9 @@ impl<V: View> RuntimeView<V> {
     }
 
     /// Run the queued listener updates, in the order their events arrived.
-    pub(crate) fn apply_updates(&mut self, app: &mut AppContext) {
+    pub(crate) fn apply_updates(&mut self, app: &mut AppContext, is_child: bool) {
         // One may queue more.
-        loop {
+        'updates: loop {
             let updates = self.updates.take();
             if updates.is_empty() {
                 break;
@@ -563,10 +577,11 @@ impl<V: View> RuntimeView<V> {
             for update in updates {
                 let mut view_cx = self.context(app);
                 update(&mut self.view, &mut view_cx);
+                if is_child && !app.entities.contains(self.entity.id()) {
+                    break 'updates;
+                }
             }
         }
-        // So the next render already shows what observers derive from them.
-        app.flush_effects();
     }
 
     fn context<'a>(&self, app: &'a mut AppContext) -> ViewContext<'a, V> {

@@ -27,13 +27,15 @@ struct Listener<F> {
 #[derive(Default)]
 pub(crate) struct Effects {
     queue: Vec<Effect>,
+    // Only the next frame can resume a batch that hit the round limit.
+    deferred: bool,
     observers: Vec<Listener<ObserverFn>>,
     subscribers: Vec<(TypeId, Listener<SubscriberFn>)>,
 }
 
 impl Effects {
     pub(crate) fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.queue.is_empty() && !self.deferred
     }
 
     pub(crate) fn push_notify(&mut self, entity: EntityId) {
@@ -124,23 +126,38 @@ impl AppContext {
         self.release_view(entity.id()) || self.entities.remove(entity.id())
     }
 
+    /// The frame's other flushes must respect a limit reached in an earlier pass.
+    pub(crate) fn begin_frame_effects(&mut self) {
+        self.effects.deferred = false;
+        self.flush_effects();
+    }
+
     /// Run queued notifications and events, including ones they cause.
     pub(crate) fn flush_effects(&mut self) {
-        for _ in 0..MAX_FLUSH_ROUNDS {
+        self.flush_effects_and_updates(|_| false);
+    }
+
+    /// Apply listeners when effects drain or reach the limit. The callback
+    /// reports whether it queued more listeners for the next round.
+    pub(super) fn flush_effects_and_updates(&mut self, mut apply: impl FnMut(&mut Self) -> bool) {
+        if self.effects.deferred {
+            return;
+        }
+        for round in 1..=MAX_FLUSH_ROUNDS {
             let queue = std::mem::take(&mut self.effects.queue);
-            if queue.is_empty() {
-                return;
-            }
             for effect in queue {
                 self.dispatch_effect(effect);
             }
+            if self.effects.queue.is_empty() || round == MAX_FLUSH_ROUNDS {
+                let more_listeners = apply(self);
+                if !more_listeners && self.effects.queue.is_empty() {
+                    return;
+                }
+            }
         }
-        if !self.effects.queue.is_empty() {
-            log::error!(
-                "entity effects still pending after {MAX_FLUSH_ROUNDS} rounds; an observer may be notifying what it observes"
-            );
-            self.mark_redraw_from(crate::core::app::RedrawSource::ViewNotification);
-        }
+        self.effects.deferred = true;
+        log::error!("entity effects or listeners still pending after {MAX_FLUSH_ROUNDS} rounds");
+        self.mark_redraw_from(crate::core::app::RedrawSource::ViewNotification);
     }
 
     fn dispatch_effect(&mut self, effect: Effect) {

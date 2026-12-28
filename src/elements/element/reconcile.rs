@@ -29,14 +29,37 @@ pub(crate) fn reconcile_children(children: &mut [AnyElement], previous: &mut [An
     if index == children.len() {
         return same;
     }
-    let mut keyed: HashMap<ReconcileKey, usize> = previous[index..]
+    let key_count = previous[index..]
         .iter()
-        .enumerate()
-        .filter_map(|(offset, old)| old.reconcile_key().map(|key| (key, index + offset)))
-        .collect();
+        .filter(|child| child.paint_record.keyed)
+        .count();
+    let mut keyed = HashMap::with_capacity(key_count);
+    // Walk backwards so repeated views are consumed in their original order.
+    // Only duplicates need links. An explicit element id still keeps its last match.
+    let mut next_view = Vec::new();
+    for at in (index..previous.len()).rev() {
+        match previous[at].reconcile_key() {
+            Some(key @ ReconcileKey::View(_)) => {
+                if let Some(next) = keyed.insert(key, at) {
+                    if next_view.is_empty() {
+                        next_view.resize(at - index + 1, None);
+                    }
+                    next_view[at - index] = Some(next);
+                }
+            }
+            Some(key) => {
+                keyed.entry(key).or_insert(at);
+            }
+            None => {}
+        }
+    }
     for (at, child) in children.iter_mut().enumerate().skip(index) {
         let old = match child.reconcile_key() {
-            Some(key) => keyed.remove(&key),
+            Some(key) => keyed.remove(&key).inspect(|&old| {
+                if let Some(&Some(next)) = next_view.get(old - index) {
+                    keyed.insert(key, next);
+                }
+            }),
             None => previous
                 .get(at)
                 .is_some_and(|old| old.reconcile_key().is_none())

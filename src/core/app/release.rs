@@ -2,7 +2,7 @@
 
 use super::AppContext;
 use crate::core::entity::EntityId;
-use crate::core::view::ViewPlacement;
+use crate::core::view::{ChildView, ViewPlacement};
 use std::rc::{Rc, Weak};
 
 impl AppContext {
@@ -39,11 +39,33 @@ impl AppContext {
     /// Drop the child view `id` with what its last render read and the
     /// notifications pending for it. Returns whether it was a child view.
     pub(crate) fn release_view(&mut self, id: EntityId) -> bool {
+        // A row can be requested again by the very render that releases it,
+        // while the view is still outside the map.
+        self.forget_row(id);
         let Some(view) = self.child_views.remove(&id) else {
             return false;
         };
+        self.forget_view(id);
+        self.entities.remove(id);
+        // Dropped last: the view's own fields may hold anything.
+        drop(view);
+        true
+    }
+
+    /// A listener can release a view while it is out of the map for updates
+    /// or rendering. In that case the entity marker is already gone.
+    pub(super) fn restore_child_view(&mut self, id: EntityId, view: Box<dyn ChildView>) -> bool {
+        if self.entities.contains(id) {
+            self.child_views.insert(id, view);
+            true
+        } else {
+            self.forget_view(id);
+            false
+        }
+    }
+
+    fn forget_view(&mut self, id: EntityId) {
         self.placements.remove(&id);
-        self.forget_row(id);
         self.observers.remove(&id);
         for read in self.view_reads.remove(&id).unwrap_or_default() {
             if let Some(views) = self.observers.get_mut(&read) {
@@ -59,10 +81,6 @@ impl AppContext {
         self.for_each_window_frame(|frame| {
             frame.pending_updates.remove(&id);
         });
-        self.entities.remove(id);
-        // Dropped last: the view's own fields may hold anything.
-        drop(view);
-        true
     }
 
     /// The number of views made with [`Self::new_view`] not yet released.
