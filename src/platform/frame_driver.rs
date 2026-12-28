@@ -118,6 +118,8 @@ pub(crate) enum OrderedInputEvent {
     #[cfg(all(target_os = "macos", feature = "metal"))]
     Text(NativeTextEvent),
     #[cfg(feature = "winit")]
+    WinitKeyText(KeyEvent, winit::keyboard::SmolStr),
+    #[cfg(feature = "winit")]
     WinitIme(winit::event::Ime),
     #[cfg(feature = "winit")]
     WinitFocus(bool),

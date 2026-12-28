@@ -1,7 +1,8 @@
-//! winit window events as backend-neutral [`PlatformWindowEvent`]s.
+//! Translate winit window events and keep the text of a key press with its key.
 
 use crate::core::event::{KeyCode, KeyEvent, Modifiers, MouseButton, ScrollEvent};
 use crate::core::geometry::{Point, Size};
+use crate::platform::frame_driver::OrderedInputEvent;
 use crate::platform::window::{
     PlatformInputEvent, PlatformMouseEvent, PlatformMouseEventKind, PlatformWindowEvent,
 };
@@ -134,20 +135,34 @@ impl InputState {
                     modifiers: self.modifiers,
                 }))
             }
-            WindowEvent::KeyboardInput { event, .. } => {
-                let mut key = KeyEvent::new(key_code(&event.logical_key), self.modifiers);
-                key.is_repeat = event.repeat;
-                key.char = event
-                    .text
-                    .as_ref()
-                    .and_then(|text| text.chars().next())
-                    .filter(|ch| !ch.is_control());
-                input(match event.state {
-                    ElementState::Pressed => PlatformInputEvent::KeyDown(key),
-                    ElementState::Released => PlatformInputEvent::KeyUp(key),
-                })
-            }
             _ => None,
+        }
+    }
+
+    pub(super) fn keyboard_input(
+        &self,
+        logical_key: &Key,
+        text: Option<&winit::keyboard::SmolStr>,
+        state: ElementState,
+        repeat: bool,
+    ) -> OrderedInputEvent {
+        let mut key = KeyEvent::new(key_code(logical_key), self.modifiers);
+        key.is_repeat = repeat;
+        key.char = text
+            .and_then(|text| text.chars().next())
+            .filter(|ch| !ch.is_control());
+        // A failed dead-key combination can produce two characters for one
+        // press. Keep the key for shortcuts and the full text for an editor.
+        if state.is_pressed()
+            && let (Some(ch), Some(text)) = (key.char, text)
+            && text.len() > ch.len_utf8()
+            && !text.chars().any(char::is_control)
+        {
+            return OrderedInputEvent::WinitKeyText(key, text.clone());
+        }
+        OrderedInputEvent::Key {
+            is_down: state.is_pressed(),
+            event: key,
         }
     }
 
