@@ -4,7 +4,7 @@ use crate::core::accessibility::{
 };
 use crate::core::app::AppContext;
 use crate::core::drag::SharedDrag;
-use crate::core::event::{Cursor, Event, Modifiers};
+use crate::core::event::{Cursor, Event, KeyCode, KeyEvent, Modifiers, ScrollEvent};
 use crate::core::frame_pipeline::FrameStageDurations;
 use crate::core::frame_pipeline::{FramePipeline, FramePipelineError};
 use crate::core::geometry::{Bounds, Point, Size};
@@ -515,6 +515,54 @@ where
         self.dispatch_pointer_event_with(event, Modifiers::none())
     }
 
+    /// Read hits and overlay order from the current layout. Keep the render
+    /// scene and its retained state for the regular paint after dispatch.
+    pub(crate) fn with_input_scene<R>(&mut self, read: impl FnOnce(&Scene) -> R) -> R {
+        if !self.scene_dirty {
+            return read(&self.scene);
+        }
+        let mut hits = Scene::new();
+        let window = self.window_bounds();
+        self.root.paint(
+            &mut PaintContext::for_hit_collection(&mut hits, self.root_bounds, &self.taffy, window)
+                .with_focus(self.focused_element),
+        );
+        hits.finish();
+        read(&hits)
+    }
+
+    /// A rebuild can replace an overlay before the next paint moves focus.
+    /// Never send that key to the control underneath a new modal.
+    pub(crate) fn dispatch_key_event(
+        &mut self,
+        app: &mut AppContext,
+        event: &KeyEvent,
+    ) -> (bool, bool) {
+        if event.key == KeyCode::Escape && self.is_dragging() {
+            return (true, self.cancel_drag().redraw_requested);
+        }
+        let overlays = self.with_input_scene(Scene::overlay_stack);
+        self.with_event_context(|root, cx| {
+            cx.set_overlays(overlays);
+            crate::core::action::route_key_event(root, app, cx, event)
+        })
+    }
+
+    /// The layout can open or close a modal before this frame's paint.
+    /// Route the wheel only through the branch containing the topmost
+    /// modal. Inside it normal child-to-parent scrolling resumes.
+    pub(crate) fn dispatch_scroll_event(&mut self, event: &ScrollEvent) -> (bool, bool) {
+        let overlays = self.with_input_scene(Scene::overlay_stack);
+        self.with_event_context(|root, cx| {
+            cx.set_overlays(overlays);
+            let owner = cx.modal_scope();
+            if owner != root.id() {
+                cx.set_hit_target(owner);
+            }
+            root.handle_scroll_event(cx, event)
+        })
+    }
+
     /// [`Self::dispatch_pointer_event`] with the modifier keys held, which
     /// elements read from [`EventContext::modifiers`].
     pub fn dispatch_pointer_event_with(
@@ -529,29 +577,8 @@ where
         {
             return dispatch;
         }
-        // Do not pair the current tree/layout with the previous frame's regions.
-        // Only input pays for this early scene collection; the regular paint
-        // still follows dispatch so hover/pressed feedback appears this frame.
-        let mut overlays = None;
-        let hit_target = if self.scene_dirty {
-            // Keep the render scene and its retained state for the actual paint.
-            let mut hits = Scene::new();
-            let window = self.window_bounds();
-            self.root.paint(
-                &mut PaintContext::for_hit_collection(
-                    &mut hits,
-                    self.root_bounds,
-                    &self.taffy,
-                    window,
-                )
-                .with_focus(self.focused_element),
-            );
-            hits.finish();
-            overlays = Some(hits.overlay_stack());
-            hits.hit_test(event.position)
-        } else {
-            self.hit_test(event.position)
-        };
+        let (hit_target, overlays) =
+            self.with_input_scene(|scene| (scene.hit_test(event.position), scene.overlay_stack()));
         let preview_moved = self.drag_follow_pointer(event);
         let dragging_now = self.is_dragging();
         if dragging_now {
@@ -567,7 +594,6 @@ where
         } else {
             self.previous_pointer_target(event.kind)
         };
-        let overlays = overlays.unwrap_or_else(|| self.scene.overlay_stack());
         let dismissed = self.dismiss_light_overlays(event, &overlays, dispatch_target);
 
         let ((stopped, cursor), redraw_requested) = self.with_event_context(|root, event_cx| {

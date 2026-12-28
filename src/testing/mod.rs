@@ -4,7 +4,6 @@ mod windows;
 
 use crate::core::ElementId;
 use crate::core::accessibility::{AccessibilityError, AccessibilityTree};
-use crate::core::action::route_key_event;
 use crate::core::app::{AppContext, RuntimeView};
 use crate::core::drag::FileDragEvent;
 use crate::core::entity::Entity;
@@ -388,8 +387,7 @@ where
 
     pub fn dispatch_scroll_event(&mut self, event: &ScrollEvent) -> bool {
         self.dispatch_frame(|presenter, context| {
-            let (handled, redraw_requested) = presenter
-                .with_event_context(|root, event_cx| root.handle_scroll_event(event_cx, event));
+            let (handled, redraw_requested) = presenter.dispatch_scroll_event(event);
             if redraw_requested {
                 context.request_redraw();
             }
@@ -399,16 +397,7 @@ where
 
     pub fn dispatch_key_event(&mut self, event: &KeyEvent) -> bool {
         self.dispatch_frame(|presenter, context| {
-            if event.key == crate::core::event::KeyCode::Escape && presenter.is_dragging() {
-                let dispatch = presenter.cancel_drag();
-                if dispatch.redraw_requested {
-                    context.request_redraw();
-                }
-                return true;
-            }
-            let (handled, redraw_requested) = presenter.with_event_context(|root, event_cx| {
-                route_key_event(root, context, event_cx, event)
-            });
+            let (handled, redraw_requested) = presenter.dispatch_key_event(context, event);
             if handled || redraw_requested {
                 context.request_redraw();
             }

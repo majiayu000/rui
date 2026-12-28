@@ -564,12 +564,17 @@ impl Element for VirtualList {
         let bounds = cx.layout_bounds();
         for built_index in (0..self.rows.len()).rev() {
             let row_bounds = self.row_bounds(bounds, built_index);
+            // Overscan rows have no painted overlays to receive a wheel.
+            if !row_bounds.intersects(&bounds) {
+                continue;
+            }
             let mut row_cx = cx.with_bounds_and_hit_clip(row_bounds, bounds);
             if self.rows[built_index].handle_scroll_event(&mut row_cx, event) {
                 return true;
             }
         }
-        if !cx.contains_pointer(event.position) || event.delta_y == 0.0 {
+        if cx.hit_target().is_some() || !cx.contains_pointer(event.position) || event.delta_y == 0.0
+        {
             return false;
         }
         let max = self.max_offset(bounds.height());
@@ -658,5 +663,9 @@ impl Element for VirtualList {
 
     fn children(&self) -> &[AnyElement] {
         &self.rows
+    }
+
+    fn children_mut(&mut self) -> &mut [AnyElement] {
+        &mut self.rows
     }
 }

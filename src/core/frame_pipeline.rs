@@ -484,7 +484,6 @@ impl FramePipeline {
                         presenter.layout(viewport_size)?;
                         durations.layout_ns += started_at.elapsed().as_nanos();
                     }
-                    context.record_focus(presenter.focused_element());
                 }
                 FrameStage::Paint => {
                     let started_at = Instant::now();
@@ -493,10 +492,10 @@ impl FramePipeline {
                     // when that moves focus, paint again for this frame to
                     // show the new ring. The scene then no longer follows the
                     // presented one, so the renderer redraws it whole.
-                    if presenter.sync_modal_focus() {
-                        context.record_focus(presenter.focused_element());
+                    if presenter.sync_modal_focus(context.frame.focused) {
                         presenter.paint();
                     }
+                    context.record_focus(presenter.focused_element());
                     durations.paint_ns = started_at.elapsed().as_nanos();
                     presenter.paint_devtools_overlay();
                 }

@@ -275,10 +275,12 @@ impl Element for Dialog {
 
         let content_bounds = self.content_bounds(cx.taffy, cx.window());
         let mut content_cx = cx.for_overlay(content_bounds);
-        if self.content[0].handle_scroll_event(&mut content_cx, event) {
-            return true;
+        // A nested modal keeps its target until its own content is reached.
+        if content_cx.hit_target() == Some(self.id.get()) {
+            content_cx.set_hit_target(None);
         }
-        self.modal
+        self.content[0].handle_scroll_event(&mut content_cx, event)
+            || (self.modal && content_cx.hit_target().is_none())
     }
 
     fn handle_key_event(&mut self, cx: &mut EventContext, event: &KeyEvent) -> bool {

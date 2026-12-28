@@ -257,7 +257,8 @@ impl Element for Tooltip {
     }
 
     fn handle_text_input_event(&mut self, cx: &mut EventContext, event: &TextInputEvent) -> bool {
-        self.state.can_activate() && self.child.handle_text_input_event(cx, event)
+        (self.state.can_activate() || matches!(event, TextInputEvent::CancelComposition))
+            && self.child.handle_text_input_event(cx, event)
     }
 
     fn handle_text_input_command(
@@ -265,7 +266,8 @@ impl Element for Tooltip {
         cx: &mut EventContext,
         command: &TextInputCommand,
     ) -> bool {
-        self.state.can_activate() && self.child.handle_text_input_command(cx, command)
+        (self.state.can_activate() || matches!(command, TextInputCommand::CancelComposition))
+            && self.child.handle_text_input_command(cx, command)
     }
 
     fn text_input_snapshot(&self, focused: ElementId) -> Option<TextInputSnapshot> {

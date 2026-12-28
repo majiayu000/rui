@@ -3,7 +3,6 @@
 use super::HeadlessError;
 use crate::core::ElementId;
 use crate::core::accessibility::{AccessibilityContext, AccessibilityTree};
-use crate::core::action::route_key_event;
 use crate::core::app::{AppContext, RedrawSource};
 use crate::core::event::KeyEvent;
 use crate::core::event::MouseButton;
@@ -140,8 +139,7 @@ where
         event: &KeyEvent,
     ) -> Result<bool, HeadlessError> {
         self.dispatch_frame(cx, |presenter, cx| {
-            let (handled, redraw) = presenter
-                .with_event_context(|root, event_cx| route_key_event(root, cx, event_cx, event));
+            let (handled, redraw) = presenter.dispatch_key_event(cx, event);
             if handled || redraw {
                 cx.mark_redraw_from(RedrawSource::PlatformInput);
             }

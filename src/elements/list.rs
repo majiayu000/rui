@@ -8,7 +8,7 @@ use crate::core::style::{Display, FlexDirection, Style};
 use crate::core::text_editing::{TextInputCommand, TextInputEvent};
 use crate::elements::element::{
     AnyElement, Element, EventContext, LayoutContext, PaintContext, PointerEvent, PointerEventKind,
-    style_to_taffy,
+    dispatch_action_to_children, style_to_taffy,
 };
 use crate::elements::text::{FontWeight, TextAlign};
 use crate::renderer::Primitive;
@@ -257,8 +257,12 @@ impl Element for ListItem {
         self.content.handle_window_event(event)
     }
 
-    fn contains_id(&self, id: ElementId) -> bool {
-        self.id == Some(id) || self.content.contains_id(id)
+    fn children(&self) -> &[AnyElement] {
+        std::slice::from_ref(&self.content)
+    }
+
+    fn children_mut(&mut self) -> &mut [AnyElement] {
+        std::slice::from_mut(&mut self.content)
     }
 }
 
@@ -267,7 +271,7 @@ pub struct List {
     id: Option<ElementId>,
     style: Style,
     list_style: ListStyle,
-    items: SmallVec<[ListItem; 8]>,
+    items: SmallVec<[AnyElement; 8]>,
     gap: f32,
     marker_color: Color,
     marker_font_size: f32,
@@ -356,7 +360,7 @@ impl List {
 
     /// Add a single item to the list
     pub fn item(mut self, item: impl Into<AnyElement>) -> Self {
-        self.items.push(ListItem::new(item));
+        self.items.push(AnyElement::new(ListItem::new(item)));
         self
     }
 
@@ -367,7 +371,7 @@ impl List {
         E: Into<AnyElement>,
     {
         for item in items {
-            self.items.push(ListItem::new(item));
+            self.items.push(AnyElement::new(ListItem::new(item)));
         }
         self
     }
@@ -557,43 +561,16 @@ impl Element for List {
         cx: &mut EventContext,
         event: &crate::core::event::KeyEvent,
     ) -> bool {
-        if let Some(focused) = cx.focused_id() {
-            for item in self.items.iter_mut().rev() {
-                if item.id == Some(focused) {
-                    return item.handle_key_event(cx, event);
-                }
-            }
-        }
-
-        for item in self.items.iter_mut().rev() {
-            if item.handle_key_event(cx, event) {
-                return true;
-            }
-        }
-
-        false
+        // A dialog opened during this layout can cover the row that still
+        // has focus. Visit rows in reverse paint order, once each.
+        self.items
+            .iter_mut()
+            .rev()
+            .any(|item| item.handle_key_event(cx, event))
     }
 
     fn dispatch_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
-        if let Some(focused) = cx.focused_id() {
-            for item in self.items.iter_mut().rev() {
-                if item.contains_id(focused) {
-                    let outcome = item.dispatch_action(cx, action);
-                    if outcome.is_handled() {
-                        return outcome;
-                    }
-                }
-            }
-        }
-
-        for item in self.items.iter_mut().rev() {
-            let outcome = item.dispatch_action(cx, action);
-            if outcome.is_handled() {
-                return outcome;
-            }
-        }
-
-        ActionOutcome::Ignored
+        dispatch_action_to_children(&mut self.items, cx, action)
     }
 
     fn handle_text_input_event(&mut self, cx: &mut EventContext, event: &TextInputEvent) -> bool {
@@ -641,8 +618,12 @@ impl Element for List {
         false
     }
 
-    fn contains_id(&self, id: ElementId) -> bool {
-        self.id == Some(id) || self.items.iter().any(|item| item.contains_id(id))
+    fn children(&self) -> &[AnyElement] {
+        &self.items
+    }
+
+    fn children_mut(&mut self) -> &mut [AnyElement] {
+        &mut self.items
     }
 }
 

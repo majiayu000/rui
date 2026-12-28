@@ -387,6 +387,11 @@ impl TextArea {
         }
         if same_identity && (!self.value_supplied || self.editor.text() == previous.editor.text()) {
             std::mem::swap(&mut self.editor, &mut previous.editor);
+            // Hidden children skip layout. Keep the owner addressable until
+            // the input method can cancel its provisional text.
+            if self.editor.composition().is_some() {
+                self.id.adopt(previous.id.get());
+            }
             self.sync_state_from_editor();
             // Drag anchors and visual caret positions refer to this editor's text.
             if !self.state.disabled {

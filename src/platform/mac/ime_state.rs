@@ -179,9 +179,14 @@ where
     let Some(owner) = take_lost_composition_owner(presenter, ime_state) else {
         return false;
     };
+    let redraw = cancel_previous_owner(presenter, owner);
+    window.discard_text_input_state();
+    redraw
+}
+
+fn cancel_previous_owner<E: Element>(presenter: &mut Presenter<E>, owner: ElementId) -> bool {
     let (handled, redraw_requested) =
         dispatch_text_input_event_to(presenter, owner, &TextInputCommand::CancelComposition);
-    window.discard_marked_text();
     if !handled {
         log::error!("failed to cancel macOS composition for its previous focused owner");
     }
@@ -207,11 +212,24 @@ where
     ime_state.cancel_owner_after_focus_change(presenter.focused_element(), owner_exists)
 }
 
-/// Syncs the focused text-input snapshot into AppKit.
-///
-/// Returns `(sync_result, redraw_requested)`. `redraw_requested` is true when an invalid
-/// snapshot forced a post-frame `CancelComposition` that mutated the input; the run loop must
-/// schedule a platform redraw so marked text does not linger until an unrelated event.
+// Paint can move focus into a modal after the last input event. An editor
+// can also stop accepting input without losing its place in the tree.
+fn snapshot_for_sync<E: Element>(
+    presenter: &mut Presenter<E>,
+    ime_state: &mut NativeImeState,
+    discard: impl FnOnce(),
+) -> (Option<TextInputSnapshot>, bool) {
+    let focused = presenter.focused_element();
+    let snapshot = focused.and_then(|id| presenter.root().text_input_snapshot(id));
+    let Some(owner) = ime_state.cancel_owner_after_focus_change(focused, snapshot.is_some()) else {
+        return (snapshot, false);
+    };
+    let redraw = cancel_previous_owner(presenter, owner);
+    discard();
+    (snapshot, redraw)
+}
+
+/// Sync the current snapshot and return any redraw needed by a post-paint cancellation.
 pub(crate) fn sync_text_input_snapshot<E>(
     presenter: &mut Presenter<E>,
     window: &MacWindow,
@@ -220,17 +238,13 @@ pub(crate) fn sync_text_input_snapshot<E>(
 where
     E: Element,
 {
-    let Some(focused) = presenter.focused_element() else {
+    let (snapshot, focus_redraw) =
+        snapshot_for_sync(presenter, ime_state, || window.discard_text_input_state());
+    let Some(snapshot) = snapshot else {
         window
             .content_view
             .update_text_input_state(None, None, None, None, None);
-        return (Ok(()), false);
-    };
-    let Some(snapshot) = presenter.root().text_input_snapshot(focused) else {
-        window
-            .content_view
-            .update_text_input_state(None, None, None, None, None);
-        return (Ok(()), false);
+        return (Ok(()), focus_redraw);
     };
     let (selected_range, marked_range, caret_range) = match text_input_ranges(&snapshot) {
         Ok(ranges) => ranges,
@@ -239,13 +253,10 @@ where
             // previous snapshot (possibly from another input) for later IME callbacks.
             // Also cancel logical composition ownership so the next setMarkedText can
             // BeginComposition instead of failing with CompositionActive.
-            window
-                .content_view
-                .update_text_input_state(None, None, None, None, None);
-            window.discard_marked_text();
+            window.discard_text_input_state();
             let redraw_requested =
                 cancel_logical_composition_after_native_discard(presenter, ime_state);
-            return (Err(err), redraw_requested);
+            return (Err(err), focus_redraw || redraw_requested);
         }
     };
     if snapshot.composition().is_none() && ime_state.composition_owner.take().is_some() {
@@ -258,7 +269,7 @@ where
         Some(caret_range),
         snapshot.caret_bounds(),
     );
-    (Ok(()), false)
+    (Ok(()), focus_redraw)
 }
 
 fn cancel_logical_composition_after_native_discard<E>(
@@ -274,14 +285,7 @@ where
     if !presenter.root().contains_id(owner) {
         return false;
     }
-    let (handled, redraw_requested) =
-        dispatch_text_input_event_to(presenter, owner, &TextInputCommand::CancelComposition);
-    if !handled {
-        log::error!("failed to cancel macOS composition after invalid IME snapshot discard");
-    }
-    // CancelComposition may set redraw_requested after Paint/Present; propagate it so the
-    // run loop schedules another frame instead of sleeping on pre-cancellation marked text.
-    handled || redraw_requested
+    cancel_previous_owner(presenter, owner)
 }
 
 fn text_input_ranges(
@@ -306,6 +310,80 @@ mod tests {
     use crate::core::Size;
     use crate::core::text_editing::{TextRange, TextSelection};
     use crate::elements::{div, input};
+
+    #[test]
+    fn a_modal_taking_focus_after_dispatch_cancels_background_preedit() {
+        use crate::advanced_ui::dialog;
+        use crate::core::app::AppContext;
+
+        let page = ElementId::new();
+        let field = ElementId::new();
+        let view = |open| {
+            div()
+                .child(input().id(page).accessibility_label("Page"))
+                .child(dialog("Edit", input().id(field).accessibility_label("Name")).open(open))
+        };
+        let size = Size::new(480., 240.);
+        let mut p = Presenter::with_root(size, view(false));
+        p.layout(size).unwrap();
+        p.paint();
+        p.set_focused_element(Some(page));
+        let mut state = NativeImeState::default();
+        let begin = TextInputCommand::BeginComposition("p".into());
+        assert!(dispatch_text_input_event_for_owner(&mut p, &mut state, &begin).0);
+        let mut app = AppContext::new();
+        app.request_window_rebuild();
+        p.rebuild_if_needed(&mut app, &mut |_| view(true));
+        p.layout(size).unwrap();
+        let commit = TextInputCommand::CommitComposition("拼".into());
+        assert!(!dispatch_text_input_event_for_owner(&mut p, &mut state, &commit).0);
+        assert_eq!(p.focused_element(), Some(page));
+        assert_eq!(state.composition_owner, Some(page));
+        p.paint();
+        p.sync_modal_focus(Some(page));
+        assert_eq!(p.focused_element(), Some(field));
+        let mut discarded = false;
+        let (snapshot, redraw) = snapshot_for_sync(&mut p, &mut state, || discarded = true);
+        assert_eq!(snapshot.unwrap().text(), "");
+        let original = p.root().text_input_snapshot(page).unwrap();
+        assert_eq!(original.text(), "");
+        assert!(original.composition().is_none());
+        assert!(discarded && redraw);
+        assert_eq!(state.composition_owner, None);
+        let (_, redraw) = snapshot_for_sync(&mut p, &mut state, || panic!("already cancelled"));
+        assert!(!redraw);
+    }
+
+    #[test]
+    fn a_disabled_wrapper_hides_the_editor_without_changing_focus() {
+        use crate::advanced_ui::Tooltip;
+        use crate::core::app::AppContext;
+
+        let field = ElementId::new();
+        let view = |disabled| Tooltip::new(input().id(field), "Name").disabled(disabled);
+        let size = Size::new(480., 240.);
+        let mut p = Presenter::with_root(size, view(false));
+        p.layout(size).unwrap();
+        p.set_focused_element(Some(field));
+        let mut state = NativeImeState::default();
+        let begin = TextInputCommand::BeginComposition("p".into());
+        assert!(dispatch_text_input_event_for_owner(&mut p, &mut state, &begin).0);
+        let mut app = AppContext::new();
+        for disabled in [true, false] {
+            app.request_window_rebuild();
+            p.rebuild_if_needed(&mut app, &mut |_| view(disabled));
+            p.layout(size).unwrap();
+            assert_eq!(p.focused_element(), Some(field));
+            let mut discarded = false;
+            let (snapshot, redraw) = snapshot_for_sync(&mut p, &mut state, || discarded = true);
+            assert_eq!((discarded, redraw), (disabled, disabled));
+            if disabled {
+                assert!(snapshot.is_none());
+            } else {
+                assert_eq!(snapshot.unwrap().text(), "");
+            }
+        }
+    }
 
     #[test]
     fn snapshot_ranges_are_document_absolute_utf16_offsets() {
@@ -658,8 +736,7 @@ mod tests {
                 .is_none()
         );
         let resume = TextInputCommand::BeginComposition("resume".to_string());
-        let Some(resume_target) =
-            ime_state.target_for_event(&resume, presenter.focused_element())
+        let Some(resume_target) = ime_state.target_for_event(&resume, presenter.focused_element())
         else {
             panic!("resume begin should claim the focused input");
         };

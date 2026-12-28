@@ -62,6 +62,13 @@ impl MacWindow {
         self.content_view.discard_marked_text();
     }
 
+    pub(crate) fn discard_text_input_state(&self) {
+        // AppKit may query the client synchronously while discarding a mark.
+        self.content_view
+            .update_text_input_state(None, None, None, None, None);
+        self.discard_marked_text();
+    }
+
     pub(crate) fn make_key_and_order_front(&self) {
         unsafe {
             let _: () = msg_send![

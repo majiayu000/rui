@@ -722,7 +722,7 @@ impl Element for Div {
         action: &crate::core::action::ActionId,
     ) -> crate::core::action::ActionOutcome {
         let outcome = dispatch_action_to_children(&mut self.children, cx, action);
-        if outcome.is_handled() {
+        if outcome.is_handled() || cx.key_target.is_some() {
             return outcome;
         }
         self.run_action(action)

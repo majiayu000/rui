@@ -695,5 +695,63 @@ fn replacing_a_dialog_or_opening_two_together_keeps_the_return_chain() {
         session.request_focus(Some(LOCKED));
         rebuild(&mut session);
         assert_eq!(session.focused_element(), Some(LOCKED));
+        open.set([false, false]);
+        rebuild(&mut session);
+        assert_eq!(session.focused_element(), Some(NAME));
     }
+}
+
+#[test]
+fn a_dialog_with_an_explicit_focus_target_returns_to_its_opener() {
+    let open = Cell::new(false);
+    let mut session = mount_or_panic(|_| {
+        div().child(Button::new("Open").id(NAME)).child(
+            dialog(
+                "Options",
+                div()
+                    .child(Button::new("First").id(SAVE))
+                    .child(Button::new("Last").id(LOCKED)),
+            )
+            .open(open.get()),
+        )
+    });
+
+    assert!(session.dispatch_key_event(&tab(false)));
+    assert_eq!(session.focused_element(), Some(NAME));
+    open.set(true);
+    session.app_context_mut().focus(LOCKED);
+    rebuild(&mut session);
+    assert_eq!(session.focused_element(), Some(LOCKED));
+    open.set(false);
+    rebuild(&mut session);
+    assert_eq!(session.focused_element(), Some(NAME));
+    assert_eq!(session.app_context().focused(), Some(NAME));
+}
+
+#[test]
+fn a_pointer_focus_change_blurs_the_previous_field_outside_the_hit_branch() {
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut session = mount_or_panic(|_| form(&log));
+    assert!(session.dispatch_key_event(&tab(false)));
+    assert_eq!(session.focused_element(), Some(NAME));
+    let bounds = session
+        .scene()
+        .layers()
+        .iter()
+        .flat_map(|layer| layer.hit_regions())
+        .find(|region| region.id == SAVE)
+        .unwrap()
+        .bounds;
+    let p = Point::new(
+        bounds.x() + bounds.width() * 0.5,
+        bounds.y() + bounds.height() * 0.5,
+    );
+    assert!(session.pointer_down(p));
+    assert_eq!(session.focused_element(), Some(SAVE));
+    assert_eq!(log.borrow().as_slice(), ["focus Name", "blur Name"]);
+    assert!(session.pointer_up(p));
+    assert_eq!(
+        log.borrow().as_slice(),
+        ["focus Name", "blur Name", "click Save"]
+    );
 }

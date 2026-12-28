@@ -12,7 +12,7 @@ use super::input::{InputState, file_drop_position};
 use crate::core::ElementId;
 use crate::core::app::{AppContext, RedrawSource};
 use crate::core::drag::FileDragEvent;
-use crate::core::event::{Cursor, Event};
+use crate::core::event::{Cursor, Event, KeyEvent};
 use crate::core::frame_pipeline::{
     FramePipeline, FramePipelineError, FramePresentation, FrameStage, IdlePolicy,
 };
@@ -25,8 +25,8 @@ use crate::platform::accessibility_request::{
     AccessibilityRequest, dispatch_accessibility_request,
 };
 use crate::platform::frame_driver::{
-    OrderedInputEvent, append_input_event, dispatch_key, mark_deferred_frame_for_retry,
-    mark_platform_event_redraw, schedule_platform_redraw,
+    OrderedInputEvent, append_input_event, dispatch_key, dispatch_text_input_event_to,
+    mark_deferred_frame_for_retry, mark_platform_event_redraw, schedule_platform_redraw,
     synchronize_viewport_after_platform_events,
 };
 use crate::platform::window::{
@@ -646,6 +646,30 @@ fn dispatch_accessibility_requests<E: Element>(
     }
 }
 
+fn dispatch_winit_key<E: Element>(
+    presenter: &mut Presenter<E>,
+    context: &mut AppContext,
+    is_down: bool,
+    event: &KeyEvent,
+) -> (bool, bool) {
+    // As on macOS, a typed character goes to a focused text input
+    // as text instead of as a key press.
+    if is_down
+        && !event.modifiers.ctrl
+        && !event.modifiers.meta
+        && let Some(ch) = event.char
+        && let Some(target) = presenter.focused_element()
+        && presenter.root().text_input_snapshot(target).is_some()
+    {
+        return dispatch_text_input_event_to(
+            presenter,
+            target,
+            &TextInputCommand::InsertText(ch.to_string()),
+        );
+    }
+    dispatch_key(presenter, context, is_down, event)
+}
+
 /// The `DispatchEvents` stage for a winit window.
 fn dispatch_events<E: Element>(
     presenter: &mut Presenter<E>,
@@ -690,30 +714,12 @@ fn dispatch_events<E: Element>(
                 )
             }
             OrderedInputEvent::Scroll(event) => {
-                let (handled, redraw_requested) = presenter
-                    .with_event_context(|root, event_cx| root.handle_scroll_event(event_cx, event));
+                let (handled, redraw_requested) = presenter.dispatch_scroll_event(event);
                 (handled, redraw_requested, RedrawSource::Element)
             }
             OrderedInputEvent::Key { is_down, event } => {
-                // As on macOS, a typed character goes to a focused text input
-                // as text instead of as a key press.
-                let text = event
-                    .char
-                    .filter(|_| *is_down && !event.modifiers.ctrl && !event.modifiers.meta)
-                    .filter(|_| {
-                        presenter.focused_element().is_some_and(|focused| {
-                            presenter.root().text_input_snapshot(focused).is_some()
-                        })
-                    });
-                let (handled, redraw_requested) = match text {
-                    Some(ch) => presenter.with_event_context(|root, event_cx| {
-                        root.handle_text_input_command(
-                            event_cx,
-                            &TextInputCommand::InsertText(ch.to_string()),
-                        )
-                    }),
-                    None => dispatch_key(presenter, context, *is_down, event),
-                };
+                let (handled, redraw_requested) =
+                    dispatch_winit_key(presenter, context, *is_down, event);
                 (handled, redraw_requested, RedrawSource::PlatformInput)
             }
             OrderedInputEvent::WinitFocus(focused) => {

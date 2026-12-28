@@ -296,13 +296,14 @@ impl Element for Popover {
     }
 
     fn handle_scroll_event(&mut self, cx: &mut EventContext, event: &ScrollEvent) -> bool {
-        if !self.open || !self.state.can_activate() {
+        if !self.state.can_activate() {
             return false;
         }
-
-        let content_bounds = self.content_bounds(cx.taffy, cx.layout_bounds(), cx.window());
-        if self.children[1].handle_scroll_event(&mut cx.for_overlay(content_bounds), event) {
-            return true;
+        if self.open {
+            let content_bounds = self.content_bounds(cx.taffy, cx.layout_bounds(), cx.window());
+            if self.children[1].handle_scroll_event(&mut cx.for_overlay(content_bounds), event) {
+                return true;
+            }
         }
         let anchor = self.anchor_bounds(cx.taffy, cx.layout_bounds());
         self.children[0].handle_scroll_event(&mut cx.with_bounds(anchor), event)
