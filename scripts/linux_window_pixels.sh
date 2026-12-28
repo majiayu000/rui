@@ -24,7 +24,22 @@ open_example() {
   local log="$OUT/$1.log"
   RUST_LOG=rui=info "$EXAMPLES/$1" 2>"$log" &
   app=$!
-  window="$(xdotool search --sync --onlyvisible --pid "$app" | head -n 1)"
+  # A synchronous search never returns if the example fails before mapping.
+  for _ in $(seq 100); do
+    if ! kill -0 "$app" 2>/dev/null; then
+      echo "FAIL $1: exited before opening a window (see $log)" >&2
+      return 1
+    fi
+    window="$(xdotool search --onlyvisible --pid "$app" | head -n 1 || true)"
+    [[ -n "$window" ]] && break
+    sleep 0.1
+  done
+  if [[ -z "$window" ]]; then
+    echo "FAIL $1: timed out waiting for a visible window (see $log)" >&2
+    kill -KILL "$app" 2>/dev/null || true
+    wait "$app" 2>/dev/null || true
+    return 1
+  fi
   for _ in $(seq 100); do
     grep -q "winit window presenting through" "$log" && break
     sleep 0.1
