@@ -259,6 +259,8 @@ fn only_painted_fixed_rows_can_block_scrolling_with_a_dialog() {
 
 mod custom_modal {
     use super::*;
+    use rui::advanced_ui::{button, menu, toolbar};
+    use rui::core::event::{Event, FocusEvent, KeyCode, KeyEvent};
     use rui::core::style::Style;
     use rui::elements::AnyElement;
     use rui::elements::element::{EventContext, LayoutContext, PaintContext};
@@ -306,6 +308,256 @@ mod custom_modal {
 
         fn children_mut(&mut self) -> &mut [AnyElement] {
             std::slice::from_mut(&mut self.pane)
+        }
+    }
+
+    fn focus_pane(transparent: bool, owner: ElementId, controls: impl Element) -> AnyElement {
+        if transparent {
+            Modal {
+                owner,
+                pane: controls.into(),
+            }
+            .into()
+        } else {
+            Dialog::new("Tools", controls).id(owner).into()
+        }
+    }
+
+    #[test]
+    fn first_paint_and_tab_stay_inside_the_modal_with_or_without_a_dialog_node() {
+        for transparent in [false, true] {
+            let [page, owner, first, actions] = std::array::from_fn(|_| ElementId::new());
+            let mut session = mount(Size::new(320.0, 240.0), |_| {
+                let controls = div()
+                    .flex_col()
+                    .child(button("First").id(first))
+                    .child(menu("Actions", [("save", "Save"), ("open", "Open")]).id(actions));
+                div()
+                    .child(button("Page").id(page))
+                    .child(focus_pane(transparent, owner, controls))
+                    .child(button("After"))
+            })
+            .unwrap();
+            assert_eq!(session.scene().overlays()[0].owner, owner);
+            let tree = session.accessibility_tree().unwrap();
+            assert_eq!(tree.find(owner).is_none(), transparent);
+            assert_eq!(
+                session.focused_element(),
+                Some(first),
+                "first paint, transparent={transparent}"
+            );
+
+            let tab = KeyEvent::new(KeyCode::Tab, Modifiers::none());
+            let back = KeyEvent::new(KeyCode::Tab, Modifiers::shift());
+            for (event, expected) in [
+                (&tab, actions),
+                (&tab, first),
+                (&back, actions),
+                (&back, first),
+            ] {
+                assert!(session.dispatch_key_event(event));
+                assert_eq!(session.focused_element(), Some(expected));
+            }
+            let item = tree.find(actions).unwrap().a11y_children()[0].a11y_id();
+            session.app_context_mut().focus(item);
+            session.frame().unwrap();
+            assert_eq!(session.focused_element(), Some(item));
+            session.app_context_mut().focus(page);
+            session.frame().unwrap();
+            assert_eq!(
+                session.focused_element(),
+                Some(item),
+                "reject focus outside the modal"
+            );
+            assert!(session.dispatch_key_event(&tab));
+            assert_eq!(session.focused_element(), Some(first));
+        }
+    }
+
+    #[test]
+    fn an_opening_modal_preserves_requested_focus_then_restores_its_opener() {
+        for transparent in [false, true] {
+            let [opener, owner, requested] = std::array::from_fn(|_| ElementId::new());
+            let open = Cell::new(false);
+            let mut session = mount(Size::new(320.0, 240.0), |_| {
+                div()
+                    .child(button("Open").id(opener))
+                    .when(open.get(), |root| {
+                        let controls = div()
+                            .child(button("First"))
+                            .child(button("Requested").id(requested));
+                        root.child(focus_pane(transparent, owner, controls))
+                    })
+            })
+            .unwrap();
+            session.app_context_mut().focus(opener);
+            session.frame().unwrap();
+            assert_eq!(session.focused_element(), Some(opener));
+            open.set(true);
+            session.app_context_mut().request_rebuild();
+            session.app_context_mut().focus(requested);
+            session.frame().unwrap();
+            assert_eq!(session.scene().overlays()[0].owner, owner);
+            assert_eq!(
+                session.focused_element(),
+                Some(requested),
+                "opening, transparent={transparent}"
+            );
+            open.set(false);
+            session.app_context_mut().request_rebuild();
+            session.frame().unwrap();
+            assert!(session.scene().overlays().is_empty());
+            assert_eq!(session.focused_element(), Some(opener));
+        }
+    }
+
+    fn check_focus_after_close(transparent: bool, retain: bool, replace: bool) {
+        let [opener, next, old, inside, new, second] = std::array::from_fn(|_| ElementId::new());
+        let active = Cell::new(None);
+        let mut session = mount(Size::new(320.0, 240.0), |_| {
+            let show = active.get() == Some(old);
+            let controls = button("Inside").id(inside);
+            let root = div()
+                .child(button("Open").id(opener))
+                .child(button("Next").id(next));
+            let root = if !retain {
+                root.when(show, |root| {
+                    root.child(focus_pane(transparent, old, controls))
+                })
+            } else if transparent {
+                // A closed popover retains the custom modal without painting it.
+                let pane = focus_pane(true, old, controls);
+                root.child(Popover::new("Panel", div(), pane).open(show))
+            } else {
+                root.child(Dialog::new("Old", controls).id(old).open(show))
+            };
+            root.when(active.get() == Some(new), |root| {
+                let controls = div()
+                    .child(button("First"))
+                    .child(button("Second").id(second));
+                root.child(focus_pane(transparent, new, controls))
+            })
+        })
+        .unwrap();
+        session.app_context_mut().focus(opener);
+        session.frame().unwrap();
+        assert_eq!(session.focused_element(), Some(opener));
+        active.set(Some(old));
+        session.app_context_mut().request_rebuild();
+        session.frame().unwrap();
+        assert_eq!(session.scene().overlays().last().unwrap().owner, old);
+        assert_eq!(session.focused_element(), Some(inside));
+
+        let target = if replace { second } else { next };
+        active.set(replace.then_some(new));
+        session.app_context_mut().request_rebuild();
+        session.app_context_mut().focus(target);
+        session.frame().unwrap();
+        assert_eq!(
+            session.scene().overlays().last().map(|o| o.owner),
+            active.get()
+        );
+        assert_eq!(
+            session.focused_element(),
+            Some(target),
+            "transparent={transparent} retain={retain} replace={replace}"
+        );
+        if replace {
+            active.set(None);
+            session.app_context_mut().request_rebuild();
+            session.frame().unwrap();
+            assert_eq!(session.focused_element(), Some(opener));
+        }
+    }
+
+    #[test]
+    fn closing_a_modal_respects_a_same_frame_focus_request() {
+        for transparent in [false, true] {
+            for retain in [false, true] {
+                check_focus_after_close(transparent, retain, false);
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_a_modal_respects_requested_focus_and_keeps_the_opener() {
+        for transparent in [false, true] {
+            for retain in [false, true] {
+                check_focus_after_close(transparent, retain, true);
+            }
+        }
+    }
+
+    #[test]
+    fn regaining_window_focus_as_a_modal_closes_restores_the_page_control() {
+        for transparent in [false, true] {
+            let [page, owner, inside] = std::array::from_fn(|_| ElementId::new());
+            let open = Cell::new(false);
+            let mut session = mount(Size::new(320.0, 240.0), |_| {
+                div()
+                    .child(button("Page").id(page))
+                    .when(open.get(), |root| {
+                        root.child(focus_pane(transparent, owner, button("Inside").id(inside)))
+                    })
+            })
+            .unwrap();
+            session.app_context_mut().focus(page);
+            session.frame().unwrap();
+            assert_eq!(session.focused_element(), Some(page));
+            session.dispatch_window_event(&Event::Blur(FocusEvent { focused: false }));
+            assert_eq!(session.focused_element(), None);
+            open.set(true);
+            session.app_context_mut().request_rebuild();
+            session.frame().unwrap();
+            assert_eq!(session.focused_element(), Some(inside));
+            open.set(false);
+            session.app_context_mut().request_rebuild();
+            session.dispatch_window_event(&Event::Focus(FocusEvent { focused: true }));
+            assert!(session.scene().overlays().is_empty());
+            assert_eq!(session.focused_element(), Some(page));
+        }
+    }
+
+    #[test]
+    fn an_opening_modal_rejects_background_focus_before_callbacks_run() {
+        for transparent in [false, true] {
+            let [page, owner, inside] = std::array::from_fn(|_| ElementId::new());
+            let open = Cell::new(false);
+            let mut session = mount(Size::new(320.0, 240.0), |_| {
+                let page = rui::elements::input()
+                    .id(page)
+                    .accessibility_label("Page")
+                    .on_focus(|| panic!("the background gained focus"));
+                div().child(page).when(open.get(), |root| {
+                    root.child(focus_pane(transparent, owner, button("Inside").id(inside)))
+                })
+            })
+            .unwrap();
+            open.set(true);
+            session.app_context_mut().request_rebuild();
+            session.app_context_mut().focus(page);
+            session.frame().unwrap();
+            assert_eq!(session.focused_element(), Some(inside));
+        }
+    }
+
+    #[test]
+    fn a_transparent_modal_with_no_enabled_controls_keeps_focus_off_the_page() {
+        let owner = ElementId::new();
+        let mut session = mount(Size::new(320.0, 240.0), |_| {
+            let tools = toolbar("Tools").disabled(true).child(focus_pane(
+                true,
+                owner,
+                button("Unavailable"),
+            ));
+            div().child(tools).child(button("Page"))
+        })
+        .unwrap();
+        assert_eq!(session.scene().overlays()[0].owner, owner);
+        assert_eq!(session.focused_element(), Some(owner));
+        for modifiers in [Modifiers::none(), Modifiers::shift()] {
+            session.dispatch_key_event(&KeyEvent::new(KeyCode::Tab, modifiers));
+            assert_eq!(session.focused_element(), Some(owner));
         }
     }
 

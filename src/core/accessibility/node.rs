@@ -53,11 +53,15 @@ pub enum AccessibilityAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AccessibilityContext {
     focused: Option<ElementId>,
+    pub(crate) request_target: Option<ElementId>,
 }
 
 impl AccessibilityContext {
     pub fn new(focused: Option<ElementId>) -> Self {
-        Self { focused }
+        Self {
+            focused,
+            request_target: None,
+        }
     }
 
     pub fn a11y_focused_id(&self) -> Option<ElementId> {
@@ -295,6 +299,14 @@ impl AccessibilityNode {
         &self.children
     }
 
+    fn find(&self, id: ElementId, scope: Option<ElementId>) -> Option<(&Self, bool)> {
+        let scope = scope.filter(|owner| *owner != self.id);
+        if self.id == id {
+            return Some((self, scope.is_none()));
+        }
+        self.children.iter().find_map(|child| child.find(id, scope))
+    }
+
     pub fn label_required(
         id: ElementId,
         role: AccessibilityRole,
@@ -457,11 +469,19 @@ impl AccessibilityNode {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct AccessibilityTree {
     roots: Vec<AccessibilityNode>,
+    // A failed publication keeps the previous tree and its painted modal together.
+    pub(crate) modal_scope: Option<ElementId>,
+    // Only needed for custom modals that have no semantic node of their own.
+    pub(crate) implicit_members: std::collections::HashSet<ElementId>,
 }
 
 impl AccessibilityTree {
     pub fn new(roots: Vec<AccessibilityNode>) -> Self {
-        Self { roots }
+        Self {
+            roots,
+            modal_scope: None,
+            implicit_members: Default::default(),
+        }
     }
 
     pub fn roots(&self) -> &[AccessibilityNode] {
@@ -473,7 +493,17 @@ impl AccessibilityTree {
     }
 
     pub fn find(&self, id: ElementId) -> Option<&AccessibilityNode> {
-        self.roots.iter().find_map(|node| find_node(node, id))
+        self.find_scoped(id, None).map(|(node, _)| node)
+    }
+
+    /// Locate the node and tell whether it belongs to the given scope in one walk.
+    pub(crate) fn find_scoped(
+        &self,
+        id: ElementId,
+        scope: Option<ElementId>,
+    ) -> Option<(&AccessibilityNode, bool)> {
+        let scope = scope.filter(|_| !self.implicit_members.contains(&id));
+        self.roots.iter().find_map(|node| node.find(id, scope))
     }
 
     /// The live regions ([`AccessibilityRole::Status`] nodes) in the tree, in
@@ -489,11 +519,4 @@ impl AccessibilityTree {
         }
         found
     }
-}
-
-fn find_node(node: &AccessibilityNode, id: ElementId) -> Option<&AccessibilityNode> {
-    if node.id == id {
-        return Some(node);
-    }
-    node.children.iter().find_map(|child| find_node(child, id))
 }

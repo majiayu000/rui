@@ -360,12 +360,38 @@ impl<E> Presenter<E>
 where
     E: Element,
 {
+    pub(crate) fn accessibility_modal(scene: &Scene) -> Option<ElementId> {
+        scene
+            .overlays()
+            .iter()
+            .rfind(|layer| layer.modal)
+            .map(|layer| layer.owner)
+    }
+
+    pub(crate) fn accessibility_snapshot(
+        &self,
+        context: &AccessibilityContext,
+        scope: Option<ElementId>,
+    ) -> Result<AccessibilityTree, AccessibilityError> {
+        let mut tree = AccessibilityTree::new(self.root.accessibility_nodes(context)?);
+        tree.modal_scope = scope;
+        // An explicit dialog can be nested inside a custom toolbar. Only
+        // fall back to structural ownership if no such node was emitted.
+        // Keep this on the snapshot: applications may cache and reuse nodes.
+        if let Some(owner) = scope
+            && tree.find(owner).is_none()
+        {
+            tree.implicit_members =
+                crate::elements::element::implicit_modal_members(&self.root, owner, tree.roots())
+                    .unwrap_or_default();
+        }
+        Ok(tree)
+    }
+
     pub fn accessibility_tree(&self) -> Result<AccessibilityTree, AccessibilityError> {
         let context = AccessibilityContext::new(self.focused_element);
-        let mut tree = self
-            .root
-            .accessibility_nodes(&context)
-            .map(AccessibilityTree::new)?;
+        let mut tree =
+            self.accessibility_snapshot(&context, Self::accessibility_modal(&self.scene))?;
         let bounds_by_id = self.scene.accessibility_regions();
         for node in tree.roots_mut() {
             apply_accessibility_bounds(node, self.root_bounds, bounds_by_id);

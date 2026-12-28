@@ -2,6 +2,7 @@
 //! moving focus with the window as it loses and gets back key status.
 
 use super::Presenter;
+use crate::core::ElementId;
 use crate::core::action::{can_refocus, sync_focus};
 use crate::core::app::AppContext;
 use crate::core::app::FocusRequest;
@@ -12,21 +13,21 @@ impl<E> Presenter<E>
 where
     E: Element,
 {
+    // Layout can replace a modal before paint. Only collect input geometry
+    // when there is a focus target to check.
+    fn can_focus_now(&mut self, id: ElementId) -> bool {
+        let modal = self.with_input_scene(Self::accessibility_modal);
+        can_refocus(self.root(), id, modal)
+    }
+
     /// Apply the focus change asked for with `AppContext::focus` or `blur`, and
     /// let the elements that gain or lose focus react. Returns whether the
     /// focus changed.
     pub(crate) fn apply_focus_request(&mut self, context: &mut AppContext) -> bool {
-        let modal = self
-            .scene
-            .overlays()
-            .iter()
-            .rev()
-            .find(|overlay| overlay.modal)
-            .map(|overlay| overlay.owner);
         let next = match context.take_focus_request() {
             None => return false,
             Some(FocusRequest::Blur) => None,
-            Some(FocusRequest::Focus(id)) if can_refocus(self.root(), id, modal) => Some(id),
+            Some(FocusRequest::Focus(id)) if self.can_focus_now(id) => Some(id),
             Some(FocusRequest::Focus(id)) => {
                 log::error!(
                     "focus asked for element {id:?}, which is not focusable in this window"
@@ -80,16 +81,9 @@ where
             return self.handle_window_event(&Event::Blur(FocusEvent { focused: false }));
         }
         let handled = self.handle_window_event(&Event::Focus(FocusEvent { focused: true }));
-        let modal = self
-            .scene
-            .overlays()
-            .iter()
-            .rev()
-            .find(|overlay| overlay.modal)
-            .map(|overlay| overlay.owner);
         if let Some(id) = self.focus_before_blur.take()
             && self.focused_element().is_none()
-            && can_refocus(&self.root, id, modal)
+            && self.can_focus_now(id)
         {
             self.set_focused_element(Some(id));
             self.with_event_context(|root, event_cx| sync_focus(root, event_cx));

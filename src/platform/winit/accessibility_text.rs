@@ -44,10 +44,12 @@ pub(super) fn text_runs(
     let geometry = geometry.filter(|geometry| {
         geometry.layout().text() == value && geometry.layout().lines().len() == runs.len()
     });
-    let range = node
-        .a11y_text_selection()
-        .map(|range| (range.start(), range.end()))
-        .or_else(|| node.a11y_text_caret().map(|caret| (caret, caret)));
+    // Editors store an ordered range. The caret identifies its active end.
+    let range = match (node.a11y_text_selection(), node.a11y_text_caret()) {
+        (Some(range), Some(caret)) if caret == range.start() => Some((range.end(), caret)),
+        (Some(range), _) => Some((range.start(), range.end())),
+        (None, caret) => caret.map(|offset| (offset, offset)),
+    };
     let selection = range.map(|(anchor, focus)| TextSelection {
         anchor: position(&runs, anchor),
         focus: position(&runs, focus),

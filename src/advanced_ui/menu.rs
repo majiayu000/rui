@@ -192,6 +192,10 @@ impl Menu {
         &self.label
     }
 
+    pub(crate) fn item_ids(&self) -> &[ElementId] {
+        &self.item_ids
+    }
+
     pub fn selected_value(&self) -> Option<&str> {
         self.selected.as_deref()
     }

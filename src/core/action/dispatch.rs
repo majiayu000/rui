@@ -37,7 +37,7 @@ pub(crate) fn route_key_event<E: Element>(
 
 // Start at the root so a disabled ancestor still gets to block the
 // event. Only the branch leading to the modal can deliver it.
-fn in_overlay<E: Element>(
+pub(crate) fn in_overlay<E: Element>(
     root: &mut E,
     cx: &mut EventContext,
     owner: Option<ElementId>,

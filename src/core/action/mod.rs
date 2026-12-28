@@ -6,6 +6,8 @@ mod keymap;
 mod router;
 mod types;
 
+#[cfg(any(all(target_os = "macos", feature = "metal"), feature = "winit"))]
+pub(crate) use dispatch::in_overlay;
 pub(crate) use dispatch::{route_action, route_key_event};
 pub(crate) use focus::{can_refocus, focus_order, scope_contains, sync_focus};
 pub(crate) const ACCESSIBILITY_DECREMENT_ACTION: &str = "__rui_accessibility_decrement";

@@ -272,6 +272,68 @@ pub trait Element: Any {
     }
 }
 
+pub(crate) fn element_by_id(root: &dyn Element, id: ElementId) -> Option<&dyn Element> {
+    if root.id() == Some(id) {
+        return Some(root);
+    }
+    root.children()
+        .iter()
+        .rev()
+        .find_map(|child| element_by_id(&*child.inner, id))
+}
+
+/// When an overlay has no semantic node, use structural ownership for
+/// controls. Virtual children such as menu items follow their control.
+/// A custom root with no structural counterpart must be claimed explicitly.
+pub(crate) fn implicit_modal_members(
+    root: &dyn Element,
+    owner: ElementId,
+    nodes: &[AccessibilityNode],
+) -> Option<std::collections::HashSet<ElementId>> {
+    use crate::renderer::text::FastMap;
+    fn index(
+        root: &dyn Element,
+        owner: ElementId,
+        inside: bool,
+        ids: &mut FastMap<ElementId, bool>,
+    ) {
+        let id = root.id();
+        let inside = inside || id == Some(owner);
+        if let Some(id) = id {
+            ids.insert(id, inside);
+        }
+        // Menu entries have stable IDs but no structural children. Index
+        // them once instead of searching the entire menu for each entry.
+        if let Some(menu) = (root as &dyn std::any::Any).downcast_ref::<crate::advanced_ui::Menu>()
+        {
+            ids.extend(menu.item_ids().iter().map(|&id| (id, inside)));
+        }
+        for child in root.children() {
+            index(&*child.inner, owner, inside, ids);
+        }
+    }
+
+    let modal = element_by_id(root, owner)?;
+    let mut ids = FastMap::default();
+    index(root, owner, false, &mut ids);
+    let mut members = std::collections::HashSet::new();
+    // Semantic wrappers can regroup controls from either side of the modal.
+    // Only a control's actual owner can claim a virtual child.
+    let mut pending: Vec<_> = nodes.iter().collect();
+    while let Some(node) = pending.pop() {
+        let id = node.a11y_id();
+        if ids
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| modal.contains_id(id))
+        {
+            members.insert(id);
+        }
+        pending.extend(node.a11y_children());
+    }
+    Some(members)
+}
+
 /// Find an overlay or a retained input, including content that just closed.
 pub(crate) fn element_by_id_mut(root: &mut dyn Element, id: ElementId) -> Option<&mut dyn Element> {
     if root.id() == Some(id) {
