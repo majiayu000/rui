@@ -233,6 +233,7 @@ impl Input {
                     .composition_range
                     .and_then(|range| self.display_range_for_value_range(range));
                 TextInputSnapshot::new(display, TextSelection::new(anchor, head), composition)
+                    .with_editable(self.can_edit())
                     .with_caret_bounds(self.caret_bounds)
             } else {
                 TextInputSnapshot::new(
@@ -240,6 +241,7 @@ impl Input {
                     self.state_selection(),
                     self.state.composition_range,
                 )
+                .with_editable(self.can_edit())
                 .with_caret_bounds(self.caret_bounds)
                 .with_geometry(self.native_text_input_geometry())
             }
@@ -762,6 +764,7 @@ impl Input {
                 self.id.adopt(previous.id.get());
             }
             self.sync_state_from_editor();
+            self.cancel_composition_if_locked();
         }
     }
 }

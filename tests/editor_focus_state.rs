@@ -245,3 +245,78 @@ fn app_focus_blurs_the_previous_editor_before_focusing_in_either_direction() {
         );
     }
 }
+
+#[test]
+fn losing_editability_cancels_marked_text_before_the_next_composition() {
+    use TextInputEvent::{BeginComposition, CommitComposition};
+    use rui::testing::headless_app;
+
+    for multiline in [false, true] {
+        for disabled in [false, true] {
+            let mut app = headless_app();
+            let id = ElementId::new();
+            let locked = Rc::new(Cell::new(false));
+            let value = Rc::new(RefCell::new(String::from("原")));
+            let model = Rc::clone(&value);
+            let lock = Rc::clone(&locked);
+            let on_change = move |text: &str| *model.borrow_mut() = text.to_owned();
+            let current = Rc::clone(&value);
+            let window = if multiline {
+                app.open_window(WindowOptions::default(), move |_| {
+                    text_area()
+                        .id(id)
+                        .accessibility_label("Notes")
+                        .value(current.borrow().clone())
+                        .read_only(lock.get() && !disabled)
+                        .disabled(lock.get() && disabled)
+                        .on_change(on_change.clone())
+                })
+            } else {
+                app.open_window(WindowOptions::default(), move |_| {
+                    input()
+                        .id(id)
+                        .accessibility_label("Name")
+                        .value(current.borrow().clone())
+                        .read_only(lock.get() && !disabled)
+                        .disabled(lock.get() && disabled)
+                        .on_change(on_change.clone())
+                })
+            }
+            .unwrap();
+            let tab = KeyEvent::new(KeyCode::Tab, Modifiers::none());
+            assert!(app.dispatch_key_event(window, &tab).unwrap());
+            assert!(
+                app.dispatch_text_input_event(window, &BeginComposition("pin".into()))
+                    .unwrap()
+            );
+            assert_eq!(&*value.borrow(), "原pin");
+
+            locked.set(true);
+            app.app_context_mut().request_rebuild();
+            app.frame().unwrap();
+            assert_eq!(
+                app.focused_element(window).unwrap(),
+                (!disabled).then_some(id)
+            );
+            let tree = app.accessibility_tree(window).unwrap();
+            let node = tree.find(id).unwrap();
+            assert_eq!(node.a11y_value(), Some("原"));
+            assert!(node.a11y_text_composition().is_none());
+            app.dispatch_text_input_event(window, &CommitComposition("拼".into()))
+                .unwrap();
+            assert_eq!(&*value.borrow(), "原");
+
+            locked.set(false);
+            app.app_context_mut().request_rebuild();
+            app.frame().unwrap();
+            if disabled {
+                assert!(app.dispatch_key_event(window, &tab).unwrap());
+            }
+            assert!(
+                app.dispatch_text_input_event(window, &BeginComposition("new".into()))
+                    .unwrap()
+            );
+            assert_eq!(&*value.borrow(), "原new");
+        }
+    }
+}

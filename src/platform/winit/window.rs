@@ -62,21 +62,20 @@ pub(super) struct WinitWindow {
 impl WinitWindow {
     /// Point the system input method at the focused field's painted caret.
     fn sync_ime<E: Element>(&self, presenter: &mut Presenter<E>) -> bool {
-        let focused = presenter.focused_element().and_then(|id| {
-            presenter
-                .root()
-                .text_input_snapshot(id)
-                .map(|text| (id, text))
-        });
-        let redraw =
-            self.release_ime_if_focus_changed(presenter, focused.as_ref().map(|(id, _)| *id));
+        let mut session = self.ime.get();
+        let (focused, redraw) = session.sync_focus(presenter);
+        if matches!(session, ImeSession::Inactive) {
+            self.disable_ime();
+        }
         if let Some((id, text)) = focused {
             if matches!(self.ime.get(), ImeSession::Inactive) {
                 self.ime.set(ImeSession::Waiting(id));
                 self.window.set_ime_allowed(true);
             }
-            if matches!(self.ime.get(), ImeSession::Active(_))
-                && let Some(bounds) = text.caret_bounds()
+            if matches!(
+                self.ime.get(),
+                ImeSession::Active(_) | ImeSession::Composing(_)
+            ) && let Some(bounds) = text.caret_bounds()
                 && self.last_ime_area.get() != Some(bounds)
             {
                 self.last_ime_area.set(Some(bounds));
@@ -97,11 +96,16 @@ impl WinitWindow {
         let mut session = self.ime.get();
         let (released, redraw) = session.release_if_focus_changed(presenter, focused);
         if released {
-            self.ime.set(session);
+            self.disable_ime();
+        }
+        redraw
+    }
+
+    fn disable_ime(&self) {
+        if !matches!(self.ime.replace(ImeSession::Inactive), ImeSession::Inactive) {
             self.last_ime_area.set(None);
             self.window.set_ime_allowed(false);
         }
-        redraw
     }
 
     /// Show the cursor the elements under the pointer asked for.
@@ -729,7 +733,11 @@ fn dispatch_events<E: Element>(
             OrderedInputEvent::WinitIme(event) => {
                 let mut session = window.ime.get();
                 let (handled, redraw_requested) = session.dispatch(presenter, event);
-                window.ime.set(session);
+                if matches!(session, ImeSession::Inactive) {
+                    window.disable_ime();
+                } else {
+                    window.ime.set(session);
+                }
                 (handled, redraw_requested, RedrawSource::PlatformInput)
             }
             // Native text and accessibility from AppKit are queued by its runner.

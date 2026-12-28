@@ -429,12 +429,16 @@ fn disabled_and_read_only_editors_cancel_before_their_instance_is_dropped() {
                     input
                         .apply_text_input_command(TextInputCommand::BeginComposition("临时".into()))
                         .unwrap();
+                    let marked = input.text_input_snapshot(owner).unwrap();
+                    assert!(marked.composition().is_some());
                     input.disabled(disabled).read_only(!disabled).into()
                 } else {
                     let mut input = rui::elements::Input::new().id(owner).value("original");
                     input
                         .apply_text_input_command(TextInputCommand::BeginComposition("临时".into()))
                         .unwrap();
+                    let marked = input.text_input_snapshot(owner).unwrap();
+                    assert!(marked.composition().is_some());
                     input.disabled(disabled).read_only(!disabled).into()
                 };
                 ObserveDrop {
@@ -449,7 +453,8 @@ fn disabled_and_read_only_editors_cancel_before_their_instance_is_dropped() {
             p.layout(VIEW).unwrap();
             p.set_focused_element(Some(owner));
             let before = p.root().text_input_snapshot(owner).unwrap();
-            assert!(before.composition().is_some());
+            assert_eq!(before.text(), "original");
+            assert!(before.composition().is_none());
             replace(
                 &mut p,
                 variable_list(&h, [], |_| div().h(40.0)).w(240.0).h(300.0),

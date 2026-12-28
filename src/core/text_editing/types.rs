@@ -174,6 +174,8 @@ pub struct TextInputSnapshot {
     composition: Option<TextRange>,
     caret_bounds: Option<Bounds>,
     geometry: Option<TextInputGeometry>,
+    // None means the editor did not declare its editability.
+    pub(crate) editable: Option<bool>,
 }
 
 impl TextInputSnapshot {
@@ -188,7 +190,13 @@ impl TextInputSnapshot {
             composition,
             caret_bounds: None,
             geometry: None,
+            editable: None,
         }
+    }
+
+    pub(crate) fn with_editable(mut self, editable: bool) -> Self {
+        self.editable = Some(editable);
+        self
     }
 
     pub fn with_caret_bounds(mut self, caret_bounds: Option<Bounds>) -> Self {

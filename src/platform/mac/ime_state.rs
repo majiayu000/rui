@@ -5,8 +5,9 @@ use crate::core::presenter::Presenter;
 use crate::core::text_editing::{
     TextEditError, TextInputCommand, TextInputSnapshot, Utf16TextRange,
 };
-use crate::elements::element::Element;
-use crate::platform::frame_driver::dispatch_text_input_event_to;
+use crate::elements::element::{Element, element_by_id};
+use crate::elements::{Input, TextArea};
+use crate::platform::frame_driver::{OrderedInputEvent, dispatch_text_input_event_to};
 use crate::platform::mac::window::MacWindow;
 
 #[derive(Debug, Default)]
@@ -55,18 +56,29 @@ impl NativeImeState {
     }
 }
 
-pub(crate) fn dispatch_text_input_event<E>(
+// AppKit already reflects the last callback in this window's batch, even if
+// the earlier callbacks were drained separately before sendEvent.
+pub(super) fn should_discard_marked_text(requested: bool, pending: &[OrderedInputEvent]) -> bool {
+    use TextInputCommand::{BeginComposition, BeginCompositionReplacing};
+    requested
+        && !pending.iter().any(|event| {
+            matches!(
+                event,
+                OrderedInputEvent::Text(BeginComposition(_) | BeginCompositionReplacing { .. })
+            )
+        })
+}
+
+pub(crate) fn dispatch_text_input_event<E: Element>(
     presenter: &mut Presenter<E>,
     window: &MacWindow,
     ime_state: &mut NativeImeState,
     event: &TextInputCommand,
-) -> (bool, bool)
-where
-    E: Element,
-{
+    pending: &[OrderedInputEvent],
+) -> (bool, bool) {
     let (handled, mut redraw_requested, discard_marked_text) =
         dispatch_text_input_event_for_owner(presenter, ime_state, event);
-    if discard_marked_text {
+    if should_discard_marked_text(discard_marked_text, pending) {
         window.discard_marked_text();
     }
     if !handled
@@ -92,22 +104,36 @@ where
 
 /// Dispatches to the logical owner, returning `(handled, redraw_requested, discard_marked_text)`.
 /// Native session synchronization stays in the window wrapper.
-pub(crate) fn dispatch_text_input_event_for_owner<E>(
+pub(crate) fn dispatch_text_input_event_for_owner<E: Element>(
     presenter: &mut Presenter<E>,
     ime_state: &mut NativeImeState,
     event: &TextInputCommand,
-) -> (bool, bool, bool)
-where
-    E: Element,
-{
+) -> (bool, bool, bool) {
     let Some(target) = ime_state.target_for_event(event, presenter.focused_element()) else {
         log::error!("discarded macOS text input event without a focused composition owner");
         return (false, false, false);
     };
-    if !presenter.root().contains_id(target) {
+    let root = presenter.root();
+    let check_mark = matches!(
+        event,
+        TextInputCommand::UpdateComposition(_)
+            | TextInputCommand::UpdateCompositionReplacing { .. }
+            | TextInputCommand::SetCompositionSelection(_)
+            | TextInputCommand::CommitComposition(_)
+            | TextInputCommand::CommitCompositionReplacing { .. }
+            | TextInputCommand::CancelComposition
+    );
+    let editor = check_mark.then(|| element_by_id(root, target)).flatten();
+    if editor.is_none() && !root.contains_id(target) {
         ime_state.cancel_owner_after_focus_change(presenter.focused_element(), false);
         log::error!("discarded macOS text input event for a removed element");
         return (false, false, false);
+    }
+    // Virtual owners can forward the editor's snapshot through the root.
+    if check_mark && mark_ended_in_editor(editor.unwrap_or(root), target) {
+        // A lock and unlock can both precede the next native sync.
+        ime_state.composition_owner = None;
+        return (true, false, true);
     }
     let (handled, mut redraw_requested) = dispatch_text_input_event_to(presenter, target, event);
     if !handled
@@ -144,6 +170,21 @@ where
         }
     }
     (handled, redraw_requested, discard_marked_text)
+}
+
+// Built-ins expose the mark without copying their buffer. A forwarding
+// client can also report it by relaying the built-in editor's snapshot.
+fn mark_ended_in_editor(editor: &dyn Element, target: ElementId) -> bool {
+    let any: &dyn std::any::Any = editor;
+    if let Some(input) = any.downcast_ref::<Input>() {
+        return !input.has_composition();
+    }
+    if let Some(area) = any.downcast_ref::<TextArea>() {
+        return area.composition_range().is_none();
+    }
+    editor
+        .text_input_snapshot(target)
+        .is_some_and(|s| s.editable.is_some() && s.composition().is_none())
 }
 
 /// Clears `composition_owner` after a rejected begin. Returns true when the caller must also
@@ -221,10 +262,13 @@ fn snapshot_for_sync<E: Element>(
 ) -> (Option<TextInputSnapshot>, bool) {
     let focused = presenter.focused_element();
     let snapshot = focused.and_then(|id| presenter.root().text_input_snapshot(id));
+    let visible = snapshot.is_some();
+    let snapshot = snapshot.filter(|s| s.editable != Some(false));
     let Some(owner) = ime_state.cancel_owner_after_focus_change(focused, snapshot.is_some()) else {
         return (snapshot, false);
     };
-    let redraw = cancel_previous_owner(presenter, owner);
+    // A visible editor that kept focus already cancelled its mark on lock.
+    let redraw = (Some(owner) != focused || !visible) && cancel_previous_owner(presenter, owner);
     discard();
     (snapshot, redraw)
 }
@@ -262,12 +306,13 @@ where
     if snapshot.composition().is_none() && ime_state.composition_owner.take().is_some() {
         window.discard_marked_text();
     }
+    let caret_bounds = snapshot.caret_bounds();
     window.content_view.update_text_input_state(
-        Some(snapshot.clone()),
+        Some(snapshot),
         Some(selected_range),
         marked_range,
         Some(caret_range),
-        snapshot.caret_bounds(),
+        caret_bounds,
     );
     (Ok(()), focus_redraw)
 }
@@ -303,6 +348,10 @@ fn text_input_ranges(
     )?;
     Ok((selected_range, marked_range, caret_range))
 }
+
+#[cfg(test)]
+#[path = "ime_state_read_only_tests.rs"]
+mod read_only_tests;
 
 #[cfg(test)]
 mod tests {

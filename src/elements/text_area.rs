@@ -139,6 +139,7 @@ impl TextArea {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.state.disabled = disabled;
+        self.cancel_composition_if_locked();
         if disabled {
             self.state.focused = false;
             self.state.hovered = false;
@@ -149,6 +150,7 @@ impl TextArea {
 
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.state.read_only = read_only;
+        self.cancel_composition_if_locked();
         self
     }
 
@@ -320,6 +322,14 @@ impl TextArea {
                 log::error!("text_area {action:?} failed: {err}");
                 ActionOutcome::Ignored
             }
+        }
+    }
+
+    // A selection action can commit the mark before the next IME sync.
+    fn cancel_composition_if_locked(&mut self) {
+        if !self.can_edit() && self.editor.composition().is_some() {
+            self.apply_text_input_command(TextInputCommand::CancelComposition)
+                .expect("editor has an active composition");
         }
     }
 

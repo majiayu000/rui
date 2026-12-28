@@ -745,3 +745,6 @@ fn ime_session_wakes_once_for_commands_sent_outside_a_key_event() {
         "the window drains a key event's commands right after it"
     );
 }
+
+#[path = "text_input_ownership_tests.rs"]
+mod ownership;
