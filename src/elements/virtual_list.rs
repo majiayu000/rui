@@ -49,9 +49,8 @@ pub(crate) struct ListViewport {
     node: NodeId,
     handle: VirtualListHandle,
     estimated: f32,
-    built_offset: f32,
-    pub(crate) depth: usize,
-    confirm_focus: bool,
+    pub(crate) confirm_focus: bool,
+    can_skip_shrink: bool,
     intrinsic_height: Option<f32>,
     requested: Option<f32>,
     item: Option<usize>,
@@ -88,12 +87,10 @@ impl ListViewport {
         state.viewport_height = state.viewport_height.max(layout.size.height);
     }
 
-    pub(crate) fn needs_layout(&self, can_resize: bool) -> bool {
-        let state = self.handle.0.borrow();
-        self.confirm_focus
-            || (can_resize
-                && state.viewport_height > 0.0
-                && (self.estimated != state.viewport_height || self.built_offset != state.offset))
+    pub(crate) fn needs_layout(&self) -> bool {
+        let height = self.handle.0.borrow().viewport_height;
+        height > self.estimated
+            || (height > 0.0 && height < self.estimated && !self.can_skip_shrink)
     }
 
     // Restore the original request once per handle, including when a sibling
@@ -101,7 +98,11 @@ impl ListViewport {
     pub(crate) fn finish(self, retry: bool) {
         if let Some(offset) = self.requested {
             let mut state = self.handle.0.borrow_mut();
-            if retry || state.viewport_height <= 0.0 {
+            // Rebuilding a row can itself request a different scroll.
+            if (retry || state.viewport_height <= 0.0)
+                && state.offset == state.display_offset
+                && state.pending_item.is_none()
+            {
                 state.offset = offset;
                 state.pending_item = self.item;
             }
@@ -498,7 +499,7 @@ impl Element for VirtualList {
                 height = self.style.height.unwrap_or(cx.available_space.height);
             }
             let requested = (!state.shared).then_some(state.offset);
-            let item = state.pending_item.take();
+            let item = requested.and_then(|_| state.pending_item.take());
             if let Some(index) = item
                 && self.count > 0
             {
@@ -509,9 +510,11 @@ impl Element for VirtualList {
                     state.offset = top + self.row_height - height;
                 }
             }
-            state.offset = state.offset.min(self.max_offset(height)).max(0.0);
-            state.display_offset = state.offset;
-            (height, state.offset, requested, item)
+            if !state.shared {
+                state.offset = state.offset.min(self.max_offset(height)).max(0.0);
+                state.display_offset = state.offset;
+            }
+            (height, state.display_offset, requested, item)
         };
         let range = self.rows_in_view(offset, viewport_height);
         let (inherited, rows) = match self.inherited_rows.take() {
@@ -581,14 +584,14 @@ impl Element for VirtualList {
                     let mut event = EventContext::new(Bounds::ZERO, cx.taffy, &mut cx.focused);
                     crate::core::action::sync_focus(self, &mut event);
                 }
-            } else if !confirming && range.len() < self.count {
+            } else if !cx.confirm_list_focus && range.len() < self.count {
                 self.pending_focus = Some(Box::new((index, old, live)));
             } else {
                 Self::cancel_focus(cx, &mut old, live);
             }
         }
         self.parent_moved &= self.pending_focus.is_some();
-        cx.list_depth += 1;
+        let before = cx.list_viewports.len();
         self.row_nodes = (range.start as u64..)
             .zip(self.rows.iter_mut())
             .map(|(index, row)| {
@@ -608,7 +611,6 @@ impl Element for VirtualList {
                 node
             })
             .collect();
-        cx.list_depth -= 1;
         // A newly mounted or moved list can reuse a removed sibling's field ID.
         if unowned && cx.focused.is_some_and(|id| self.contains_id(id)) {
             cx.focused = None;
@@ -645,13 +647,14 @@ impl Element for VirtualList {
         let node = cx
             .new_with_children(style, &[content])
             .expect("Failed to create virtual list layout node");
+        // Extra built rows are harmless unless they can affect focus or a nested list.
+        let leaf = before == cx.list_viewports.len() && cx.focused.is_none();
         cx.list_viewports.push(ListViewport {
             node,
             handle: self.handle.clone(),
             estimated: viewport_height,
-            built_offset: offset,
-            depth: cx.list_depth,
             confirm_focus: self.pending_focus.is_some(),
+            can_skip_shrink: leaf && item.is_none() && requested.is_none_or(|y| y == offset),
             intrinsic_height,
             requested,
             item,

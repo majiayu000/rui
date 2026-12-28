@@ -396,3 +396,95 @@ fn a_nested_sibling_appears_and_disappears_during_the_scroll_request() {
         assert_eq!(handle.offset(), expected);
     }
 }
+
+#[test]
+fn a_callback_during_layout_can_request_the_next_scroll() {
+    let handle = VirtualListHandle::new();
+    let request = handle.clone();
+    let list = virtual_list(&handle, 20, 40., move |i| {
+        if i == 0 {
+            request.scroll_to(160.);
+        }
+        div()
+    })
+    .w(240.)
+    .h(80.);
+    let size = Size::new(240., 80.);
+    let mut p = Presenter::with_root(size, list);
+    p.layout(size).unwrap();
+    p.paint();
+    p.layout(size).unwrap();
+    assert_eq!(handle.offset(), 160.);
+}
+
+#[test]
+fn a_temporary_row_range_does_not_cancel_an_editor_or_consume_a_nested_request() {
+    use rui::core::{ElementId, text_editing::TextInputCommand};
+    use rui::elements::input;
+    for editor in [false, true] {
+        let field = ElementId::named("draft");
+        let handle = VirtualListHandle::new();
+        let inner = handle.clone();
+        let nested = VirtualListHandle::new();
+        let other = nested.clone();
+        let outer = virtual_list(&VirtualListHandle::new(), 20, 240., move |i| {
+            let row = div().w(160.).h(240.);
+            if i == 3 {
+                row.child(virtual_list(&inner, 20, 40., |_| div()).id("tall").h(240.))
+            } else {
+                row
+            }
+        })
+        .w(160.)
+        .h_full();
+        let short = virtual_list(&handle, 20, 40., move |i| {
+            let row = div().w(160.).h(40.);
+            if i != 3 {
+                row
+            } else if editor {
+                row.child(input().id(field))
+            } else {
+                row.child(virtual_list(&other, 20, 40., |_| div()).h_full())
+            }
+        })
+        .id("short")
+        .w(160.)
+        .h(40.);
+        let size = Size::new(320., 240.);
+        let root = div().flex_row().w(320.).h_full().child(short).child(outer);
+        let mut p = Presenter::with_root(size, root);
+        if editor {
+            handle.scroll_to(120.);
+        }
+        p.layout(size).unwrap();
+        p.paint();
+        if editor {
+            p.set_focused_element(Some(field));
+            assert!(
+                p.with_event_context(|r, cx| r.handle_text_input_command(
+                    cx,
+                    &TextInputCommand::BeginComposition("pin".into())
+                ))
+                .0
+            );
+        } else {
+            nested.scroll_to_item(8);
+        }
+        handle.scroll_to_item(8);
+        p.layout(Size::new(320., 960.)).unwrap();
+        p.paint();
+        assert_eq!(handle.offset(), 120.);
+        if editor {
+            assert_eq!(p.focused_element(), Some(field));
+            assert!(
+                p.with_event_context(|r, cx| r.handle_text_input_command(
+                    cx,
+                    &TextInputCommand::CommitComposition("拼".into())
+                ))
+                .0
+            );
+        } else {
+            assert_eq!(nested.offset(), 320.);
+        }
+    }
+}

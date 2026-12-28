@@ -77,10 +77,11 @@ impl FramePipeline {
         focused: &mut Option<ElementId>,
     ) -> Result<Bounds, FramePipelineError> {
         text_measurer.begin_frame();
-        // Each level can expose a new set of children during flex sizing.
-        // Allow one correction per level, independent of the number of siblings.
+        // A new sibling can change the shared height of a list elsewhere in
+        // the tree. Allow one correction per viewport, then settle focus.
         let mut pass = 0;
-        let mut depth = 0;
+        let mut viewports = 0;
+        let mut confirm_focus = false;
         loop {
             let mut cx = match nodes.as_deref_mut() {
                 Some(nodes) => LayoutContext::retained(taffy, viewport_size, text_measurer, nodes),
@@ -90,11 +91,12 @@ impl FramePipeline {
                 }
             };
             cx.focused = *focused;
+            cx.confirm_list_focus = confirm_focus;
             let root_node = root.layout(&mut cx);
             *focused = cx.focused;
             let lists = std::mem::take(&mut cx.list_viewports);
+            viewports = viewports.max(lists.len());
             for list in &lists {
-                depth = depth.max(list.depth);
                 list.fit_parent(cx.taffy);
             }
             Self::compute_root_layout(cx, root_node, viewport_size)?;
@@ -102,7 +104,9 @@ impl FramePipeline {
             for list in &lists {
                 list.measure(taffy);
             }
-            let changed = lists.iter().any(|list| list.needs_layout(pass <= depth));
+            let resize = pass < viewports && lists.iter().any(|list| list.needs_layout());
+            confirm_focus = !resize && lists.iter().any(|list| list.confirm_focus);
+            let changed = resize || confirm_focus;
             for list in lists {
                 list.finish(changed);
             }

@@ -18,7 +18,7 @@ fn next_layout_epoch() -> u64 {
 pub struct LayoutContext<'a> {
     pub(crate) taffy: &'a mut TaffyTree<ElementId>,
     pub(crate) available_space: Size,
-    pub(crate) list_depth: usize,
+    pub(crate) confirm_list_focus: bool,
     pub(crate) list_viewports: SmallVec<[crate::elements::virtual_list::ListViewport; 1]>,
     pub(crate) focused: Option<ElementId>,
     text_measurer: LayoutTextMeasurer<'a>,
@@ -372,7 +372,7 @@ impl<'a> LayoutContext<'a> {
         Self {
             taffy,
             available_space,
-            list_depth: 0,
+            confirm_list_focus: false,
             list_viewports: SmallVec::new(),
             focused: None,
             text_measurer,
