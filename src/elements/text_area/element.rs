@@ -22,6 +22,7 @@ impl Element for TextArea {
                 self.state_selection(),
                 self.state.composition_range,
             )
+            .with_editable(self.can_edit())
             .with_caret_bounds(self.painted_caret.map(|(bounds, _)| bounds))
             .with_geometry(self.native_text_input_geometry())
         })

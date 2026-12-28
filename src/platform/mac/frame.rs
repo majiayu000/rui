@@ -82,7 +82,8 @@ where
         context.mark_redraw_from(RedrawSource::PlatformInput);
     }
 
-    for event in &events.ordered_input_events {
+    let mut pending = events.ordered_input_events.iter();
+    while let Some(event) = pending.next() {
         let (handled, redraw_requested, redraw_source) = match event {
             OrderedInputEvent::Pointer(event, modifiers) => {
                 let dispatch = presenter.dispatch_pointer_event_with(event, *modifiers);
@@ -112,8 +113,13 @@ where
                 (handled, redraw_requested, RedrawSource::PlatformInput)
             }
             OrderedInputEvent::Text(event) => {
-                let (handled, redraw_requested) =
-                    dispatch_text_input_event(presenter, window, ime_state, event);
+                let (handled, redraw_requested) = dispatch_text_input_event(
+                    presenter,
+                    window,
+                    ime_state,
+                    event,
+                    pending.as_slice(),
+                );
                 (handled, redraw_requested, RedrawSource::PlatformInput)
             }
             #[cfg(feature = "winit")]

@@ -342,21 +342,37 @@ fn replacing_root_field_identity_does_not_transfer_history() {
 #[test]
 fn disabled_and_read_only_composition_cleanup_restores_text_and_selection() {
     for disabled in [false, true] {
-        let mut input = Input::new().accessibility_label("Input").value("中😀");
+        let changes = Rc::new(RefCell::new(Vec::new()));
+        let calls = Rc::clone(&changes);
+        let record = move |value: &str| calls.borrow_mut().push(value.to_owned());
+        let mut input = Input::new()
+            .accessibility_label("Input")
+            .value("中😀")
+            .on_change(record.clone());
         action(&mut input, StandardAction::SelectAll);
         command(&mut input, Command::BeginComposition("临时".into()));
         input = input.disabled(disabled).read_only(!disabled);
+        assert_text(&input, "中😀", TextSelection::new(0, 7));
+        if !disabled {
+            action(&mut input, StandardAction::SelectAll);
+        }
         command(&mut input, Command::CancelComposition);
         assert_text(&input, "中😀", TextSelection::new(0, 7));
         let mut area = TextArea::new()
             .accessibility_label("Text area")
             .id(ElementId(2800))
-            .value("中\n😀");
+            .value("中\n😀")
+            .on_change(record);
         action(&mut area, StandardAction::SelectAll);
         command(&mut area, Command::BeginComposition("临时".into()));
         area = area.disabled(disabled).read_only(!disabled);
+        assert_text(&area, "中\n😀", TextSelection::new(0, 8));
+        if !disabled {
+            action(&mut area, StandardAction::SelectAll);
+        }
         command(&mut area, Command::CancelComposition);
         assert_text(&area, "中\n😀", TextSelection::new(0, 8));
+        assert_eq!(*changes.borrow(), ["临时", "中😀", "临时", "中\n😀"]);
     }
 }
 

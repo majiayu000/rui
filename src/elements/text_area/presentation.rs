@@ -400,6 +400,7 @@ impl TextArea {
                 self.visual_caret = previous.visual_caret;
                 self.wheel_scrolled = previous.wheel_scrolled;
             }
+            self.cancel_composition_if_locked();
         }
     }
 }

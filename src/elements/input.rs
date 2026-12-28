@@ -164,6 +164,7 @@ impl Input {
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.state.disabled = disabled;
+        self.cancel_composition_if_locked();
         if disabled {
             self.state.focused = false;
             self.state.hovered = false;
@@ -174,6 +175,7 @@ impl Input {
 
     pub fn read_only(mut self, read_only: bool) -> Self {
         self.state.read_only = read_only;
+        self.cancel_composition_if_locked();
         self
     }
 
@@ -283,6 +285,10 @@ impl Input {
 
     pub fn get_value(&self) -> &str {
         &self.state.value
+    }
+
+    pub(crate) fn has_composition(&self) -> bool {
+        self.editor.composition().is_some()
     }
 
     pub fn apply_text_input_event(
@@ -406,6 +412,14 @@ impl Input {
             cursor -= 1;
         }
         cursor
+    }
+
+    // A selection action can commit the mark before the next IME sync.
+    fn cancel_composition_if_locked(&mut self) {
+        if !self.can_edit() && self.has_composition() {
+            self.apply_text_input_command(TextInputCommand::CancelComposition)
+                .expect("editor has an active composition");
+        }
     }
 
     fn can_edit(&self) -> bool {
