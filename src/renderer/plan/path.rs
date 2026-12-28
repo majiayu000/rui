@@ -93,13 +93,21 @@ impl PathGeometry {
         vertices: &[PathVertex],
         offset: [f32; 2],
         stroke_width: Option<f32>,
-        scale_factor: f32,
+        scale_factor: [f32; 2],
     ) -> Result<(), RendererError> {
         self.edges.clear();
+        // On a non-uniform target the stroke is outlined in logical pixels,
+        // then projected like a fill, so its joins follow the same transform.
+        let project_stroke = stroke_width.is_some() && scale_factor[0] != scale_factor[1];
+        let [sx, sy] = if project_stroke {
+            [1.; 2]
+        } else {
+            scale_factor
+        };
         let device = |vertex: &PathVertex| {
             [
-                (vertex.position[0] + offset[0]) * scale_factor,
-                (vertex.position[1] + offset[1]) * scale_factor,
+                (vertex.position[0] + offset[0]) * sx,
+                (vertex.position[1] + offset[1]) * sy,
             ]
         };
         match stroke_width {
@@ -128,8 +136,16 @@ impl PathGeometry {
                         "stroked path primitive requires at least two vertices",
                     ));
                 }
-                let half_width = width * 0.5 * scale_factor;
+                let half_width = width * 0.5 * sx;
                 stroke_edges(vertices.iter().map(device), half_width, &mut self.edges);
+                if project_stroke {
+                    for [ax, ay, bx, by] in &mut self.edges {
+                        *ax *= scale_factor[0];
+                        *bx *= scale_factor[0];
+                        *ay *= scale_factor[1];
+                        *by *= scale_factor[1];
+                    }
+                }
                 if self.edges.is_empty() {
                     return Err(RendererError::render_failed(
                         "stroked path primitive contains only degenerate segments",
@@ -170,7 +186,7 @@ impl PathGeometry {
     pub(super) fn push_tiles(
         &self,
         color: Rgba,
-        scale_factor: f32,
+        scale_factor: [f32; 2],
         visible: [f32; 4],
         scratch: &mut TileScratch,
         tiles: &mut Vec<GpuPathTile>,
@@ -193,7 +209,8 @@ impl PathGeometry {
         {
             let first = edges.len() as u32;
             edges.extend_from_slice(&self.edges);
-            let logical = area.map(|value| value / scale_factor);
+            let [sx, sy] = scale_factor;
+            let logical = [area[0] / sx, area[1] / sy, area[2] / sx, area[3] / sy];
             tiles.push(GpuPathTile {
                 bounds: [
                     logical[0],
@@ -400,10 +417,10 @@ impl PathGeometry {
         }
 
         let (y0, y1) = (top.max(band.area[1]), bottom.min(band.area[3]));
-        let scale = band.scale_factor;
-        let (y, height) = (y0 / scale, (y1 - y0) / scale);
+        let [sx, sy] = band.scale_factor;
+        let (y, height) = (y0 / sy, (y1 - y0) / sy);
         let tile = |x0: f32, x1: f32, edges: [u32; 2], backdrop: [f32; TILE]| GpuPathTile {
-            bounds: [x0 / scale, y, (x1 - x0) / scale, height],
+            bounds: [x0 / sx, y, (x1 - x0) / sx, height],
             color: band.color,
             edges,
             top,
@@ -606,7 +623,7 @@ struct Band {
     first: i64,
     last: i64,
     color: [f32; 4],
-    scale_factor: f32,
+    scale_factor: [f32; 2],
     /// The device rectangle tiles are cut to.
     area: [f32; 4],
 }

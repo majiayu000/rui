@@ -337,8 +337,8 @@ impl WgpuRenderer {
             }
             let mut clip = 0;
             let mut sprites_bound = None;
-            // The planner checks alignment using the horizontal scale for
-            // both axes. It guarantees device-pixel edges when the scales match.
+            // Keep the solid shader limited to uniform scaling even when
+            // the planner finds aligned edges on both axes.
             let uniform_scale = drawable_size.width / viewport_size.width.max(1.0)
                 == drawable_size.height / viewport_size.height
                 && viewport_size.width >= 1.0;

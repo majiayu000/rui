@@ -32,6 +32,8 @@ struct PictureKey {
     scale_factor: u32,
     /// The logical clip it is drawn in, and the frame's sizes.
     visible: [u32; 4],
+    /// An explicit viewport clips children before their edges are rounded.
+    clipped: bool,
     viewport: [u32; 2],
     drawable: [u32; 2],
 }
@@ -45,6 +47,7 @@ impl PictureKey {
             scale_factor: walk.scale_factor.to_bits(),
             visible: [visible.x(), visible.y(), visible.width(), visible.height()]
                 .map(f32::to_bits),
+            clipped: !walk.clip_stack.is_empty(),
             viewport: [walk.viewport.width(), walk.viewport.height()].map(f32::to_bits),
             drawable: [walk.drawable_size.width, walk.drawable_size.height].map(f32::to_bits),
         }
@@ -60,7 +63,7 @@ impl PictureKey {
             self.visible[1],
             self.visible[2],
             self.visible[3],
-            self.viewport[0] ^ self.drawable[1],
+            self.viewport[0] ^ self.drawable[1] ^ u32::from(self.clipped),
         ];
         for pair in words.chunks(2) {
             let word = u64::from(pair[0]) << 32 | u64::from(pair[1]);
@@ -210,9 +213,10 @@ impl<T: Clone> FramePlanner<T> {
                 self.build_inner_primitive(frame, &primitive, walk, upload)
             }
         });
-        frame.recording = false;
+        let recorded = std::mem::take(&mut frame.recording);
         built?;
         if keeps
+            && recorded
             && self.text_cache.epoch() == epoch
             && self.picture_cache.returning(key, hash, picture)
             && let Some(planned) = self.planned(frame, &marks, entry_clip, walk.clip, key, picture)
@@ -449,4 +453,177 @@ fn merge(last: &mut Item, next: &Item) {
         (Some(a), Some(b)) => Some(super::build::union(a, b)),
         _ => None,
     };
+}
+
+#[cfg(test)]
+struct NoImages;
+
+#[cfg(test)]
+impl TextureUpload for NoImages {
+    type Texture = ();
+    fn upload(&self, _: Size, _: &[u8]) {
+        unreachable!()
+    }
+}
+
+#[test]
+fn cached_pictures_restore_the_current_outer_clip() {
+    use crate::core::{
+        color::Rgba,
+        geometry::{Bounds, Edges},
+        style::Corners,
+    };
+    use crate::renderer::{Primitive, Scene};
+
+    let size = Size::new(80.1, 200.6);
+    let viewport = Bounds::from_xywh(0., 0., size.width, size.height);
+    let quad = |x| Primitive::Quad {
+        bounds: Bounds::from_xywh(x, 197., 20., 4.),
+        background: Rgba::WHITE,
+        border_color: Rgba::TRANSPARENT,
+        border_widths: Edges::ZERO,
+        corner_radii: Corners::ZERO,
+    };
+    let picture = Picture::new(vec![
+        Primitive::PushClip {
+            bounds: Bounds::from_xywh(0., 0., 10., 10.),
+            corner_radii: Corners::ZERO,
+        },
+        Primitive::PopClip,
+        quad(0.),
+    ]);
+    let mut planner = FramePlanner::new(&RendererResourceLimits::default());
+    let mut frame = FrameData::default();
+    // After the inner pop, the picture and its following sibling must both
+    // use the current outer clip, including on a cache hit.
+    let partial = Bounds::from_xywh(0., 0., size.width, size.height - 1.);
+    for (outer, height) in [
+        (Some(partial), 200),
+        (None, 201),
+        (Some(viewport), 201),
+        (Some(partial), 200),
+    ] {
+        let mut scene = Scene::new();
+        if let Some(clip) = outer {
+            scene.push_layer(clip);
+        }
+        scene.insert(Primitive::Picture {
+            picture: picture.clone(),
+            offset: Point::ZERO,
+        });
+        scene.insert(quad(25.));
+        if outer.is_some() {
+            scene.pop_layer();
+        }
+        for pass in 0..3 {
+            planner.begin_frame(None).unwrap();
+            planner
+                .build(
+                    &mut frame,
+                    &scene,
+                    (80, 201),
+                    size,
+                    Some(viewport),
+                    &NoImages,
+                )
+                .unwrap();
+            assert_eq!(frame.plan.refs.len(), 2);
+            for sprite in &frame.plan.refs {
+                assert_eq!(frame.scissors[sprite.clip as usize].height, height);
+            }
+            if pass == 2 {
+                assert_eq!(frame.kept_quads.len(), 1);
+            }
+        }
+    }
+
+    // Both outer scissors end at 200. An explicit outer clip trims the
+    // child before its origin and height round separately, removing row 199.
+    let size = Size::new(80., 199.51);
+    let viewport = Bounds::from_xywh(0., 0., size.width, size.height);
+    let picture = Picture::new(vec![
+        Primitive::PushClip {
+            bounds: Bounds::from_xywh(0., 0.4, 20., 200.),
+            corner_radii: Corners::ZERO,
+        },
+        quad(0.),
+        Primitive::PopClip,
+    ]);
+    for pass in 0..6 {
+        let mut scene = Scene::new();
+        let clipped = pass % 2 == 0;
+        if clipped {
+            scene.push_layer(viewport);
+        }
+        scene.insert(Primitive::Picture {
+            picture: picture.clone(),
+            offset: Point::ZERO,
+        });
+        if clipped {
+            scene.pop_layer();
+        }
+        planner.begin_frame(None).unwrap();
+        planner
+            .build(&mut frame, &scene, (80, 200), size, None, &NoImages)
+            .unwrap();
+        assert_eq!(frame.plan.refs.len(), 1);
+        let clip = frame.plan.refs[0].clip as usize;
+        assert_eq!(frame.scissors[clip].height, if clipped { 199 } else { 200 });
+        if pass >= 4 {
+            assert_eq!(frame.kept_quads.len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_picture_retries_a_missing_image() {
+    use crate::core::{
+        color::Rgba,
+        geometry::{Bounds, Edges},
+        style::Corners,
+    };
+    use crate::renderer::{Primitive, Scene};
+    use crate::{ImageFit, ImageSource};
+
+    let size = Size::new(80., 200.);
+    let bounds = Bounds::from_xywh(0., 0., size.width, size.height);
+    let image = |bounds| Primitive::Image {
+        bounds,
+        source: ImageSource::Texture(7),
+        fit: ImageFit::Fill,
+        corner_radii: Corners::ZERO,
+        opacity: 1.,
+    };
+    let mut scene = Scene::new();
+    scene.insert(Primitive::Picture {
+        picture: Picture::new([image(bounds)]),
+        offset: Point::ZERO,
+    });
+    // Its sibling can still be kept. The offscreen image is never resolved.
+    scene.insert(Primitive::Picture {
+        picture: Picture::new([
+            image(Bounds::from_xywh(100., 0., 10., 10.)),
+            Primitive::Quad {
+                bounds: Bounds::from_xywh(0., 0., 10., 10.),
+                background: Rgba::WHITE,
+                border_color: Rgba::TRANSPARENT,
+                border_widths: Edges::ZERO,
+                corner_radii: Corners::ZERO,
+            },
+        ]),
+        offset: Point::ZERO,
+    });
+    let mut planner = FramePlanner::new(&RendererResourceLimits::default());
+    let mut frame = FrameData::default();
+    for pass in 0..3 {
+        planner.begin_frame(None).unwrap();
+        if pass == 2 {
+            planner.textures.textures.insert(7, ());
+        }
+        planner
+            .build(&mut frame, &scene, (80, 200), size, Some(bounds), &NoImages)
+            .unwrap();
+        assert_eq!(frame.images.len(), usize::from(pass == 2));
+        assert_eq!(frame.kept_quads.len(), usize::from(pass == 2));
+    }
 }

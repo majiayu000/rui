@@ -4,7 +4,7 @@ use super::{Scene, damage_reach, union};
 use crate::core::geometry::Bounds;
 use crate::renderer::primitives::{Primitive, Reach};
 
-/// A range of the previous frame replayed in place, and where it landed.
+/// A range replayed in order without changing its clip commands.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct InPlaceSource {
     pub(super) start: usize,
@@ -20,15 +20,16 @@ impl Scene {
     /// goes through the renderer.
     #[cfg(all(target_os = "macos", feature = "metal"))]
     pub(crate) fn has_same_paint(&self) -> bool {
-        self.same_replay_order_and_gaps(same_paint_command)
+        self.moved == Reach::Nothing
+            && self.primitives.len() == self.previous_primitives.len()
+            && self.same_replay_order_and_gaps(same_paint_command)
     }
 
-    /// Compare repaint gaps after checking that replays leave no holes at a
-    /// different index or after a move. The consumed slots now contain pops.
+    /// Compare the common prefix, accounting for consumed slots left as pops.
+    /// An added or removed tail is damaged separately and cannot change the
+    /// clip scope of commands before it.
     fn same_replay_order_and_gaps(&self, same: impl Fn(&Primitive, &Primitive) -> bool) -> bool {
-        if self.primitives.len() != self.previous_primitives.len() {
-            return false;
-        }
+        let end = self.primitives.len().min(self.previous_primitives.len());
         let same_range = |start, end| {
             self.primitives[start..end]
                 .iter()
@@ -37,13 +38,16 @@ impl Scene {
         };
         let (mut cursor, mut replayed) = (0, 0);
         for source in &self.in_place_sources {
-            if source.start != source.previous_start || !same_range(cursor, source.start) {
+            if source.start != source.previous_start
+                || source.previous_end > end
+                || !same_range(cursor, source.start)
+            {
                 return false;
             }
             replayed += source.previous_end - source.previous_start;
             cursor = source.previous_end;
         }
-        replayed == self.replayed && same_range(cursor, self.primitives.len())
+        replayed == self.replayed && same_range(cursor, end)
     }
 
     /// [`Self::damage`] counting only the previous frame's primitives before
@@ -62,7 +66,11 @@ impl Scene {
         let mut repainted = Vec::new();
         let mut before = 0;
         let mut index = 0;
-        let mut clips_unchanged = None;
+        let clips_changed = (self.has_clips || self.previous_has_clips)
+            && !self.same_replay_order_and_gaps(same_clip_scope);
+        if clips_changed {
+            self.visit_changed_clips(end, |p| damage = union(damage, seen(damage_reach(p))));
+        }
         while index < self.primitives.len() {
             if let Some(range) = unchanged.peek()
                 && range.start == index
@@ -82,9 +90,8 @@ impl Scene {
                 && (self.repainted_same(index, before)
                     || (end == self.previous_primitives.len()
                         && matches!(self.primitives[index], Primitive::PushClip { .. })
-                        && *clips_unchanged.get_or_insert_with(|| {
-                            self.same_replay_order_and_gaps(same_clip_scope)
-                        })));
+                        && !clips_changed
+                        && self.moved == Reach::Nothing));
             if same {
                 repainted.push(index);
             } else {
@@ -98,7 +105,7 @@ impl Scene {
         // Replayed primitives were moved out, leaving clip pops that draw nothing.
         let mut repainted = repainted.into_iter().peekable();
         for (index, primitive) in self.previous_primitives[..end].iter().enumerate() {
-            if repainted.next_if_eq(&index).is_some() {
+            if repainted.next_if_eq(&index).is_some() || matches!(primitive, Primitive::PopClip) {
                 continue;
             }
             damage = union(damage, seen(damage_reach(primitive)));
@@ -109,10 +116,57 @@ impl Scene {
         damage
     }
 
+    /// A changed clip may expose a draw past its bounds. Include draws
+    /// clipped in either frame, even at a separately rounded device edge.
+    fn visit_changed_clips(&self, end: usize, mut visit: impl FnMut(&Primitive)) {
+        let previous = &self.previous_primitives[..end];
+        let all = self.primitives.iter().chain(previous);
+        // A moved or reordered range may have taken a push or pop with it.
+        // Its old scope cannot be recovered from the remaining commands.
+        let tracked: usize = self
+            .in_place_sources
+            .iter()
+            .map(|s| s.previous_end - s.previous_start)
+            .sum();
+        if tracked != self.replayed {
+            all.for_each(visit);
+            return;
+        }
+
+        // Restore consumed slots from the in-order replays as we walk the
+        // previous stack. Slots left behind by a replay are all clip pops.
+        let mut sources = self.in_place_sources.iter().peekable();
+        let old = previous.iter().enumerate().map(|(index, primitive)| {
+            while sources.peek().is_some_and(|s| s.previous_end <= index) {
+                sources.next();
+            }
+            if let Some(source) = sources.peek()
+                && source.previous_start <= index
+            {
+                &self.primitives[source.start + (index - source.previous_start)]
+            } else {
+                primitive
+            }
+        });
+        let mut depth = 0usize;
+        for (index, primitive) in old.enumerate().chain(self.primitives.iter().enumerate()) {
+            if index == 0 {
+                depth = 0;
+            }
+            match primitive {
+                Primitive::PushClip { .. } => depth += 1,
+                Primitive::PopClip => depth = depth.saturating_sub(1),
+                _ if depth == 0 => continue,
+                _ => {}
+            }
+            visit(primitive);
+        }
+    }
+
     /// Whether primitive `index`, painted rather than replayed, is the one the
     /// previous frame drew at `index` and drawn in the same order against
     /// everything replayed in place, so where only it draws nothing changes.
-    /// `before` in-place replays landed before `index`.
+    /// `before` ordered replays landed before `index`.
     ///
     /// An ancestor whose subtree changed paints its background again (#343);
     /// without this that background's whole box is damage.
@@ -130,8 +184,7 @@ impl Scene {
     }
 }
 
-/// Paint commands agree on every clip's scope when the pushes and pops
-/// occur at the same positions in both complete command streams.
+/// Compare clip commands at corresponding positions in the two frames.
 fn same_clip_scope(a: &Primitive, b: &Primitive) -> bool {
     match (a, b) {
         (
@@ -452,5 +505,179 @@ mod tests {
             scene.damage(window()),
             Reach::Within(Bounds::from_xywh(0.0, 0.0, 1_000.0, 11.0))
         );
+    }
+
+    #[test]
+    fn a_later_replay_can_cross_more_than_one_earlier_range() {
+        let mut scene = Scene::new();
+        scene.insert(quad(10.0, 10.0));
+        scene.insert(quad(80.0, 20.0));
+        let mut top = quad(80.0, 20.0);
+        if let Primitive::Quad { background, .. } = &mut top {
+            *background = Rgba::RED;
+        }
+        scene.insert(top);
+        scene.clear();
+        // C, A, B: both A and B cross C, but only B overlaps it.
+        for index in [2, 0, 1] {
+            scene.replay(index..index + 1, 0.0, 0.0).unwrap();
+        }
+        let overlap = Bounds::from_xywh(80.0, 0.0, 20.0, 10.0);
+        assert_eq!(scene.damage(overlap), Reach::Within(overlap));
+
+        scene.clear();
+        // An empty range draws nothing and cannot reorder the next replay.
+        assert_eq!(scene.replay(3..3, 0.0, 0.0), Some(0..0));
+        for index in 0..3 {
+            scene.replay(index..index + 1, 0.0, 0.0).unwrap();
+        }
+        assert_eq!(scene.damage(window()), Reach::Nothing);
+    }
+
+    #[test]
+    fn adding_or_removing_a_clip_repaints_the_exposed_part_of_a_replay() {
+        let mut scene = Scene::new();
+        let clip = Bounds::from_xywh(0.0, 0.0, 20.0, 10.0);
+        let outside = Bounds::from_xywh(20.0, 0.0, 80.0, 10.0);
+        scene.push_layer(clip);
+        scene.insert(quad(0.0, 100.0));
+        scene.pop_layer();
+        scene.clear();
+        scene.replay(1..2, 0.0, 0.0).unwrap();
+        assert_eq!(scene.damage(outside), Reach::Within(outside));
+
+        scene.clear();
+        scene.push_layer(clip);
+        scene.replay(0..1, 0.0, 0.0).unwrap();
+        scene.pop_layer();
+        assert_eq!(scene.damage(outside), Reach::Within(outside));
+    }
+
+    #[test]
+    fn a_shifted_pop_repaints_a_reused_draw_but_not_its_unclipped_background() {
+        let mut scene = Scene::new();
+        let clip = Bounds::from_xywh(0.0, 0.0, 20.0, 10.0);
+        scene.insert(quad(0.0, 1_000.0));
+        scene.push_layer(clip);
+        scene.insert(quad(2.0, 4.0));
+        scene.insert(quad(0.0, 100.0));
+        scene.pop_layer();
+        scene.clear();
+        scene.insert(quad(0.0, 1_000.0));
+        scene.replay(1..2, 0.0, 0.0).unwrap();
+        scene.insert(Primitive::PopClip);
+        scene.insert(quad(0.0, 100.0));
+        assert_eq!(
+            scene.damage(window()),
+            Reach::Within(Bounds::from_xywh(0.0, 0.0, 101.0, 11.0))
+        );
+    }
+
+    #[test]
+    fn a_translation_after_an_unchanged_clip_only_damages_the_moving_quad() {
+        let mut scene = Scene::new();
+        let viewport = Bounds::from_xywh(0.0, 0.0, 1_000.0, 1_000.0);
+        let mut background = quad(0.0, 1_000.0);
+        if let Primitive::Quad { bounds, .. } = &mut background {
+            *bounds = viewport;
+        }
+        scene.insert(background);
+        scene.push_layer(Bounds::from_xywh(0.0, 0.0, 20.0, 20.0));
+        scene.insert(quad(5.0, 10.0));
+        scene.pop_layer();
+        let mut moving = quad(800.0, 10.0);
+        moving.translate(0.0, 800.0);
+        scene.insert(moving);
+        scene.clear();
+        scene.replay(0..4, 0.0, 0.0).unwrap();
+        scene.replay(4..5, 1.0, 0.0).unwrap();
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        assert!(!scene.has_same_paint());
+        assert_eq!(
+            scene.damage(viewport),
+            Reach::Within(Bounds::from_xywh(799.0, 799.0, 13.0, 12.0))
+        );
+    }
+
+    #[test]
+    fn a_far_away_replay_cannot_round_a_visible_edge_inward() {
+        let mut scene = Scene::new();
+        for x in [5.0, -1_073_741_824.0, 70.0] {
+            scene.insert(quad(x, 10.0));
+        }
+        scene.clear();
+        scene.replay(2..3, 0.0, 0.0).unwrap();
+        scene.replay(0..1, 32.0, 0.0).unwrap();
+        scene.replay(1..2, 0.0, 0.0).unwrap();
+        let original = Bounds::from_xywh(5.0, 0.0, 10.0, 10.0);
+        assert_eq!(scene.damage(original), Reach::Within(original));
+    }
+
+    #[test]
+    fn fractional_clip_resize_includes_the_last_device_column() {
+        let mut scene = Scene::new();
+        scene.push_layer(Bounds::from_xywh(0.5, 0.0, 9.5, 10.0));
+        scene.insert(quad(0.0, 20.0));
+        scene.pop_layer();
+        scene.clear();
+        scene.push_layer(Bounds::from_xywh(0.5, 0.0, 10.5, 10.0));
+        scene.replay(1..2, 0.0, 0.0).unwrap();
+        scene.pop_layer();
+        // The renderer rounds the device origin and width separately.
+        let column = Bounds::from_xywh(11.0, 0.0, 1.0, 10.0);
+        assert_eq!(scene.damage(column), Reach::Within(column));
+    }
+
+    #[test]
+    fn growing_or_shrinking_a_frame_does_not_damage_earlier_replayed_clips() {
+        let mut scene = Scene::new();
+        scene.push_layer(Bounds::from_xywh(0.0, 0.0, 20.0, 10.0));
+        scene.insert(quad(0.0, 100.0));
+        scene.pop_layer();
+        for append in [true, false] {
+            scene.clear();
+            scene.replay(0..3, 0.0, 0.0).unwrap();
+            if append {
+                scene.insert(quad(800.0, 10.0));
+            }
+            #[cfg(all(target_os = "macos", feature = "metal"))]
+            assert!(!scene.has_same_paint());
+            assert_eq!(
+                scene.damage(window()),
+                Reach::Within(Bounds::from_xywh(799.0, 0.0, 12.0, 11.0))
+            );
+        }
+    }
+
+    #[test]
+    fn removing_a_broken_image_repaints_the_entire_placeholder() {
+        use crate::{ImageFit, ImageSource};
+        let bounds = Bounds::from_xywh(8., 8., 48., 16.);
+        let paint = |scene: &mut Scene| {
+            scene.push_layer(window());
+            scene.insert(quad(0., 64.));
+            scene.pop_layer();
+        };
+        for (width, height, len) in [(1, 1, 0), (1, 1, 5), (0, 1, 0), (1 << 31, 1 << 31, 0)] {
+            let mut scene = Scene::new();
+            paint(&mut scene);
+            scene.insert(Primitive::Image {
+                bounds,
+                source: ImageSource::Data {
+                    data: vec![0; len],
+                    width,
+                    height,
+                },
+                fit: ImageFit::Contain,
+                corner_radii: Corners::ZERO,
+                opacity: 1.,
+            });
+            scene.clear();
+            paint(&mut scene);
+            assert_eq!(
+                scene.damage(window()),
+                Reach::Within(Bounds::from_xywh(7., 7., 50., 18.))
+            );
+        }
     }
 }

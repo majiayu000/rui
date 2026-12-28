@@ -538,16 +538,12 @@ impl ImageResourceKey {
                 width,
                 height,
             } => {
-                let expected_len = (*width as usize)
-                    .checked_mul(*height as usize)
-                    .and_then(|pixels| pixels.checked_mul(4))
-                    .filter(|bytes| *bytes > 0)
-                    .ok_or_else(|| {
-                        RendererResourceError::invalid(
-                            RendererResourceKind::Image,
-                            "RGBA dimensions must be nonzero and fit in addressable memory",
-                        )
-                    })?;
+                let expected_len = DecodedImage::rgba_len(*width, *height).ok_or_else(|| {
+                    RendererResourceError::invalid(
+                        RendererResourceKind::Image,
+                        "RGBA dimensions must be nonzero and fit in addressable memory",
+                    )
+                })?;
                 if data.len() != expected_len {
                     return Err(RendererResourceError::invalid(
                         RendererResourceKind::Image,

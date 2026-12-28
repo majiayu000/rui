@@ -225,3 +225,8 @@ fn test_image_on_error() {
     }
     assert!(called.load(Ordering::SeqCst));
 }
+
+#[test]
+fn decoded_image_rejects_a_wrapped_rgba_length() {
+    assert!(DecodedImage::new(1 << 31, 1 << 31, vec![]).is_err());
+}

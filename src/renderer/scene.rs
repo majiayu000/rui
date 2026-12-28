@@ -153,13 +153,17 @@ pub struct Scene {
     /// Primitives this frame took from the previous one by [`Scene::replay`].
     replayed: usize,
 
+    /// A frame without clips needs no clip-scope comparison.
+    has_clips: bool,
+    previous_has_clips: bool,
+
     /// Ranges of this frame replayed in place and in order, which drew exactly
     /// what they drew in the previous frame.
     unchanged: Vec<Range<usize>>,
-    /// Each range replayed in place, with where it came from.
+    /// Ordered replay sources with unmodified clip commands.
     in_place_sources: Vec<damage::InPlaceSource>,
-    /// End of the last range replayed from the previous frame, to notice a
-    /// replay that changed order.
+    /// Furthest end replayed from the previous frame. Every earlier range
+    /// crosses at least one replay, even after another jump backwards.
     replayed_from: usize,
     /// Where moved or reordered replays drew, before and after.
     moved: Reach,
@@ -200,6 +204,8 @@ impl Scene {
             frame: NEXT_SCENE_FRAME.fetch_add(1, Ordering::Relaxed),
             previous_frame: 0,
             replayed: 0,
+            has_clips: false,
+            previous_has_clips: false,
             unchanged: Vec::new(),
             in_place_sources: Vec::new(),
             replayed_from: 0,
@@ -226,6 +232,7 @@ impl Scene {
         self.previous_frame = self.frame;
         self.frame = NEXT_SCENE_FRAME.fetch_add(1, Ordering::Relaxed);
         self.replayed = 0;
+        self.previous_has_clips = std::mem::take(&mut self.has_clips);
         self.unchanged.clear();
         self.in_place_sources.clear();
         self.replayed_from = 0;
@@ -247,6 +254,9 @@ impl Scene {
 
     /// Insert a primitive into the scene
     pub fn insert(&mut self, primitive: Primitive) {
+        if matches!(primitive, Primitive::PushClip { .. }) {
+            self.has_clips = true;
+        }
         if let Some(overlay) = self.overlays.target() {
             overlay.push(primitive);
             return;
@@ -298,6 +308,10 @@ impl Scene {
         if range.end > self.previous_primitives.len() || range.start > range.end {
             return None;
         }
+        let start = self.primitives.len();
+        if range.is_empty() {
+            return Some(start..start);
+        }
         let moved = dx != 0.0 || dy != 0.0;
         if moved
             && !self.previous_primitives[range.clone()]
@@ -306,15 +320,19 @@ impl Scene {
         {
             return None;
         }
-        let start = self.primitives.len();
         // Drawn over something painted in between, or moved: its old and new
         // places change. In place and in order, nothing it covers does.
-        let in_place = !moved && range.start >= self.replayed_from;
+        let mut same_scope = range.start >= self.replayed_from;
+        let in_place = !moved && same_scope;
         let (range_start, range_end) = (range.start, range.end);
-        self.replayed_from = range.end;
+        self.replayed_from = self.replayed_from.max(range.end);
         for index in range {
             if !in_place {
-                self.moved = union(self.moved, damage_reach(&self.previous_primitives[index]));
+                // A translated draw is damage, but leaves the clip stack intact.
+                same_scope &=
+                    !matches!(self.previous_primitives[index], Primitive::PushClip { .. });
+                self.moved =
+                    union_moved(self.moved, damage_reach(&self.previous_primitives[index]));
             }
             let mut primitive =
                 std::mem::replace(&mut self.previous_primitives[index], Primitive::PopClip);
@@ -325,19 +343,21 @@ impl Scene {
         }
         self.replayed += self.primitives.len() - start;
         let end = self.primitives.len();
-        if in_place {
+        if same_scope {
             self.in_place_sources.push(damage::InPlaceSource {
                 start,
                 previous_start: range_start,
                 previous_end: range_end,
             });
+        }
+        if in_place {
             match self.unchanged.last_mut() {
                 Some(last) if last.end == start => last.end = end,
                 _ => self.unchanged.push(start..end),
             }
         } else {
             for primitive in &self.primitives[start..end] {
-                self.moved = union(self.moved, damage_reach(primitive));
+                self.moved = union_moved(self.moved, damage_reach(primitive));
             }
         }
         Some(start..end)
@@ -644,6 +664,24 @@ fn damage_reach(primitive: &Primitive) -> Reach {
         Primitive::PopClip => Reach::Nothing,
         primitive => primitive.reach(),
     }
+}
+
+/// Unclipped replays may be far offscreen. Converting their right or bottom
+/// edge to a width or height must not round a visible edge inward.
+fn union_moved(a: Reach, b: Reach) -> Reach {
+    let (Reach::Within(left), Reach::Within(right)) = (a, b) else {
+        return union(a, b);
+    };
+    let mut bounds = left.union(&right);
+    if !left.is_empty() && !right.is_empty() {
+        if bounds.max_x() < left.max_x().max(right.max_x()) {
+            bounds.size.width = bounds.width().next_up();
+        }
+        if bounds.max_y() < left.max_y().max(right.max_y()) {
+            bounds.size.height = bounds.height().next_up();
+        }
+    }
+    Reach::Within(bounds)
 }
 
 fn union(a: Reach, b: Reach) -> Reach {
