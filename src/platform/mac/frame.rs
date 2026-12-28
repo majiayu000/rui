@@ -104,8 +104,7 @@ where
                 )
             }
             OrderedInputEvent::Scroll(event) => {
-                let (handled, redraw_requested) = presenter
-                    .with_event_context(|root, event_cx| root.handle_scroll_event(event_cx, event));
+                let (handled, redraw_requested) = presenter.dispatch_scroll_event(event);
                 (handled, redraw_requested, RedrawSource::Element)
             }
             OrderedInputEvent::Key { is_down, event } => {

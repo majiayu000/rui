@@ -60,6 +60,8 @@ struct LayoutRecord {
     /// No element in the subtree reacts to pointer moves, releases or scrolls,
     /// so dispatch can pass it by.
     pointer_inert: bool,
+    /// Only inert Div and Text nodes. Neither paints hits or overlays.
+    skip_input_paint: bool,
 }
 
 /// Keep `previous` instead of `next`, built at the same place in the next
@@ -165,7 +167,11 @@ impl AnyElement {
     }
 
     pub(crate) fn downcast_mut<E: Element>(&mut self) -> Option<&mut E> {
-        (&mut *self.inner as &mut dyn Any).downcast_mut()
+        let element = (&mut *self.inner as &mut dyn Any).downcast_mut()?;
+        // A typed builder may change children or handlers.
+        self.layout_record = None;
+        self.paint_record.set(None);
+        Some(element)
     }
 
     pub fn new<E: Element>(element: E) -> Self {
@@ -240,28 +246,32 @@ impl AnyElement {
         let node = self.inner.layout(cx);
         cx.identity_parent = parent;
         cx.next_child_index = next_child_index;
-        self.layout_record = match (start, &cx.retained) {
-            (Some(start), Some(pass)) => {
-                let capabilities = self.inner.capabilities();
-                let children = self.children();
-                (capabilities.pure && children.iter().all(|child| child.layout_record.is_some()))
-                    .then(|| LayoutRecord {
-                        epoch: pass.kept.epoch,
-                        last: node,
-                        start: start as u32,
-                        end: pass.cursor() as u32,
-                        text_style: cx.text_style.clone(),
-                        pointer_inert: capabilities.pointer_inert
-                            && children.iter().all(|child| {
-                                child
-                                    .layout_record
-                                    .as_ref()
-                                    .is_some_and(|record| record.pointer_inert)
-                            }),
-                    })
+        self.layout_record = start.zip(cx.retained.as_ref()).and_then(|(start, pass)| {
+            let capabilities = self.inner.capabilities();
+            if !capabilities.pure {
+                return None;
             }
-            _ => None,
-        };
+            // A custom pure element may still paint an overlay at this size.
+            let kind = self.kind();
+            let mut pointer_inert = capabilities.pointer_inert;
+            let mut skip_input_paint = pointer_inert
+                && (kind == TypeId::of::<crate::elements::Div>()
+                    || kind == TypeId::of::<crate::elements::Text>());
+            for child in self.children() {
+                let record = child.layout_record.as_ref()?;
+                pointer_inert &= record.pointer_inert;
+                skip_input_paint &= record.skip_input_paint;
+            }
+            Some(LayoutRecord {
+                epoch: pass.kept.epoch,
+                last: node,
+                start: start as u32,
+                end: pass.cursor() as u32,
+                text_style: cx.text_style.clone(),
+                pointer_inert,
+                skip_input_paint,
+            })
+        });
         node
     }
 
@@ -331,6 +341,14 @@ impl AnyElement {
 
     pub fn paint(&mut self, cx: &mut PaintContext) {
         if !cx.memo {
+            if cx.hit_collection
+                && self
+                    .layout_record
+                    .as_ref()
+                    .is_some_and(|r| r.skip_input_paint)
+            {
+                return;
+            }
             // Nothing a frame leaves out registers a hit region; see `with_viewport`.
             if cx.unseen_reach(&*self.inner).is_some() {
                 return;
@@ -601,7 +619,42 @@ impl AnyElement {
         if self.pointer_inert() {
             return false;
         }
+        if let Some(target) = cx.hit_target() {
+            if self.id() == Some(target) {
+                // The modal owns the wheel. Its content can scroll normally
+                // without giving the same permission to a sibling.
+                let mut inside = cx.with_bounds(cx.layout_bounds());
+                inside.set_hit_target(None);
+                return self.inner.handle_scroll_event(&mut inside, event);
+            }
+            if !self.contains_id(target) {
+                return false;
+            }
+        }
         self.inner.handle_scroll_event(cx, event)
+    }
+
+    // A scoped event traverses the owners of its target, never their
+    // siblings. Resume normal dispatch inside the target and restore the
+    // restriction if an unhandled action bubbles back up.
+    fn route_key<R>(
+        &mut self,
+        cx: &mut EventContext,
+        ignored: R,
+        send: impl FnOnce(&mut dyn Element, &mut EventContext) -> R,
+    ) -> R {
+        if let Some(target) = cx.key_target {
+            if self.id() == Some(target) {
+                cx.key_target = None;
+                let result = send(&mut *self.inner, cx);
+                cx.key_target = Some(target);
+                return result;
+            }
+            if !self.contains_id(target) {
+                return ignored;
+            }
+        }
+        send(&mut *self.inner, cx)
     }
 
     /// Whether the last layout found nothing in the subtree that reacts to
@@ -613,11 +666,13 @@ impl AnyElement {
     }
 
     pub fn handle_key_event(&mut self, cx: &mut EventContext, event: &KeyEvent) -> bool {
-        self.inner.handle_key_event(cx, event)
+        self.route_key(cx, false, |inner, cx| inner.handle_key_event(cx, event))
     }
 
     pub fn dispatch_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
-        self.inner.dispatch_action(cx, action)
+        self.route_key(cx, ActionOutcome::Ignored, |inner, cx| {
+            inner.dispatch_action(cx, action)
+        })
     }
 
     pub fn handle_text_input_event(

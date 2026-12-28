@@ -33,9 +33,10 @@ use crate::core::SharedStr;
 use crate::core::action::{ActionId, ActionOutcome, StandardAction};
 use crate::core::color::Color;
 use crate::core::drag::DRAG_THRESHOLD;
-use crate::core::event::{Cursor, MouseButton};
+use crate::core::event::{Cursor, KeyEvent, MouseButton};
 use crate::core::geometry::{Bounds, Edges, Point};
 use crate::core::style::{Corners, Style};
+use crate::core::text_editing::{TextInputCommand, TextInputEvent};
 use crate::elements::element::{
     AnyElement, Element, EventContext, LayoutContext, PaintContext, PointerEvent, PointerEventKind,
     StableId, dispatch_action_to_children,
@@ -96,6 +97,8 @@ struct Press {
     /// The unit the press selected, which a drag keeps selected.
     origin: (TextPoint, TextPoint),
     dragged: bool,
+    /// A canceled press still owns the release, but cannot extend or click.
+    canceled: bool,
 }
 
 /// Where the selection starts and ends, with the text of those two leaves
@@ -256,6 +259,20 @@ impl SelectionScope {
         for (leaf, previous) in leaves.iter_mut().zip(self.state.leaves.iter_mut()) {
             leaf.adopt_geometry(previous);
         }
+        if let Some(press) = &mut self.state.press {
+            // A replacement at the same index also has a byte zero. A drag
+            // may follow a streamed append, but not start in a different text.
+            let index = press.origin.0.leaf;
+            if self
+                .state
+                .leaves
+                .get(index)
+                .zip(leaves.get(index))
+                .is_none_or(|(old, new)| !new.content.as_str().starts_with(old.content.as_str()))
+            {
+                press.canceled = true;
+            }
+        }
         self.state.leaves = leaves;
         self.keep_valid_selection();
     }
@@ -332,16 +349,6 @@ impl SelectionScope {
         });
     }
 
-    /// Whether the unit `press` selected is still in the scope's text: a
-    /// rebuild while the button is down can take the text it was in away.
-    fn has_origin(&self, press: &Press) -> bool {
-        let in_text = |point: TextPoint| {
-            let leaf = self.state.leaves.get(point.leaf);
-            leaf.is_some_and(|leaf| leaf.content.is_char_boundary(point.offset))
-        };
-        in_text(press.origin.0) && in_text(press.origin.1)
-    }
-
     /// Select from the press's unit to the unit at `at`, keeping both.
     fn extend_press(&mut self, press: Press, at: TextPoint) {
         let (start, end) = self.unit_at(at, press.granularity);
@@ -406,6 +413,7 @@ impl SelectionScope {
             origin,
             // A word or paragraph is selected at once: the release is no click.
             dragged: granularity != Granularity::Character,
+            canceled: false,
         };
         if extend {
             self.select(origin.0, at);
@@ -426,9 +434,12 @@ impl SelectionScope {
             || (event.position.y - press.at.y).abs() > DRAG_THRESHOLD;
         press.dragged |= moved;
         self.state.press = Some(press);
-        // Without the text it started in, the drag has nothing to select
-        // from; its release is still not a click.
-        if !press.dragged || !self.has_origin(&press) {
+        if !press.dragged || press.canceled {
+            return;
+        }
+        // This move can follow a layout change before the new text has painted.
+        self.collect(cx.taffy, cx.layout_bounds());
+        if self.state.press.is_none_or(|p| p.canceled) {
             return;
         }
         if let Some(at) = self.point_at(event.position) {
@@ -479,6 +490,9 @@ impl Element for SelectionScope {
     fn paint(&mut self, cx: &mut PaintContext) {
         let bounds = cx.bounds();
         self.child.paint(cx);
+        if cx.hit_collection {
+            return;
+        }
         if self.state.selection.as_ref().is_some_and(|s| !s.is_empty()) {
             self.collect(cx.taffy, bounds);
             self.paint_highlight(cx);
@@ -490,6 +504,14 @@ impl Element for SelectionScope {
             self.state.press = None;
         }
         self.child.handle_window_event(event)
+    }
+
+    fn handle_scroll_event(
+        &mut self,
+        cx: &mut EventContext,
+        event: &crate::core::event::ScrollEvent,
+    ) -> bool {
+        self.child.handle_scroll_event(cx, event)
     }
 
     fn handle_pointer_event(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
@@ -549,7 +571,7 @@ impl Element for SelectionScope {
                 let Some(press) = self.state.press.take() else {
                     return self.child.handle_pointer_event(cx, event);
                 };
-                if !press.dragged {
+                if !press.dragged && !press.canceled {
                     // A click: links and controls under it still see it.
                     self.child.handle_pointer_event(cx, event);
                 }
@@ -558,14 +580,40 @@ impl Element for SelectionScope {
         }
     }
 
+    fn handle_key_event(&mut self, cx: &mut EventContext, event: &KeyEvent) -> bool {
+        self.child.handle_key_event(cx, event)
+    }
+
+    fn handle_text_input_event(&mut self, cx: &mut EventContext, event: &TextInputEvent) -> bool {
+        self.child.handle_text_input_event(cx, event)
+    }
+
+    fn handle_text_input_command(
+        &mut self,
+        cx: &mut EventContext,
+        command: &TextInputCommand,
+    ) -> bool {
+        self.child.handle_text_input_command(cx, command)
+    }
+
     fn dispatch_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
         let outcome =
             dispatch_action_to_children(std::slice::from_mut(&mut self.child), cx, action);
-        if outcome.is_handled() || !cx.is_focused(Some(self.id.get())) {
+        if outcome.is_handled() || cx.key_target.is_some() || !cx.is_focused(Some(self.id.get())) {
             return outcome;
         }
         match action {
             ActionId::Standard(StandardAction::Copy) => {
+                if self
+                    .state
+                    .selection
+                    .as_ref()
+                    .is_none_or(Selection::is_empty)
+                {
+                    return ActionOutcome::Ignored;
+                }
+                // A child view can change before this action without rebuilding the scope.
+                self.collect(cx.taffy, cx.layout_bounds());
                 let Some(text) = self.selected_text() else {
                     return ActionOutcome::Ignored;
                 };
@@ -579,6 +627,7 @@ impl Element for SelectionScope {
                 ActionOutcome::handled("selection_scope")
             }
             ActionId::Standard(StandardAction::SelectAll) => {
+                self.collect(cx.taffy, cx.layout_bounds());
                 if self.select_all() {
                     cx.request_redraw();
                     ActionOutcome::handled("selection_scope")
@@ -587,6 +636,9 @@ impl Element for SelectionScope {
                 }
             }
             ActionId::Standard(StandardAction::Cancel) if self.state.selection.take().is_some() => {
+                if let Some(press) = &mut self.state.press {
+                    press.canceled = true;
+                }
                 cx.request_redraw();
                 ActionOutcome::handled("selection_scope")
             }

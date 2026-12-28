@@ -5,10 +5,11 @@
 
 use rui::advanced_ui as ui;
 use rui::core::accessibility::AccessibilityNode;
+use rui::core::action::{ActionHandler, ActionId, ActionOutcome, Keymap, StandardAction};
 use rui::core::event::{KeyCode, KeyEvent, Modifiers};
 use rui::core::geometry::Bounds;
 use rui::core::{AppContext, ElementId, Point, Size, View, ViewContext};
-use rui::elements::{Div, Element, div};
+use rui::elements::{Div, Element, VirtualListHandle, div, input, virtual_list};
 use rui::renderer::{Primitive, Reach};
 use rui::testing::{HeadlessSession, HeadlessViewSession, mount, mount_view};
 use std::cell::Cell;
@@ -365,6 +366,9 @@ fn a_modal_dialog_keeps_focus_inside_until_escape_returns_it() {
     );
 }
 
+#[path = "overlay_layer_tests/modal.rs"]
+mod modal;
+
 #[test]
 fn escape_closes_only_the_topmost_overlay() {
     struct Nested;
@@ -648,4 +652,60 @@ fn a_button_keeps_its_press_across_a_rebuild() {
             "explicit {explicit}: the release still clicks the button"
         );
     }
+}
+
+#[test]
+fn escape_uses_the_overlays_open_in_the_current_layout() {
+    for before in [true, false] {
+        let open = Cell::new(before);
+        let mut session = mount(WINDOW, |_| {
+            let panel =
+                |id| ui::Popover::new("Panel", ui::button("Open"), ui::button("Details")).id(id);
+            div()
+                .flex_col()
+                .child(panel(FIRST).open(true))
+                .child(panel(SECOND).open(open.get()))
+        })
+        .unwrap();
+        assert_eq!(session.scene().overlays().len(), 1 + usize::from(before));
+        open.set(!before);
+        session.app_context_mut().request_rebuild();
+        let handled = session.dispatch_key_event(&key(KeyCode::Escape));
+        let owners: Vec<_> = session.scene().overlays().iter().map(|o| o.owner).collect();
+        let remaining: Vec<_> = (!before).then_some(FIRST).into_iter().collect();
+        assert_eq!(owners, remaining, "Escape used the previous layout");
+        assert!(handled);
+    }
+}
+
+#[test]
+fn enter_during_a_modal_open_does_not_activate_the_previous_focus() {
+    let open = Cell::new(false);
+    let pressed = Rc::new(Cell::new(0));
+    let mut session = mount(WINDOW, |_| {
+        let pressed = Rc::clone(&pressed);
+        div()
+            .child(
+                ui::button("Remove")
+                    .id(BEHIND)
+                    .on_click(move || pressed.set(pressed.get() + 1)),
+            )
+            .child(
+                ui::dialog("Confirm", ui::button("Continue").id(FIRST))
+                    .id(DIALOG)
+                    .open(open.get()),
+            )
+    })
+    .unwrap();
+    session.app_context_mut().focus(BEHIND);
+    session.frame().unwrap();
+    assert_eq!(session.focused_element(), Some(BEHIND));
+    let enter = key(KeyCode::Enter);
+    assert!(session.dispatch_key_event(&enter));
+    assert_eq!(pressed.get(), 1);
+    open.set(true);
+    session.app_context_mut().request_rebuild();
+    assert!(session.dispatch_key_event(&enter));
+    assert_eq!(pressed.get(), 1, "Enter reached the page behind a modal");
+    assert_eq!(session.focused_element(), Some(FIRST));
 }

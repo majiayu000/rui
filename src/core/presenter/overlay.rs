@@ -56,7 +56,7 @@ where
 
     /// Move focus for the modals the frame just painted opened or closed.
     /// Returns whether focus moved, so the frame must be painted again.
-    pub(crate) fn sync_modal_focus(&mut self) -> bool {
+    pub(crate) fn sync_modal_focus(&mut self, previous_focus: Option<ElementId>) -> bool {
         let modals: Vec<ElementId> = self
             .scene
             .overlays()
@@ -64,11 +64,17 @@ where
             .filter(|overlay| overlay.modal)
             .map(|overlay| overlay.owner)
             .collect();
-        if modals.is_empty() && self.modal_openers.is_empty() {
+        let mut next = self.focused_element;
+        // A single dispatch can enter a new dialog and dismiss it before
+        // its first paint. Its hidden control cannot keep keyboard focus.
+        if next != previous_focus && next.is_some_and(|id| !self.root.contains_id(id)) {
+            let scope = self.modal_openers.last().map(|&(modal, _)| modal);
+            next = previous_focus.filter(|id| can_refocus(&self.root, *id, scope));
+        }
+        if modals.is_empty() && self.modal_openers.is_empty() && next == self.focused_element {
             return false;
         }
 
-        let mut next = self.focused_element;
         // Closed modals hand focus back to whoever had it before the first of them.
         let mut opener = None;
         let mut closed_modals = Vec::new();
@@ -95,22 +101,25 @@ where
             }
             true
         });
-        // A replacement has not taken focus yet. Restore the opener in
-        // the surviving modal scope, not inside the newly opening dialog.
-        let remaining_modal = self.modal_openers.last().map(|&(modal, _)| modal);
-        if let Some(opener) = opener
-            && next.is_none_or(|focused| {
-                !self.root.contains_id(focused)
-                    || closed_modals.contains(&focused)
-                    // An explicit target inside a replacement is its new focus,
-                    // not the old page control to remember for the return.
-                    || modals.iter().any(|&modal| {
-                        !self.modal_openers.iter().any(|&(open, _)| open == modal)
-                            && scope_contains(&self.root, modal, focused)
-                    })
+        // Focus may already be inside a dialog opening this frame. Keep the
+        // requested control as its destination and remember where to return.
+        let requested_modal = next.and_then(|focused| {
+            modals.iter().rev().copied().find(|&modal| {
+                !self.modal_openers.iter().any(|&(open, _)| open == modal)
+                    && scope_contains(&self.root, modal, focused)
             })
+        });
+        if let Some(opener) = opener
+            && (requested_modal.is_some()
+                || next.is_none_or(|focused| {
+                    !self.root.contains_id(focused) || closed_modals.contains(&focused)
+                }))
         {
+            // A replacement inherits the closed dialog's opener.
+            let remaining_modal = self.modal_openers.last().map(|&(modal, _)| modal);
             next = opener.filter(|opener| can_refocus(&self.root, *opener, remaining_modal));
+        } else if requested_modal.is_some() {
+            next = previous_focus;
         }
 
         // Each new layer gets a focus target, even when a higher one opens
@@ -131,7 +140,7 @@ where
             // layers' temporary targets must never overwrite that request.
             let requested = self
                 .focused_element
-                .filter(|&id| scope_contains(&self.root, modal, id));
+                .filter(|_| requested_modal == Some(modal));
             *target = requested
                 .or_else(|| {
                     focus_order(&self.root, opener, Some(modal))

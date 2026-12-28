@@ -465,7 +465,8 @@ impl Element for VariableList {
                 return true;
             }
         }
-        if !cx.contains_pointer(event.position) || event.delta_y == 0.0 {
+        if cx.hit_target().is_some() || !cx.contains_pointer(event.position) || event.delta_y == 0.0
+        {
             return false;
         }
         let max = (self.handle.estimated_total_height() - bounds.height()).max(0.0);

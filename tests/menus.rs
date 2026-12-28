@@ -247,3 +247,23 @@ fn setting_the_same_menus_again_asks_the_platform_for_nothing() {
         "menus set from every render must not keep the window redrawing"
     );
 }
+
+#[test]
+fn an_app_shortcut_still_runs_when_a_modal_opens_before_paint() {
+    use rui::advanced_ui::{button, dialog};
+    let open = std::cell::Cell::new(false);
+    let mut session = mount(Size::new(320., 240.), |_| {
+        div()
+            .child(button("Open").id(FIELD))
+            .child(dialog("Confirm", button("Continue")).open(open.get()))
+    })
+    .unwrap();
+    let palette: ActionId = StandardAction::CommandPalette.into();
+    let ran = record(session.app_context_mut(), vec![palette.clone()]);
+    session.app_context_mut().focus(FIELD);
+    session.frame().unwrap();
+    open.set(true);
+    session.app_context_mut().request_rebuild();
+    assert!(session.dispatch_key_event(&KeyEvent::new(KeyCode::P, Modifiers::meta())));
+    assert_eq!(*ran.borrow(), [palette]);
+}

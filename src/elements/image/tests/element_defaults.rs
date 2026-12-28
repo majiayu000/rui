@@ -167,3 +167,56 @@ fn an_unchanged_image_has_the_same_props_and_a_changed_one_not() {
     assert!(!pixels().on_error(|| {}).same_props(&pixels()));
     assert!(!pixels().same_props(&pixels().on_load(|| {})));
 }
+
+#[test]
+fn input_leaf_image_keeps_pixels_out_of_hit_collection() {
+    use crate::core::Presenter;
+    use crate::elements::div;
+
+    fn check(root: impl Element) -> usize {
+        let size = Size::new(20.0, 10.0);
+        let mut presenter = Presenter::with_root(size, root);
+        presenter.layout(size).expect("image layout");
+        let collected = presenter.with_input_scene(|scene| {
+            assert!(scene.overlays().is_empty());
+            assert!(scene.hit_test(crate::Point::new(5.0, 5.0)).is_none());
+            scene.primitives().len()
+        });
+        presenter.paint();
+        assert!(matches!(
+            presenter.scene().primitives(),
+            [Primitive::Quad { .. }, Primitive::Image {
+                source: ImageSource::Data { data, width: 2, height: 1 }, ..
+            }] if data == &[1, 2, 3, 255, 4, 5, 6, 255]
+        ));
+        collected
+    }
+
+    let image = || Image::from_data(vec![1, 2, 3, 255, 4, 5, 6, 255], 2, 1).size((20.0, 10.0));
+    let root = check(image());
+    let child = check(div().size((20.0, 10.0)).child(image()));
+    assert_eq!((root, child), (0, 0));
+}
+
+#[test]
+fn collecting_selectable_text_skips_image_pixels_between_leaves() {
+    use crate::elements::{AnyElement, text};
+    use crate::renderer::Scene;
+
+    let taffy = TaffyTree::new();
+    let mut scene = Scene::new();
+    scene.selection = Some(Vec::new());
+    let bounds = Bounds::from_xywh(0.0, 0.0, 40.0, 20.0);
+    let mut cx = PaintContext::without_replay(&mut scene, bounds, &taffy);
+    AnyElement::new(text("before")).paint(&mut cx);
+    let before = cx.scene.primitives().len();
+    AnyElement::new(Image::from_data(vec![1, 2, 3, 255], 1, 1)).paint(&mut cx);
+    let added = cx.scene.primitives().len() - before;
+    AnyElement::new(text("after")).paint(&mut cx);
+
+    let leaves = scene.selection.unwrap();
+    assert_eq!(leaves.len(), 2);
+    assert_eq!(leaves[0].content.as_str(), "before");
+    assert_eq!(leaves[1].content.as_str(), "after");
+    assert_eq!(added, 0);
+}

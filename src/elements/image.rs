@@ -405,6 +405,10 @@ impl Element for Image {
     }
 
     fn paint(&mut self, cx: &mut PaintContext) {
+        // Images contribute neither hit regions nor selectable text. Avoid cloning pixel data.
+        if cx.hit_collection || cx.scene.selection.is_some() {
+            return;
+        }
         let bounds = cx.bounds();
         let failed = self.state == ImageState::Error;
         let background = if failed {

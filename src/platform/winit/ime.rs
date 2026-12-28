@@ -4,7 +4,9 @@ use crate::core::ElementId;
 use crate::core::presenter::Presenter;
 use crate::core::text_editing::{TextInputCommand, TextRange, Utf16TextRange};
 use crate::elements::element::Element;
-use crate::platform::frame_driver::dispatch_text_input_event_to;
+use crate::platform::frame_driver::{
+    dispatch_text_input_event_to, dispatch_text_input_with_selection,
+};
 use winit::event::Ime;
 
 #[derive(Clone, Copy)]
@@ -49,9 +51,6 @@ impl ImeSession {
         if presenter.focused_element() != Some(owner) {
             return (false, false);
         }
-        let Some(snapshot) = presenter.root().text_input_snapshot(owner) else {
-            return (false, false);
-        };
         match event {
             Ime::Enabled => (false, false),
             Ime::Disabled => {
@@ -60,32 +59,30 @@ impl ImeSession {
             }
             Ime::Preedit(text, _) if text.is_empty() => cancel_composition(presenter, owner),
             Ime::Preedit(text, selection) => {
+                let Some(snapshot) = presenter.root().text_input_snapshot(owner) else {
+                    return (false, false);
+                };
                 let command = if snapshot.composition().is_some() {
                     TextInputCommand::UpdateComposition(text.clone())
                 } else {
                     TextInputCommand::BeginComposition(text.clone())
                 };
-                let (handled, mut redraw) =
-                    dispatch_text_input_event_to(presenter, owner, &command);
-                if handled
-                    && let Some((start, end)) = *selection
-                    && let Ok(range) = TextRange::new(start.min(end), start.max(end))
-                    && let Ok(range) = Utf16TextRange::from_text_range(text, range)
-                {
-                    let (_, selection_redraw) = dispatch_text_input_event_to(
-                        presenter,
-                        owner,
-                        &TextInputCommand::SetCompositionSelection(range),
-                    );
-                    redraw |= selection_redraw;
-                }
-                (handled, redraw)
+                let selection = selection.and_then(|(start, end)| {
+                    let range = TextRange::new(start.min(end), start.max(end)).ok()?;
+                    Utf16TextRange::from_text_range(text, range).ok()
+                });
+                dispatch_text_input_with_selection(presenter, owner, &command, selection)
             }
-            Ime::Commit(text) => dispatch_text_input_event_to(
-                presenter,
-                owner,
-                &TextInputCommand::CommitComposition(text.clone()),
-            ),
+            Ime::Commit(text) => {
+                if presenter.root().text_input_snapshot(owner).is_none() {
+                    return (false, false);
+                }
+                dispatch_text_input_event_to(
+                    presenter,
+                    owner,
+                    &TextInputCommand::CommitComposition(text.clone()),
+                )
+            }
         }
     }
 }
@@ -94,7 +91,7 @@ fn cancel_composition<E: Element>(presenter: &mut Presenter<E>, owner: ElementId
     if presenter
         .root()
         .text_input_snapshot(owner)
-        .is_some_and(|snapshot| snapshot.composition().is_some())
+        .is_none_or(|snapshot| snapshot.composition().is_some())
     {
         dispatch_text_input_event_to(presenter, owner, &TextInputCommand::CancelComposition)
     } else {

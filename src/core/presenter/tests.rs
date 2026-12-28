@@ -218,3 +218,143 @@ fn explicit_accessibility_bounds_are_not_overwritten_by_scene_regions() {
 
     assert_eq!(node.a11y_bounds(), Some(explicit));
 }
+
+#[test]
+fn input_scene_skips_plain_subtrees_until_their_children_change() {
+    use crate::elements::{Div, text};
+
+    let size = Size::new(100.0, 100.0);
+    let panel = div().size(size).bg(crate::Color::RED).child(text("label"));
+    let mut presenter = Presenter::with_root(size, div().size(size).child(panel));
+    presenter.layout(size).unwrap();
+    assert!(presenter.with_input_scene(|scene| scene.primitives().is_empty()));
+    presenter.paint();
+    assert_eq!(presenter.scene().primitives().len(), 2);
+
+    let id = ElementId::new();
+    let (probe, _) = CaptureProbe::new(id, size);
+    let panel = presenter.root_mut().children_mut()[0]
+        .downcast_mut::<Div>()
+        .unwrap();
+    panel.children_mut()[0] = probe.into();
+    presenter.layout(size).unwrap();
+    let point = Point::new(10.0, 10.0);
+    assert_eq!(
+        presenter.with_input_scene(|scene| scene.hit_test(point)),
+        Some(id)
+    );
+}
+
+#[test]
+fn input_scene_keeps_custom_pure_overlays_as_layout_changes() {
+    use crate::elements::{Capabilities, Div};
+    use crate::renderer::Overlay;
+
+    struct Responsive(Div);
+    impl Element for Responsive {
+        fn style(&self) -> &crate::Style {
+            self.0.style()
+        }
+        fn capabilities(&self) -> Capabilities {
+            Capabilities::PURE_INERT
+        }
+        fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
+            self.0.layout(cx)
+        }
+        fn paint(&mut self, cx: &mut PaintContext) {
+            if cx.bounds().width() > 100.0 {
+                cx.paint_overlay(
+                    Overlay::dialog(ElementId(1), cx.window(), true),
+                    cx.bounds(),
+                    |_| {},
+                );
+            }
+        }
+    }
+
+    let panel = div()
+        .w_full()
+        .h_full()
+        .child(Responsive(div().w_full().h_full()));
+    let mut presenter =
+        Presenter::with_root(Size::new(80.0, 80.0), div().w_full().h_full().child(panel));
+    for width in [80.0, 160.0, 80.0] {
+        presenter.layout(Size::new(width, 80.0)).unwrap();
+        let modal = presenter.with_input_scene(|scene| scene.overlays().iter().any(|o| o.modal));
+        assert_eq!(modal, width > 100.0);
+        presenter.paint();
+    }
+}
+
+#[test]
+fn a_dialog_opened_and_closed_in_one_dispatch_restores_the_opener() {
+    use crate::advanced_ui::{button, dialog, popover};
+    use crate::core::frame_pipeline::{FramePresentation, IdlePolicy};
+    use crate::elements::text;
+    use std::cell::Cell;
+
+    let size = Size::new(360., 240.);
+    let opener = ElementId(701);
+    let first = ElementId(702);
+    let last = ElementId(703);
+    let hint = ElementId(704);
+    for explicit in [false, true] {
+        let mut app = AppContext::new();
+        app.set_viewport_size(size);
+        let open = Cell::new(false);
+        let mut build = |_: &mut AppContext| {
+            let actions = div()
+                .child(button("First").id(first))
+                .child(button("Last").id(last));
+            div()
+                .child(button("Open").id(opener))
+                .child(
+                    popover("Hint", button("More"), text("Info"))
+                        .id(hint)
+                        .open(true),
+                )
+                .child(
+                    dialog("Confirm", actions)
+                        .id(ElementId(705))
+                        .open(open.get()),
+                )
+        };
+        let mut presenter = Presenter::with_root(size, build(&mut app));
+        app.focus(opener);
+        for opening in [false, true] {
+            open.set(opening);
+            if opening && explicit {
+                app.focus(last);
+            }
+            app.request_rebuild();
+            FramePipeline::run_frame(
+                &mut app,
+                &mut presenter,
+                &mut build,
+                size,
+                IdlePolicy::AlwaysDraw,
+                |p, cx| {
+                    if opening {
+                        if !explicit {
+                            let tab = KeyEvent::new(KeyCode::Tab, Modifiers::none());
+                            assert!(p.dispatch_key_event(cx, &tab).0);
+                        }
+                        assert_eq!(
+                            p.focused_element(),
+                            Some(if explicit { last } else { first })
+                        );
+                        let escape = KeyEvent::new(KeyCode::Escape, Modifiers::none());
+                        assert!(p.dispatch_key_event(cx, &escape).0);
+                    }
+                    Ok(())
+                },
+                |_, _| Ok(FramePresentation::Presented(None)),
+            )
+            .unwrap();
+            assert_eq!(presenter.scene().overlays().len(), 1);
+            assert_eq!(presenter.scene().overlays()[0].owner, hint);
+            assert_eq!(presenter.focused_element(), Some(opener));
+            assert_eq!(app.focused(), Some(opener));
+        }
+    }
+}

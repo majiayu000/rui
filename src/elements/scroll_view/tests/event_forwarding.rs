@@ -51,6 +51,63 @@ fn scroll_view_forwards_scroll_events() {
 }
 
 #[test]
+fn modal_wheel_does_not_scroll_a_later_sibling_or_the_enclosing_view() {
+    use crate::advanced_ui::Dialog;
+
+    for (open, disabled) in [(false, false), (true, false), (true, true)] {
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let size = Size::new(160.0, 120.0);
+        let mut session = crate::testing::mount(size, |_| {
+            let pane = |w, h, name| {
+                let log = Rc::clone(&log);
+                scroll_view()
+                    .size((w, h))
+                    .child(crate::elements::div().w(w).h(320.0))
+                    .on_scroll(move |_, y| log.borrow_mut().push((name, y)))
+            };
+            let dialog = Dialog::new("Details", pane(80.0, 60.0, "dialog"))
+                .open(open)
+                .disabled(disabled);
+            let outer = Rc::clone(&log);
+            scroll_view()
+                .size(size)
+                .child(dialog)
+                .child(pane(160.0, 200.0, "page"))
+                .on_scroll(move |_, y| outer.borrow_mut().push(("outer", y)))
+        })
+        .expect("mount");
+
+        let mut wheel = |position, delta_y| {
+            session.dispatch_scroll_event(&ScrollEvent {
+                position,
+                delta_x: 0.0,
+                delta_y,
+                modifiers: Modifiers::none(),
+            });
+        };
+        wheel(Point::new(10.0, 10.0), 10.0); // backdrop
+        let center = Point::new(80.0, 60.0);
+        for delta in [300.0, 10.0, -300.0, -10.0] {
+            wheel(center, delta);
+        }
+        let expected: &[(&str, f32)] = if !open {
+            &[
+                ("page", 10.0),
+                ("page", 120.0),
+                ("outer", 10.0),
+                ("page", 0.0),
+                ("outer", 0.0),
+            ]
+        } else if disabled {
+            &[]
+        } else {
+            &[("dialog", 260.0), ("dialog", 0.0)]
+        };
+        assert_eq!(log.take(), expected, "open={open}, disabled={disabled}");
+    }
+}
+
+#[test]
 fn scroll_view_disabled_or_read_only_does_not_dispatch_scroll_callback() {
     for mut scrollable in [
         scroll_view()

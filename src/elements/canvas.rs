@@ -224,7 +224,7 @@ impl Element for Canvas {
             cx.register_hit_region(self.id.get(), bounds);
         }
         // The painter emits only visual primitives and clips.
-        if cx.hit_collection {
+        if cx.hit_collection || cx.scene.selection.is_some() {
             return;
         }
         cx.scene.push_layer(bounds);

@@ -4,6 +4,7 @@ use crate::core::ElementId;
 use crate::core::accessibility::{
     AccessibilityContext, AccessibilityError, AccessibilityNode, AccessibilityRole,
 };
+use crate::core::action::{ActionId, ActionOutcome, SYNC_ACCESSIBILITY_FOCUS_ACTION};
 use crate::core::style::Style;
 use crate::core::text_editing::{TextInputCommand, TextInputEvent, TextInputSnapshot};
 use crate::elements::element::StableId;
@@ -178,19 +179,18 @@ impl Element for Toolbar {
         self.state.can_activate() && self.inner.handle_key_event(cx, event)
     }
 
-    fn dispatch_action(
-        &mut self,
-        cx: &mut EventContext,
-        action: &crate::core::action::ActionId,
-    ) -> crate::core::action::ActionOutcome {
-        if !self.state.can_activate() {
-            return crate::core::action::ActionOutcome::Ignored;
+    fn dispatch_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
+        if !self.state.can_activate()
+            && !matches!(action, ActionId::Custom(name) if name == SYNC_ACCESSIBILITY_FOCUS_ACTION)
+        {
+            return ActionOutcome::Ignored;
         }
         self.inner.dispatch_action(cx, action)
     }
 
     fn handle_text_input_event(&mut self, cx: &mut EventContext, event: &TextInputEvent) -> bool {
-        self.state.can_activate() && self.inner.handle_text_input_event(cx, event)
+        (self.state.can_activate() || matches!(event, TextInputEvent::CancelComposition))
+            && self.inner.handle_text_input_event(cx, event)
     }
 
     fn handle_text_input_command(
@@ -198,7 +198,8 @@ impl Element for Toolbar {
         cx: &mut EventContext,
         command: &TextInputCommand,
     ) -> bool {
-        self.state.can_activate() && self.inner.handle_text_input_command(cx, command)
+        (self.state.can_activate() || matches!(command, TextInputCommand::CancelComposition))
+            && self.inner.handle_text_input_command(cx, command)
     }
 
     fn text_input_snapshot(&self, focused: ElementId) -> Option<TextInputSnapshot> {

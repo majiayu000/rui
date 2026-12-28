@@ -221,3 +221,47 @@ fn test_div_style_default_values() {
     // Default align items is Stretch
     assert_eq!(style.align_items, AlignItems::Stretch);
 }
+
+#[test]
+fn modal_dialog_receives_wheel_before_a_later_background_sibling() {
+    use crate::advanced_ui::Dialog;
+    use crate::core::event::ScrollEvent;
+    use crate::elements::scroll_view;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    for open in [false, true] {
+        let current = Cell::new(!open);
+        let scrolled = Rc::new(Cell::new(""));
+        let mut session = crate::testing::mount(Size::new(160.0, 120.0), |_| {
+            let pane = |w, h, name| {
+                let scrolled = Rc::clone(&scrolled);
+                scroll_view()
+                    .w(w)
+                    .h(h)
+                    .child(div().w(w).h(320.0))
+                    .on_scroll(move |_, _| scrolled.set(name))
+            };
+            div()
+                .w(160.0)
+                .h(120.0)
+                .child(Dialog::new("Details", pane(80.0, 60.0, "dialog")).open(current.get()))
+                .child(pane(160.0, 120.0, "page"))
+        })
+        .expect("layout");
+        // Dispatch on the new layout, before the next regular paint.
+        current.set(open);
+        session.app_context_mut().request_rebuild();
+        let wheel = |point| ScrollEvent {
+            position: point,
+            delta_x: 0.0,
+            delta_y: 10.0,
+            modifiers: Default::default(),
+        };
+        assert!(session.dispatch_scroll_event(&wheel(Point::new(80.0, 60.0))));
+        assert_eq!(scrolled.get(), if open { "dialog" } else { "page" });
+        scrolled.set("");
+        session.dispatch_scroll_event(&wheel(Point::new(10.0, 10.0)));
+        assert_eq!(scrolled.get(), if open { "" } else { "page" });
+    }
+}

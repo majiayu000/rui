@@ -3,16 +3,16 @@
 //! API; each runner supplies its window through [`PlatformWindow`].
 
 use crate::core::ElementId;
-use crate::core::action::route_key_event;
 use crate::core::app::{AppContext, RedrawSource};
 use crate::core::event::{KeyEvent, Modifiers, ScrollEvent};
 use crate::core::geometry::Size;
 use crate::core::presenter::Presenter;
-use crate::core::text_editing::TextInputCommand;
-use crate::elements::element::{Element, PointerEvent, PointerEventKind};
+use crate::core::text_editing::{TextInputCommand, Utf16TextRange};
+use crate::elements::element::{Element, PointerEvent, PointerEventKind, element_by_id_mut};
 use crate::platform::window::{
     PlatformInputEvent, PlatformMouseEventKind, PlatformWindow, PlatformWindowEvent,
 };
+use crate::renderer::Scene;
 
 /// Propagates a platform-reported size change to the single viewport-size owner.
 pub(crate) fn synchronize_viewport_after_platform_events(
@@ -130,12 +130,57 @@ pub(crate) fn dispatch_text_input_event_to<E: Element>(
     target: ElementId,
     command: &TextInputCommand,
 ) -> (bool, bool) {
-    let focused = presenter.focused_element();
-    *presenter.focused_element_mut() = Some(target);
-    let result = presenter
-        .with_event_context(|root, event_cx| root.handle_text_input_command(event_cx, command));
-    *presenter.focused_element_mut() = focused;
-    result
+    dispatch_text_input_with_selection(presenter, target, command, None)
+}
+
+/// A winit preedit and its optional selection share one target and one
+/// lookup of the overlays in this layout.
+pub(crate) fn dispatch_text_input_with_selection<E: Element>(
+    presenter: &mut Presenter<E>,
+    target: ElementId,
+    command: &TextInputCommand,
+    selection: Option<Utf16TextRange>,
+) -> (bool, bool) {
+    // A new modal can cover the focused editor before paint updates focus.
+    // Cancellation still has to undo the old owner's provisional text.
+    let cancel = matches!(command, TextInputCommand::CancelComposition);
+    let overlays = if cancel {
+        None
+    } else {
+        presenter.with_input_scene(Scene::overlay_stack)
+    };
+    presenter.with_event_context(|root, cx| {
+        cx.set_overlays(overlays);
+        if let Some(modal) = cx.modal_scope()
+            && !element_by_id_mut(root, modal).is_some_and(|owner| owner.contains_id(target))
+        {
+            return false;
+        }
+        // A closed overlay keeps its editor for the next opening but no
+        // longer routes text. Only cancellation may visit that hidden owner.
+        let recipient: &mut dyn Element = if cancel && root.text_input_snapshot(target).is_none() {
+            let Some(editor) = element_by_id_mut(root, target) else {
+                return false;
+            };
+            if !editor
+                .text_input_snapshot(target)
+                .is_some_and(|s| s.composition().is_some())
+            {
+                return false;
+            }
+            editor
+        } else {
+            root
+        };
+        let focused = cx.focused.replace(target);
+        let handled = recipient.handle_text_input_command(cx, command);
+        if handled && let Some(range) = selection {
+            recipient
+                .handle_text_input_command(cx, &TextInputCommand::SetCompositionSelection(range));
+        }
+        *cx.focused = focused;
+        handled
+    })
 }
 
 pub(crate) fn mark_deferred_frame_for_retry(context: &mut AppContext, presented: bool) -> bool {
@@ -154,11 +199,7 @@ where
     if !should_forward_key_event_to_tree(is_down) {
         return (false, false);
     }
-    if event.key == crate::core::event::KeyCode::Escape && presenter.is_dragging() {
-        let dispatch = presenter.cancel_drag();
-        return (true, dispatch.redraw_requested);
-    }
-    presenter.with_event_context(|root, event_cx| route_key_event(root, context, event_cx, event))
+    presenter.dispatch_key_event(context, event)
 }
 
 /// Only key-down events reach elements; key-up is consumed by the platform layer.

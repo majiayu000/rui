@@ -756,6 +756,11 @@ impl Input {
                 self.visual_caret = previous.visual_caret;
             }
             std::mem::swap(&mut self.editor, &mut previous.editor);
+            // Hidden children skip layout. Keep the owner addressable until
+            // the input method can cancel its provisional text.
+            if self.editor.composition().is_some() {
+                self.id.adopt(previous.id.get());
+            }
             self.sync_state_from_editor();
         }
     }

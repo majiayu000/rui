@@ -511,7 +511,7 @@ impl Element for ScrollView {
             }
         }
 
-        if !self.can_scroll() || !cx.contains_pointer(event.position) {
+        if cx.hit_target().is_some() || !self.can_scroll() || !cx.contains_pointer(event.position) {
             return false;
         }
 

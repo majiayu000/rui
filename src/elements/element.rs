@@ -272,6 +272,17 @@ pub trait Element: Any {
     }
 }
 
+/// Find an overlay or a retained input, including content that just closed.
+pub(crate) fn element_by_id_mut(root: &mut dyn Element, id: ElementId) -> Option<&mut dyn Element> {
+    if root.id() == Some(id) {
+        return Some(root);
+    }
+    root.children_mut()
+        .iter_mut()
+        .rev()
+        .find_map(|child| element_by_id_mut(&mut *child.inner, id))
+}
+
 /// Static text that would only repeat its parent: under a control that names
 /// itself (a button reads its title, not the text inside it), or text equal
 /// to the parent's label or value.

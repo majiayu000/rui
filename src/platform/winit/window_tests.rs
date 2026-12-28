@@ -9,8 +9,7 @@ use std::rc::Rc;
 #[test]
 fn composition_updates_then_commits_once_in_the_focused_input() {
     let id = ElementId(1);
-    let mut presenter =
-        Presenter::with_root(Size::new(200.0, 100.0), input().id(id).value("例"));
+    let mut presenter = Presenter::with_root(Size::new(200.0, 100.0), input().id(id).value("例"));
     presenter.set_focused_element(Some(id));
     let mut session = ImeSession::Waiting(id);
     session.dispatch(&mut presenter, &Ime::Enabled);
@@ -297,4 +296,311 @@ fn a_late_file_hover_after_cancellation_cannot_swallow_clicks() {
     }
     assert_eq!(clicks.get(), 2);
     assert!(!presenter.is_dragging());
+}
+
+#[test]
+fn text_input_stays_inside_a_new_modal_before_paint() {
+    use crate::advanced_ui::dialog;
+    use crate::core::event::KeyCode;
+    use crate::core::text_editing::ClipboardItem;
+
+    const PAGE: ElementId = ElementId(401);
+    const FIELD: ElementId = ElementId(402);
+    const SIZE: Size = Size::new(480.0, 240.0);
+
+    fn frame(
+        p: &mut Presenter<Div>,
+        app: &mut AppContext,
+        open: bool,
+        dispatch: impl FnOnce(&mut Presenter<Div>, &mut AppContext),
+    ) {
+        app.request_window_rebuild();
+        FramePipeline::run_frame(
+            app,
+            p,
+            &mut |_| {
+                div()
+                    .child(input().id(PAGE).accessibility_label("Page"))
+                    .child(dialog("Edit", input().id(FIELD).accessibility_label("Name")).open(open))
+            },
+            SIZE,
+            IdlePolicy::AlwaysDraw,
+            |p, app| {
+                dispatch(p, app);
+                Ok(())
+            },
+            |_, _| Ok(FramePresentation::Presented(None)),
+        )
+        .unwrap();
+    }
+
+    let text = |p: &Presenter<Div>, id| p.root().text_input_snapshot(id).unwrap().text().to_owned();
+    let typed = KeyEvent::new(KeyCode::X, Modifiers::none()).with_char('x');
+    let paste = KeyEvent::new(KeyCode::V, Modifiers::meta()).with_char('v');
+    for (composing, focus_requested) in [(false, false), (true, false), (true, true)] {
+        let mut app = AppContext::new();
+        app.write_to_clipboard(ClipboardItem::new_string("paste"))
+            .unwrap();
+        let mut p = Presenter::with_root(SIZE, div());
+        app.focus(PAGE);
+        frame(&mut p, &mut app, false, |_, _| {});
+        let mut session = ImeSession::Waiting(PAGE);
+        session.dispatch(&mut p, &Ime::Enabled);
+        if composing {
+            assert!(session.dispatch(&mut p, &Ime::Preedit("p".into(), None)).0);
+        }
+        if focus_requested {
+            app.focus(FIELD);
+        }
+        frame(&mut p, &mut app, true, |p, app| {
+            assert!(p.scene().overlays().is_empty());
+            if focus_requested {
+                assert_eq!(p.focused_element(), Some(FIELD));
+                // Late events cannot commit to the old editor or spill into the new one.
+                assert!(!session.dispatch(p, &Ime::Commit("迟".into())).0);
+                assert!(session.release_if_focus_changed(p, Some(FIELD)).0);
+                assert_eq!(text(p, PAGE), "");
+                assert_eq!(p.focused_element(), Some(FIELD));
+                assert!(dispatch_winit_key(p, app, true, &typed).0);
+                assert_eq!(text(p, FIELD), "x");
+            } else {
+                assert_eq!(p.focused_element(), Some(PAGE));
+                let before = if composing { "p" } else { "" };
+                assert!(!dispatch_winit_key(p, app, true, &typed).0);
+                dispatch_winit_key(p, app, true, &paste);
+                assert!(
+                    !session
+                        .dispatch(p, &Ime::Preedit("pin".into(), Some((0, 1))))
+                        .0
+                );
+                assert_eq!(text(p, PAGE), before);
+                assert!(!session.dispatch(p, &Ime::Commit("拼".into())).0);
+                assert_eq!(text(p, PAGE), before);
+                assert_eq!(text(p, FIELD), "");
+            }
+        });
+        assert_eq!(p.focused_element(), Some(FIELD));
+        session.release_if_focus_changed(&mut p, Some(FIELD));
+        assert_eq!(text(&p, PAGE), "");
+
+        let mut fresh = ImeSession::Waiting(FIELD);
+        fresh.dispatch(&mut p, &Ime::Enabled);
+        assert!(fresh.dispatch(&mut p, &Ime::Commit("好".into())).0);
+        assert_eq!(text(&p, FIELD), if focus_requested { "x好" } else { "好" });
+        frame(&mut p, &mut app, false, |_, _| {});
+        assert_eq!(p.focused_element(), Some(PAGE));
+        assert!(dispatch_winit_key(&mut p, &mut app, true, &typed).0);
+        assert_eq!(text(&p, PAGE), "x");
+    }
+}
+
+fn check_inactive_toolbar_input(read_only: bool) {
+    use crate::advanced_ui::{dialog, toolbar};
+    use crate::core::action::StandardAction;
+    use crate::core::event::KeyCode;
+    use crate::core::text_editing::ClipboardItem;
+
+    let field = ElementId::new();
+    let view = |inactive: bool| {
+        toolbar("Tools")
+            .disabled(inactive && !read_only)
+            .read_only(inactive && read_only)
+            .child(dialog(
+                "Edit",
+                input().id(field).accessibility_label("Name").value(""),
+            ))
+    };
+    let size = Size::new(480.0, 240.0);
+    let mut p = Presenter::with_root(size, view(false));
+    p.layout(size).unwrap();
+    p.paint();
+    p.sync_modal_focus(None);
+    assert_eq!(p.focused_element(), Some(field));
+
+    let mut app = AppContext::new();
+    app.write_to_clipboard(ClipboardItem::new_string("paste"))
+        .unwrap();
+    let key = KeyEvent::new(KeyCode::X, Modifiers::none()).with_char('x');
+    let mut ime = ImeSession::Waiting(field);
+    ime.dispatch(&mut p, &Ime::Enabled);
+
+    // The dialog stays open and the focused editor keeps the same ID.
+    let [blocked, enabled] = [true, false].map(|inactive| {
+        app.request_window_rebuild();
+        p.rebuild_if_needed(&mut app, &mut |_| view(inactive));
+        p.layout(size).unwrap();
+        assert_eq!(p.focused_element(), Some(field));
+        let text = |p: &Presenter<crate::advanced_ui::Toolbar>| {
+            p.root()
+                .text_input_snapshot(field)
+                .unwrap()
+                .text()
+                .to_owned()
+        };
+        app.queue_menu_action(StandardAction::Paste.into());
+        p.dispatch_menu_actions(&mut app);
+        let pasted = text(&p);
+        dispatch_winit_key(&mut p, &mut app, true, &key);
+        let typed = text(&p);
+        ime.dispatch(&mut p, &Ime::Preedit("p".into(), Some((0, 1))));
+        let composing = text(&p);
+        ime.dispatch(&mut p, &Ime::Commit("拼".into()));
+        let committed = text(&p);
+        p.paint();
+        p.sync_modal_focus(Some(field));
+        assert_eq!(p.focused_element(), Some(field));
+        [pasted, typed, composing, committed]
+    });
+
+    assert_eq!(enabled, ["paste", "pastex", "pastexp", "pastex拼"]);
+    assert_eq!(blocked, ["", "", "", ""]);
+}
+
+#[test]
+fn disabled_toolbar_blocks_input_to_its_focused_dialog() {
+    check_inactive_toolbar_input(false);
+}
+
+#[test]
+fn read_only_toolbar_blocks_input_to_its_focused_dialog() {
+    check_inactive_toolbar_input(true);
+}
+
+#[test]
+fn a_dialog_inside_selectable_text_can_cancel_the_same_preedit_it_received() {
+    use crate::advanced_ui::dialog;
+    use crate::elements::selection_scope;
+
+    for cancel in [Ime::Disabled, Ime::Preedit(String::new(), None)] {
+        let field = ElementId::new();
+        let root = selection_scope(dialog("Edit", input().id(field).value("A")));
+        let size = Size::new(480.0, 240.0);
+        let mut p = Presenter::with_root(size, root);
+        p.layout(size).unwrap();
+        p.set_focused_element(Some(field));
+        p.paint();
+        let mut ime = ImeSession::Waiting(field);
+        ime.dispatch(&mut p, &Ime::Enabled);
+        assert!(ime.dispatch(&mut p, &Ime::Preedit("拼".into(), None)).0);
+        assert_eq!(p.root().text_input_snapshot(field).unwrap().text(), "A拼");
+        ime.dispatch(&mut p, &cancel);
+        let snapshot = p.root().text_input_snapshot(field).unwrap();
+        assert_eq!(snapshot.text(), "A");
+        assert!(snapshot.composition().is_none());
+    }
+}
+
+#[test]
+fn disabling_an_ancestor_cannot_trap_preedit_in_a_dialog() {
+    use crate::advanced_ui::{dialog, toolbar};
+    use crate::elements::selection_scope;
+
+    let field = ElementId::new();
+    let view = |disabled| {
+        selection_scope(toolbar("Tools").disabled(disabled).child(dialog(
+            "Edit",
+            input().id(field).accessibility_label("Name"),
+        )))
+    };
+    let size = Size::new(480.0, 240.0);
+    let mut p = Presenter::with_root(size, view(false));
+    p.layout(size).unwrap();
+    p.paint();
+    p.sync_modal_focus(None);
+    let mut ime = ImeSession::Waiting(field);
+    ime.dispatch(&mut p, &Ime::Enabled);
+    assert!(ime.dispatch(&mut p, &Ime::Preedit("拼".into(), None)).0);
+    let mut app = AppContext::new();
+    app.request_window_rebuild();
+    p.rebuild_if_needed(&mut app, &mut |_| view(true));
+    p.layout(size).unwrap();
+    assert_eq!(p.root().text_input_snapshot(field).unwrap().text(), "拼");
+    ime.dispatch(&mut p, &Ime::Disabled);
+    let snapshot = p.root().text_input_snapshot(field).unwrap();
+    assert_eq!(snapshot.text(), "");
+    assert!(snapshot.composition().is_none());
+}
+
+#[test]
+fn hidden_editors_drop_their_mark_before_reopening() {
+    let id = ElementId::new();
+    reopen_editor(|| input().id(id).accessibility_label("Name").into());
+}
+
+#[test]
+fn hidden_input_with_a_derived_id_drops_its_mark() {
+    reopen_editor(|| input().accessibility_label("Name").into());
+}
+
+#[test]
+fn hidden_text_area_with_a_derived_id_drops_its_mark() {
+    reopen_editor(|| {
+        crate::elements::text_area()
+            .accessibility_label("Notes")
+            .into()
+    });
+}
+
+fn reopen_editor(editor: impl Fn() -> crate::elements::AnyElement) {
+    use crate::advanced_ui::{Tooltip, dialog};
+    use crate::elements::selection_scope;
+
+    for (close_dialog, disable_ime) in [(true, false), (false, true), (false, false)] {
+        let view = |hidden: bool| {
+            let child = dialog("Edit", editor())
+                .id("edit")
+                .open(!hidden || !close_dialog);
+            selection_scope(Tooltip::new(child, "Help").disabled(hidden && !close_dialog))
+        };
+        let size = Size::new(480.0, 240.0);
+        let mut p = Presenter::with_root(size, view(false));
+        p.layout(size).unwrap();
+        p.paint();
+        p.sync_modal_focus(None);
+        let field = p.focused_element().expect("dialog focuses its editor");
+        let mut ime = ImeSession::Waiting(field);
+        ime.dispatch(&mut p, &Ime::Enabled);
+        assert!(ime.dispatch(&mut p, &Ime::Preedit("拼".into(), None)).0);
+        let mut app = AppContext::new();
+        for hidden in [true, false] {
+            app.request_window_rebuild();
+            p.rebuild_if_needed(&mut app, &mut |_| view(hidden));
+            p.layout(size).unwrap();
+            p.paint();
+            if hidden {
+                assert!(p.root().text_input_snapshot(field).is_none());
+                if disable_ime {
+                    ime.dispatch(&mut p, &Ime::Disabled);
+                } else {
+                    ime.release_if_focus_changed(&mut p, None);
+                }
+                assert!(!ime.dispatch(&mut p, &Ime::Commit("迟".into())).0);
+            }
+        }
+        let snapshot = p.root().text_input_snapshot(field).unwrap();
+        assert_eq!(snapshot.text(), "");
+        assert!(snapshot.composition().is_none());
+    }
+}
+
+#[test]
+fn hiding_an_editor_without_a_mark_does_not_cancel_or_redraw() {
+    use crate::advanced_ui::dialog;
+    let id = ElementId::new();
+    let view = |hidden| dialog("Edit", input().id(id).disabled(hidden)).open(!hidden);
+    let size = Size::new(480.0, 240.0);
+    let mut p = Presenter::with_root(size, view(false));
+    p.layout(size).unwrap();
+    p.paint();
+    p.set_focused_element(Some(id));
+    let mut ime = ImeSession::Waiting(id);
+    ime.dispatch(&mut p, &Ime::Enabled);
+    let mut app = AppContext::new();
+    app.request_window_rebuild();
+    p.rebuild_if_needed(&mut app, &mut |_| view(true));
+    p.layout(size).unwrap();
+    p.paint();
+    assert!(p.root().text_input_snapshot(id).is_none());
+    assert_eq!(ime.dispatch(&mut p, &Ime::Disabled), (false, false));
+    assert_eq!(ime.release_if_focus_changed(&mut p, None), (true, false));
 }

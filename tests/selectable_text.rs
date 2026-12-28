@@ -487,3 +487,199 @@ fn a_drag_held_while_the_text_it_started_in_goes_away_selects_nothing() {
     );
     assert_eq!(copy(&mut session).as_deref(), Some("First block"));
 }
+
+#[test]
+fn wheel_hit_collection_skips_canvas_draws_when_text_is_selected() {
+    use rui::core::color::Color;
+    use rui::core::event::ScrollEvent;
+    use rui::elements::canvas;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let draws = Rc::new(Cell::new(0));
+    let mut session = mount(Size::new(240., 140.), |_| {
+        let draws = Rc::clone(&draws);
+        let next = canvas(move |bounds, p| {
+            draws.set(draws.get() + 1);
+            p.fill(bounds, Color::hex(0xff0000));
+        })
+        .w(60.)
+        .h(24.);
+        selection_scope(div().flex_col().child(text("Hello")).child(next))
+    })
+    .unwrap();
+    let unselected_draws = draws.get();
+    let position = left_of(&session, "Hello");
+    click(&mut session, position, 2);
+    assert!(!selection_quads(session.primitives()).is_empty());
+    draws.set(0);
+    session.frame().unwrap();
+    let normal_draws = draws.replace(0);
+    assert!(normal_draws > 0);
+    assert_eq!(
+        normal_draws, unselected_draws,
+        "selection must not repaint the canvas"
+    );
+    assert!(!session.dispatch_scroll_event(&ScrollEvent {
+        position,
+        delta_x: 0.,
+        delta_y: 4.,
+        modifiers: Modifiers::none(),
+    }));
+    assert_eq!(
+        draws.get(),
+        normal_draws,
+        "unexpected canvas draw during hit collection"
+    );
+    assert!(
+        session.primitives().iter().any(|p| {
+            matches!(p, Primitive::Quad { background, .. } if same(*background, Rgba::RED))
+        }),
+        "the canvas should be visible in the displayed scene"
+    );
+    assert!(!selection_quads(session.primitives()).is_empty());
+}
+
+#[test]
+fn dragging_and_shift_click_use_rebuilt_text_before_paint() {
+    use std::cell::Cell;
+
+    for (selected, shift) in [(true, false), (false, false), (true, true)] {
+        let padding = Cell::new(0.0);
+        let mut session = mount(Size::new(400.0, 300.0), |_| {
+            selection_scope(div().w(400.0).p(padding.get()).child(text("Hello"))).id("reply")
+        })
+        .unwrap();
+        let start = left_of(&session, "Hello");
+        let end = Point::new(start.x + 100.0, start.y);
+        session.pointer_down(start);
+        if selected {
+            session.pointer_move(end);
+            assert!(!selection_quads(session.primitives()).is_empty());
+        }
+        if shift {
+            session.pointer_up(end);
+        }
+
+        // The input drives the rebuild. There is no intervening paint.
+        padding.set(80.0);
+        session.app_context_mut().request_rebuild();
+        let moved = Point::new(start.x + 80.0, start.y + 80.0);
+        if shift {
+            for kind in [PointerEventKind::Down, PointerEventKind::Up] {
+                session.dispatch_pointer_event_with(press(kind, moved), Modifiers::shift());
+            }
+        } else {
+            session.pointer_move(moved);
+            session.pointer_up(moved);
+        }
+        assert_eq!(left_of(&session, "Hello"), moved);
+        assert_eq!(
+            session.focused_element(),
+            Some(rui::core::ElementId::named("reply"))
+        );
+        assert_eq!(
+            copy(&mut session),
+            None,
+            "selected={selected}, shift={shift}"
+        );
+        assert!(selection_quads(session.primitives()).is_empty());
+    }
+}
+
+#[test]
+fn copy_and_select_all_use_the_rebuilt_text_before_paint() {
+    use std::cell::Cell;
+    for (replacement, all, expected) in [
+        (Some("Hello world"), false, Some("Hello")),
+        (Some("Hello world"), true, Some("Hello world")),
+        (Some("Other"), false, None),
+        (None, false, None),
+    ] {
+        let body = Cell::new(Some("Hello"));
+        let mut session = mount(Size::new(400., 300.), |_| {
+            selection_scope(div().w(400.).children(body.get().map(text))).id("reply")
+        })
+        .unwrap();
+        let start = left_of(&session, "Hello");
+        drag(&mut session, start, Point::new(start.x + 100., start.y));
+        assert_eq!(copy(&mut session).as_deref(), Some("Hello"));
+        body.set(replacement);
+        session.app_context_mut().request_rebuild();
+        if all {
+            session.dispatch_key_event(&KeyEvent::new(KeyCode::A, Modifiers::meta()));
+        }
+        assert_eq!(
+            copy(&mut session).as_deref(),
+            expected,
+            "{replacement:?}, all={all}"
+        );
+    }
+}
+
+#[test]
+fn a_cancelled_or_replaced_origin_cannot_start_selecting_again() {
+    use std::cell::Cell;
+    for (selected, cancel) in [(false, false), (true, false), (true, true)] {
+        let body = Cell::new("Hello");
+        let mut session = mount(Size::new(400., 300.), |_| {
+            selection_scope(div().w(400.).child(text(body.get()))).id("reply")
+        })
+        .unwrap();
+        let start = left_of(&session, "Hello");
+        let end = Point::new(start.x + 100., start.y);
+        session.pointer_down(start);
+        if selected {
+            session.pointer_move(end);
+            assert!(!selection_quads(session.primitives()).is_empty());
+        }
+        if cancel {
+            assert!(session.dispatch_key_event(&KeyEvent::new(KeyCode::Escape, Modifiers::none())));
+        } else {
+            body.set("World");
+            session.app_context_mut().request_rebuild();
+        }
+        session.pointer_move(end);
+        session.pointer_up(end);
+        assert_eq!(
+            copy(&mut session),
+            None,
+            "selected={selected}, cancel={cancel}"
+        );
+        assert!(selection_quads(session.primitives()).is_empty());
+    }
+}
+
+#[test]
+fn copy_sees_a_child_view_change_without_a_root_rebuild() {
+    use rui::core::entity::Entity;
+    use rui::elements::{Text, view};
+    use rui::{View, ViewContext};
+    use std::cell::Cell;
+
+    struct Reply(Entity<&'static str>);
+    impl View for Reply {
+        type Element = Text;
+        fn render(&mut self, cx: &mut ViewContext<Self>) -> Text {
+            text(*cx.app().get(self.0).unwrap())
+        }
+    }
+    let model = Cell::new(None);
+    let mut session = mount(Size::new(400., 300.), |cx| {
+        let body = cx.create("Hello");
+        assert!(
+            model.replace(Some(body)).is_none(),
+            "the root only builds once"
+        );
+        selection_scope(div().w(400.).child(view(cx.new_view(Reply(body))))).id("reply")
+    })
+    .unwrap();
+    let start = left_of(&session, "Hello");
+    drag(&mut session, start, Point::new(120., start.y));
+    assert_eq!(copy(&mut session).as_deref(), Some("Hello"));
+    let body = model.get().unwrap();
+    *session.app_context_mut().get_mut(body).unwrap() = "World";
+    session.app_context_mut().notify(body.id());
+    assert_eq!(copy(&mut session), None);
+    assert!(selection_quads(session.primitives()).is_empty());
+}
