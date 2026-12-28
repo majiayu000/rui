@@ -3,7 +3,7 @@
 //! Text is kept, edited and shaped in logical order. Each piece shaped on its
 //! own has one embedding level, and the pieces of a line are placed in the
 //! order rule L2 gives their levels; a piece at an odd level is shaped right to
-//! left. Text with nothing that can start a right-to-left run skips all of it.
+//! left. Lines that need no directional resolution skip this work.
 
 use crate::renderer::text::TextRequest;
 use crate::renderer::text_face_size::face_size;
@@ -30,7 +30,7 @@ impl BaseDirection {
     /// `Auto` resolved for `text` as a paragraph of its own.
     pub fn resolve(self, text: &str) -> Self {
         match self {
-            Self::Auto if has_rtl(text) && get_base_direction(text) == Direction::Rtl => {
+            Self::Auto if needs_bidi(text) && get_base_direction(text) == Direction::Rtl => {
                 Self::RightToLeft
             }
             Self::Auto => Self::LeftToRight,
@@ -47,15 +47,22 @@ impl BaseDirection {
     }
 }
 
-/// Whether `text` has anything that can start a right-to-left run.
-fn has_rtl(text: &str) -> bool {
+/// Digits in right-to-left scripts also need resolved levels: their script's
+/// direction alone would shape them backwards, even in a left-to-right line.
+fn needs_bidi(text: &str) -> bool {
     // Nothing below U+0590 is right to left or starts a right-to-left run.
     !text.is_ascii()
         && text.chars().any(|ch| {
             ch >= '\u{590}'
                 && matches!(
                     bidi_class(ch),
-                    BidiClass::R | BidiClass::AL | BidiClass::RLE | BidiClass::RLO | BidiClass::RLI
+                    BidiClass::R
+                        | BidiClass::AL
+                        | BidiClass::RLE
+                        | BidiClass::RLO
+                        | BidiClass::RLI
+                        | BidiClass::AN
+                        | BidiClass::EN
                 )
         })
 }
@@ -64,7 +71,7 @@ fn has_rtl(text: &str) -> bool {
 /// applied) at the paragraph level `base` gives, or `None` when every level
 /// would be left to right.
 pub(crate) fn line_levels(text: &str, base: BaseDirection) -> Option<Vec<Level>> {
-    if base != BaseDirection::RightToLeft && !has_rtl(text) {
+    if base != BaseDirection::RightToLeft && !needs_bidi(text) {
         return None;
     }
     let bidi = BidiInfo::new(text, base.level());
@@ -129,4 +136,24 @@ pub(crate) fn ink_of(
         }
     }
     ink
+}
+
+#[cfg(test)]
+#[test]
+fn arabic_script_digits_follow_unicode_display_order() {
+    use crate::renderer::text::TextMeasureCache;
+
+    let mut cache = TextMeasureCache::new();
+    for text in ["Order ١٢٣", "١٢٣", "۱۲۳", "١٢ ٣٤", "مرحبا ١٢٣", "Order 123"]
+    {
+        let plan = cache
+            .shape_single_line(TextRequest::new(text, 20.0, 400, None, 1.2))
+            .expect("shape digits");
+        let mut clusters: Vec<_> = plan.clusters().iter().collect();
+        clusters.sort_by(|a, b| a.x_offset.total_cmp(&b.x_offset));
+        let actual: String = clusters.iter().map(|c| c.text.as_str()).collect();
+        let bidi = BidiInfo::new(text, None);
+        let expected = bidi.reorder_line(&bidi.paragraphs[0], 0..text.len());
+        assert_eq!(actual, expected, "display order for {text:?}");
+    }
 }
