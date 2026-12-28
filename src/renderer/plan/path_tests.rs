@@ -324,6 +324,80 @@ fn kept_tiles_match_new_ones_in_the_new_color() {
 }
 
 #[test]
+fn coincident_fill_keeps_the_background_across_frames() {
+    use super::super::{FrameData, FramePlanner, RendererResourceLimits, TextureUpload};
+    use crate::core::geometry::{Bounds, Edges, Point, Size};
+    use crate::core::style::Corners;
+    use crate::renderer::{Primitive, Scene};
+    use std::sync::Arc;
+
+    struct NoImages;
+    impl TextureUpload for NoImages {
+        type Texture = ();
+        fn upload(&self, _: Size, _: &[u8]) {
+            unreachable!()
+        }
+    }
+
+    let viewport = Size::new(80., 80.);
+    let vertices: Arc<[PathVertex]> = Arc::from([PathVertex::new(5., 5.); 3]);
+    for reuse in [true, false] {
+        let mut planner = FramePlanner::<()>::new(&RendererResourceLimits::default());
+        let mut frame = FrameData::default();
+        for background in [Rgba::RED, Rgba::GREEN] {
+            let mut scene = Scene::new();
+            scene.insert(Primitive::Quad {
+                bounds: Bounds::from_xywh(0., 0., 80., 80.),
+                background,
+                border_color: Rgba::TRANSPARENT,
+                border_widths: Edges::ZERO,
+                corner_radii: Corners::ZERO,
+            });
+            scene.insert(Primitive::Path {
+                vertices: if reuse {
+                    vertices.clone()
+                } else {
+                    Arc::from(&vertices[..])
+                },
+                offset: Point::ZERO,
+                color: Rgba::WHITE,
+                stroke_width: None,
+            });
+            scene.finish();
+            planner.begin_frame(None).unwrap();
+            planner
+                .build(&mut frame, &scene, (80, 80), viewport, None, &NoImages)
+                .unwrap_or_else(|err| panic!("reuse={reuse}, background={background:?}: {err}"));
+            assert_eq!(frame.plan.refs.len(), 1);
+            assert_eq!(frame.quads.len(), 1);
+            assert_eq!(frame.quads[0].background, background.to_array());
+            assert!(frame.path_tiles.is_empty());
+            assert!(frame.glyphs.is_empty());
+        }
+    }
+}
+
+#[test]
+fn collapsed_fills_validate_the_projected_point() {
+    let mut geometry = PathGeometry::default();
+    for point in [
+        PathVertex::new(f32::INFINITY, 5.),
+        PathVertex::new(5., -f32::MAX),
+    ] {
+        let scale = [1., 2.];
+        assert_eq!(
+            geometry.set(&[point; 3], [0.; 2], None, scale),
+            Err(RendererError::render_failed(
+                "path primitive has a vertex that is not finite"
+            ))
+        );
+        let valid = [PathVertex::new(5., 5.); 3];
+        geometry.set(&valid, [0.; 2], None, scale).unwrap();
+        assert!(geometry.edges.is_empty());
+    }
+}
+
+#[test]
 fn invalid_paths_fail_explicitly() {
     let mut geometry = PathGeometry::default();
     let point = [PathVertex::new(0.0, 0.0)];
