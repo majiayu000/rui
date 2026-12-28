@@ -84,7 +84,7 @@ impl FramePipeline {
         // What the notified views' listeners change is notified before this
         // frame works out what renders, so every view that reads it does.
         context.apply_child_view_updates();
-        let notified: Vec<EntityId> = context.frame.pending_updates.drain().collect();
+        let notified = context.take_frame_notifications();
         let root_id = context.frame.runtime_view_notifier.as_ref().map(|v| v.0);
         let mut full = std::mem::take(&mut context.frame.explicit_rebuild) || notified.is_empty();
         let mut dirty = DirtyViews::default();
