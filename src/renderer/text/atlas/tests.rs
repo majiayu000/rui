@@ -547,3 +547,104 @@ fn spare_placement_storage_is_bounded_and_released_when_idle() {
     cache.begin_frame();
     assert!(cache.spare_placements.is_empty());
 }
+
+#[test]
+fn a_sprite_only_page_cannot_free_a_glyph_entry() {
+    let mut cache =
+        TextGlyphCache::with_measurer(TextMeasureCache::new(), GlyphAtlas::new(32, 2 * 32 * 32), 1);
+    let letters = cache.shape(request("ab")).unwrap().unwrap();
+    cache.begin_frame();
+    for _ in 0..4 {
+        sprite(&mut cache).unwrap();
+    }
+    cache.begin_frame();
+    let a = cache.glyph(&letters.glyphs[0], 14., 0).unwrap().unwrap();
+    assert_eq!(a.slot.page, 1);
+    cache.begin_frame();
+    cache.set_completed_frame(1);
+    let b = cache.glyph(&letters.glyphs[1], 14., 0);
+    assert_eq!(cache.resource_stats().live_entries, 1, "{b:?}");
+    assert!(matches!(b, Err(TextError::Resource(err)) if err.is_pressure()));
+    cache.set_completed_frame(2);
+    cache.glyph(&letters.glyphs[1], 14., 0).unwrap().unwrap();
+    assert_eq!(cache.resource_stats().live_entries, 1);
+    assert_eq!(cache.take_cleared_pages(), [1]);
+}
+
+/// Insert a one-pixel raster without requiring the host to have a color font.
+fn insert_pixel(cache: &mut TextGlyphCache, color: bool) -> Result<(), TextError> {
+    let key = GlyphKey {
+        font_index: u32::from(color),
+        glyph_id: 1,
+        size_bits: 14_f32.to_bits(),
+        subpixel: 0,
+    };
+    let pixels = vec![255; if color { 4 } else { 1 }];
+    cache.insert_glyph(key, color, 0, 0, 1, 1, pixels)?;
+    Ok(())
+}
+
+#[test]
+fn either_atlas_can_release_a_completed_glyph() {
+    for first in [false, true] {
+        let mut cache = TextGlyphCache::with_limits(1, usize::MAX);
+        cache.begin_frame();
+        insert_pixel(&mut cache, first).unwrap();
+        cache.begin_frame();
+        let err = insert_pixel(&mut cache, !first).unwrap_err();
+        assert!(matches!(err, TextError::Resource(err) if err.is_pressure()));
+        cache.set_completed_frame(1);
+        insert_pixel(&mut cache, !first).unwrap();
+        assert_eq!(cache.resource_stats().live_entries, 1);
+        assert_eq!(cache.resource_stats().evicted_entries, 1);
+        assert_eq!(cache.take_cleared_color_pages() == [0], first);
+        assert_eq!(cache.take_cleared_pages() == [0], !first);
+    }
+}
+
+#[test]
+fn coverage_and_color_pages_share_one_byte_budget() {
+    let page = (ATLAS_PAGE_SIZE as usize).pow(2);
+    for first in [false, true] {
+        for budget in [4 * page, 5 * page] {
+            let mut cache = TextGlyphCache::with_limits(2, budget);
+            cache.begin_frame();
+            insert_pixel(&mut cache, first).unwrap();
+            let next = insert_pixel(&mut cache, !first);
+            let stats = cache.resource_stats();
+            if budget == 5 * page {
+                next.unwrap();
+                assert_eq!(stats.live_bytes, budget);
+                assert_eq!(stats.live_entries, 2);
+            } else {
+                let active = if first { 4 * page } else { page };
+                assert_eq!(stats.live_bytes, active);
+                assert_eq!(stats.live_entries, 1);
+                assert_eq!(stats.pressure_events, 1);
+                assert_eq!(
+                    next,
+                    Err(TextError::Resource(
+                        RendererResourceError::ResourcePressure {
+                            kind: RendererResourceKind::Glyph,
+                            requested_bytes: 5 * page - active,
+                            max_bytes: budget,
+                            active_bytes: active,
+                        }
+                    ))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_space_neither_exceeds_the_limit_nor_blocks_a_letter() {
+    for text in ["a ", " a"] {
+        let mut cache = TextGlyphCache::with_limits(1, usize::MAX);
+        cache.begin_frame();
+        let shaped = cache.shape(request(text)).unwrap().unwrap();
+        let sprites = cache.sprites(&shaped, 0., 28., 1.).unwrap();
+        assert_eq!(sprites.len(), 1);
+        assert_eq!(cache.resource_stats().live_entries, 1);
+    }
+}
