@@ -44,7 +44,6 @@ const CASES: [&str; 8] = [
     "quad_grid_cached",
 ];
 const WARMUP: usize = 10;
-const GPU_SETTLE: std::time::Duration = std::time::Duration::from_millis(100);
 const SAMPLES: usize = 60;
 const VIEWPORT: (f32, f32) = (1440.0, 900.0);
 const SCALE_FACTOR: f32 = 2.0;
@@ -425,12 +424,17 @@ impl Harness {
     }
 }
 
-fn measure(case: &str, harness: &mut Harness, mut frame: impl FnMut(&mut Harness, usize)) {
+fn measure(
+    case: &str,
+    harness: &mut Harness,
+    mut frame: impl FnMut(&mut Harness, usize),
+) -> Result<(), wgpu::PollError> {
     gpu_time::install();
+    gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
     for turn in 0..WARMUP {
         frame(harness, turn);
     }
-    std::thread::sleep(GPU_SETTLE);
+    harness.device.poll(wgpu::PollType::wait_indefinitely())?;
     gpu_time::take();
     let (mut ms, mut instructions, mut allocations) = (Vec::new(), Vec::new(), Vec::new());
     for turn in WARMUP..WARMUP + SAMPLES {
@@ -442,8 +446,9 @@ fn measure(case: &str, harness: &mut Harness, mut frame: impl FnMut(&mut Harness
         instructions.push(rusage()[31].saturating_sub(i0) as f64 / 1e6);
         allocations.push(ALLOCATIONS.load(Ordering::Relaxed).saturating_sub(a0) as f64);
     }
+    gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
     let footprint = footprint_mb();
-    std::thread::sleep(GPU_SETTLE);
+    harness.device.poll(wgpu::PollType::wait_indefinitely())?;
     // A frame's GPU time is the busy time the command buffers committed in it add
     // together; some frames commit an extra one.
     let (gpu_p50, gpu_p95, gpu_mean) = match gpu_time::take_frames(WARMUP..WARMUP + SAMPLES) {
@@ -456,7 +461,7 @@ fn measure(case: &str, harness: &mut Harness, mut frame: impl FnMut(&mut Harness
             )
         }
         None => {
-            eprintln!("iced {case}: a frame completed no command buffer; GPU time not reported");
+            eprintln!("iced {case}: incomplete GPU frame; GPU time not reported");
             (f64::NAN, f64::NAN, f64::NAN)
         }
     };
@@ -467,6 +472,7 @@ fn measure(case: &str, harness: &mut Harness, mut frame: impl FnMut(&mut Harness
         percentile(&mut ms, 0.95),
         percentile(&mut allocations, 0.5),
     );
+    Ok(())
 }
 
 fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -488,7 +494,7 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             let mut harness = Harness::new()?;
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(list(turn % LIST_ROWS, lazy));
-            });
+            })?;
         }
         "list_virtual_1k" | "list_virtual_100k" => {
             let count = if case == "list_virtual_1k" {
@@ -502,13 +508,13 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             measure(case, &mut harness, |harness, turn| {
                 let selected = count / 2 + turn % VISIBLE_ROWS;
                 harness.frame(virtual_rows(count, offset, selected));
-            });
+            })?;
         }
         "text_paragraphs" => {
             let mut harness = Harness::new()?;
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(paragraphs(turn));
-            });
+            })?;
         }
         "quad_grid" | "quad_grid_cached" => {
             let mut harness = Harness::new()?;
@@ -516,7 +522,7 @@ fn run(case: &str) -> Result<(), Box<dyn std::error::Error>> {
             let cells = (case == "quad_grid_cached").then_some(&cache);
             measure(case, &mut harness, |harness, turn| {
                 harness.frame(quad_grid(cells, turn % (GRID.0 * GRID.1)));
-            });
+            })?;
         }
         _ => return Err(format!("unknown case {case}; cases: {}", CASES.join(" ")).into()),
     }

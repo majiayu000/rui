@@ -114,11 +114,11 @@ unsafe extern "C" fn on_completed(_block: *const Block, buffer: Id) {
             send_f64(buffer, c"GPUEndTime"),
         )
     };
-    let frame = {
-        let mut committed = COMMITTED.lock().unwrap();
-        let at = committed.iter().position(|&(id, _)| id == buffer as usize);
-        at.map_or(usize::MAX, |at| committed.swap_remove(at).1)
-    };
+    // Keep the commit lock through publication so a snapshot cannot miss both
+    // the pending buffer and its completed span.
+    let mut committed = COMMITTED.lock().unwrap();
+    let at = committed.iter().position(|&(id, _)| id == buffer as usize);
+    let frame = at.map_or(OUTSIDE_SAMPLE, |at| committed.swap_remove(at).1);
     SPANS.lock().unwrap().push((frame, start, end));
 }
 
@@ -131,7 +131,20 @@ pub fn set_frame(frame: usize) {
 /// Each completed command buffer since the last call, in the order they ended, with
 /// its frame and the milliseconds of GPU busy time it added.
 fn busy() -> Vec<(usize, f64)> {
+    let mut committed = COMMITTED.lock().unwrap();
     let mut spans: Vec<(usize, f64, f64)> = SPANS.lock().unwrap().drain(..).collect();
+    // Disqualify the whole tag, including late callbacks. Keep its completed
+    // spans in the union so overlapping work isn't charged to another frame.
+    let incomplete: Vec<_> = committed
+        .iter_mut()
+        .map(|(_, tag)| std::mem::replace(tag, OUTSIDE_SAMPLE))
+        .collect();
+    drop(committed);
+    for (tag, ..) in &mut spans {
+        if incomplete.contains(tag) {
+            *tag = OUTSIDE_SAMPLE;
+        }
+    }
     spans.sort_by(|a, b| a.2.total_cmp(&b.2));
     // Busy time is the union of the spans. Taken in the order buffers started, each
     // adds the part of its span past the latest end so far. In the order they ended,
@@ -280,7 +293,8 @@ fn steady(
 }
 
 /// Each command buffer completed since the last call, with the tag [`set_frame`] gave
-/// its frame and the milliseconds of GPU busy time it added.
+/// its frame and the milliseconds of GPU busy time it added. Incomplete
+/// frames are tagged [`OUTSIDE_SAMPLE`].
 #[allow(dead_code)]
 pub fn take_tagged() -> Vec<(usize, f64)> {
     busy()
@@ -294,7 +308,7 @@ pub fn take() -> Vec<f64> {
 }
 
 /// Milliseconds of GPU busy time the command buffers of each frame in `frames` added,
-/// from those completed since the last call; `None` when one of the frames has none.
+/// since the last call; `None` for a missing or partially completed frame.
 /// Buffers of other frames still take their share of the busy time.
 #[allow(dead_code)]
 pub fn take_frames(frames: Range<usize>) -> Option<Vec<f64>> {
@@ -309,6 +323,19 @@ pub fn take_frames(frames: Range<usize>) -> Option<Vec<f64>> {
         .into_iter()
         .map(|(busy, seen)| seen.then_some(busy))
         .collect()
+}
+
+#[test]
+fn pending_buffer_disqualifies_its_frame_but_preserves_overlap() {
+    COMMITTED.lock().unwrap().push((7, 10));
+    SPANS
+        .lock()
+        .unwrap()
+        .extend([(10, 1.0, 3.0), (11, 2.0, 4.0)]);
+    let tagged = take_tagged();
+    let late = COMMITTED.lock().unwrap().pop();
+    assert_eq!(tagged, [(OUTSIDE_SAMPLE, 2000.0), (11, 1000.0)]);
+    assert_eq!(late, Some((7, OUTSIDE_SAMPLE)));
 }
 
 #[repr(C)]
