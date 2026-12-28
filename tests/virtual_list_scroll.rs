@@ -421,13 +421,18 @@ fn a_callback_during_layout_can_request_the_next_scroll() {
 fn a_temporary_row_range_does_not_cancel_an_editor_or_consume_a_nested_request() {
     use rui::core::{ElementId, text_editing::TextInputCommand};
     use rui::elements::input;
-    for editor in [false, true] {
+    for (editor, jump) in [(false, false), (true, false), (true, true)] {
         let field = ElementId::named("draft");
         let handle = VirtualListHandle::new();
         let inner = handle.clone();
         let nested = VirtualListHandle::new();
         let other = nested.clone();
-        let outer = virtual_list(&VirtualListHandle::new(), 20, 240., move |i| {
+        let outer_handle = VirtualListHandle::new();
+        let request = outer_handle.clone();
+        let outer = virtual_list(&outer_handle, 20, 240., move |i| {
+            if jump && i == 6 {
+                request.scroll_to(720.);
+            }
             let row = div().w(160.).h(240.);
             if i == 3 {
                 row.child(virtual_list(&inner, 20, 40., |_| div()).id("tall").h(240.))
@@ -471,7 +476,12 @@ fn a_temporary_row_range_does_not_cancel_an_editor_or_consume_a_nested_request()
             nested.scroll_to_item(8);
         }
         handle.scroll_to_item(8);
-        p.layout(Size::new(320., 960.)).unwrap();
+        if jump {
+            outer_handle.scroll_to(1920.);
+            p.layout(size).unwrap();
+        } else {
+            p.layout(Size::new(320., 960.)).unwrap();
+        }
         p.paint();
         assert_eq!(handle.offset(), 120.);
         if editor {

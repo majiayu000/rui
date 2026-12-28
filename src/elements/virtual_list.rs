@@ -93,20 +93,20 @@ impl ListViewport {
             || (height > 0.0 && height < self.estimated && !self.can_skip_shrink)
     }
 
-    // Restore the original request once per handle, including when a sibling
-    // only appears after an outer list has been measured.
-    pub(crate) fn finish(self, retry: bool) {
-        if let Some(offset) = self.requested {
-            let mut state = self.handle.0.borrow_mut();
-            // Rebuilding a row can itself request a different scroll.
-            if (retry || state.viewport_height <= 0.0)
-                && state.offset == state.display_offset
-                && state.pending_item.is_none()
-            {
-                state.offset = offset;
-                state.pending_item = self.item;
-            }
+    // Restore once per handle. Return true if a callback requested a new scroll.
+    pub(crate) fn finish(self, retry: bool) -> bool {
+        let Some(offset) = self.requested else {
+            return false;
+        };
+        let mut state = self.handle.0.borrow_mut();
+        if state.offset != state.display_offset || state.pending_item.is_some() {
+            return state.viewport_height > 0.0;
         }
+        if retry || state.viewport_height <= 0.0 {
+            state.offset = offset;
+            state.pending_item = self.item;
+        }
+        false
     }
 }
 
