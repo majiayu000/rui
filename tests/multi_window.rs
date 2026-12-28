@@ -575,3 +575,73 @@ fn switching_the_key_window_moves_focus_with_it_and_back() {
     assert!(app.dispatch_text_input_event(left, &text("?")).unwrap());
     assert_eq!(*values.borrow(), ["left!?", ""]);
 }
+
+#[test]
+fn opening_a_modal_blocks_page_text_but_allows_composition_cancellation() {
+    use rui::advanced_ui::dialog;
+    use rui::core::text_editing::TextInputEvent::{
+        BeginComposition, CancelComposition, InsertText,
+    };
+    use rui::elements::input;
+    use std::cell::RefCell;
+
+    const PAGE: ElementId = ElementId(44_001);
+    const FIELD: ElementId = ElementId(44_002);
+    let mut app = headless_app();
+    let open = Rc::new(Cell::new(false));
+    let value = Rc::new(RefCell::new(String::new()));
+    let window = app
+        .open_window(WindowOptions::new().size(320., 240.), {
+            let open = open.clone();
+            let value = value.clone();
+            move |_| {
+                let changed = value.clone();
+                let page = input()
+                    .id(PAGE)
+                    .accessibility_label("Draft")
+                    .value(value.borrow().clone())
+                    .on_change(move |text| *changed.borrow_mut() = text.to_owned());
+                let field = input().id(FIELD).accessibility_label("Name");
+                div()
+                    .child(page)
+                    .child(dialog("New", field).open(open.get()))
+            }
+        })
+        .unwrap();
+    app.app_context_mut().focus(PAGE);
+    app.frame().unwrap();
+    assert_eq!(app.focused_element(window).unwrap(), Some(PAGE));
+
+    // Dispatch immediately: the new layout covers the page before paint moves focus.
+    open.set(true);
+    app.app_context_mut().request_rebuild();
+    let handled = app
+        .dispatch_text_input_event(window, &InsertText("x".into()))
+        .unwrap();
+    assert_eq!(&*value.borrow(), "");
+    assert!(!handled);
+    assert_eq!(app.focused_element(window).unwrap(), Some(FIELD));
+    assert!(
+        app.dispatch_text_input_event(window, &InsertText("ok".into()))
+            .unwrap()
+    );
+    let tree = app.accessibility_tree(window).unwrap();
+    assert_eq!(tree.find(FIELD).unwrap().a11y_value(), Some("ok"));
+
+    open.set(false);
+    app.app_context_mut().request_rebuild();
+    app.frame().unwrap();
+    assert_eq!(app.focused_element(window).unwrap(), Some(PAGE));
+    assert!(
+        app.dispatch_text_input_event(window, &BeginComposition("pin".into()))
+            .unwrap()
+    );
+    assert_eq!(&*value.borrow(), "pin");
+    open.set(true);
+    app.app_context_mut().request_rebuild();
+    assert!(
+        app.dispatch_text_input_event(window, &CancelComposition)
+            .unwrap()
+    );
+    assert_eq!(&*value.borrow(), "");
+}
