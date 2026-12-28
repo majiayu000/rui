@@ -524,8 +524,8 @@ impl Element for DataList {
             .unwrap_or(ActionOutcome::Ignored)
     }
 
-    fn contains_id(&self, id: ElementId) -> bool {
-        self.id.get() == id || self.items.iter().any(|item| item.id.get() == id)
+    fn any_virtual_id(&self, matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        self.items.iter().any(|item| matches(item.id.get()))
     }
 }
 

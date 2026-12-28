@@ -17,7 +17,7 @@ use crate::elements::element::{
     style_to_taffy,
 };
 use crate::elements::text::TextAlign;
-use identity::{adopt_item_ids, tree_contains_id};
+use identity::{adopt_item_ids, any_tree_id};
 use std::collections::HashSet;
 use taffy::prelude::*;
 
@@ -662,8 +662,8 @@ impl Element for DataTree {
         self.navigate_to(item.id.get(), cx)
     }
 
-    fn contains_id(&self, id: ElementId) -> bool {
-        self.id.get() == id || tree_contains_id(&self.roots, id)
+    fn any_virtual_id(&self, matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        any_tree_id(&self.roots, matches)
     }
 }
 

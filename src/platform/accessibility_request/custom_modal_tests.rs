@@ -14,12 +14,21 @@ use taffy::NodeId;
 
 const SIZE: Size = Size::new(600.0, 400.0);
 
+thread_local! {
+    static OWNERSHIP_PROBES: Cell<usize> = const { Cell::new(0) };
+}
+
 struct Modal {
     owner: ElementId,
     pane: AnyElement,
 }
 
 impl Element for Modal {
+    fn contains_id(&self, id: ElementId) -> bool {
+        OWNERSHIP_PROBES.set(OWNERSHIP_PROBES.get() + 1);
+        self.owner == id || self.pane.contains_id(id)
+    }
+
     fn id(&self) -> Option<ElementId> {
         Some(self.owner)
     }
@@ -409,4 +418,53 @@ fn a_menu_in_a_transparent_dialog_owns_its_accessibility_items() {
             assert!(selected.get());
         }
     }
+}
+
+#[test]
+fn implicit_dialog_indexes_visible_tree_rows_once() {
+    use crate::advanced_ui::{DataTree, DataTreeItem};
+    let hidden = ElementId::new();
+    let rows = (0..512).map(|n| DataTreeItem::new(n.to_string(), "Row"));
+    let collapsed = DataTreeItem::new("folder", "Folder")
+        .child(DataTreeItem::new("nested", "Hidden").id(hidden))
+        .expanded(false);
+    let tree = DataTree::new(rows.chain([collapsed])).accessibility_label("Files");
+    let mut ui = Presenter::with_root(
+        SIZE,
+        Modal {
+            owner: ElementId::new(),
+            pane: tree.into(),
+        },
+    );
+    ui.layout(SIZE).unwrap();
+    ui.paint();
+    OWNERSHIP_PROBES.set(0);
+    let snapshot = ui.accessibility_tree().unwrap();
+    assert_eq!(snapshot.implicit_members.len(), 514);
+    assert!(!snapshot.implicit_members.contains(&hidden));
+    assert_eq!(OWNERSHIP_PROBES.get(), 0);
+}
+
+#[test]
+fn implicit_dialog_indexes_options_of_an_open_select_once() {
+    use crate::advanced_ui::{MenuItem, Select};
+    let id = ElementId::new();
+    let rows = (0..512).map(|n| MenuItem::new(n.to_string(), "City"));
+    let select = Select::new("Cities", rows, "0").id(id);
+    let mut ui = Presenter::with_root(
+        SIZE,
+        Modal {
+            owner: ElementId::new(),
+            pane: select.into(),
+        },
+    );
+    ui.layout(SIZE).unwrap();
+    ui.paint();
+    assert_eq!(request(&mut ui, id, None), [true; 2]);
+    ui.layout(SIZE).unwrap();
+    ui.paint();
+    OWNERSHIP_PROBES.set(0);
+    let snapshot = ui.accessibility_tree().unwrap();
+    assert_eq!(snapshot.implicit_members.len(), 514);
+    assert_eq!(OWNERSHIP_PROBES.get(), 0);
 }

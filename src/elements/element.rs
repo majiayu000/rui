@@ -267,8 +267,17 @@ pub trait Element: Any {
         }
     }
 
+    /// Test the IDs owned by this control that are not separate elements,
+    /// such as menu items. Stop at the first match. A dialog can also visit
+    /// them all in one pass, even when a group rearranges its semantic nodes.
+    fn any_virtual_id(&self, _matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        false
+    }
+
     fn contains_id(&self, id: ElementId) -> bool {
-        self.id() == Some(id) || self.children().iter().any(|child| child.contains_id(id))
+        self.id() == Some(id)
+            || self.any_virtual_id(&mut |item| item == id)
+            || self.children().iter().any(|child| child.contains_id(id))
     }
 }
 
@@ -302,12 +311,10 @@ pub(crate) fn implicit_modal_members(
         if let Some(id) = id {
             ids.insert(id, inside);
         }
-        // Menu entries have stable IDs but no structural children. Index
-        // them once instead of searching the entire menu for each entry.
-        if let Some(menu) = (root as &dyn std::any::Any).downcast_ref::<crate::advanced_ui::Menu>()
-        {
-            ids.extend(menu.item_ids().iter().map(|&id| (id, inside)));
-        }
+        root.any_virtual_id(&mut |id| {
+            ids.insert(id, inside);
+            false
+        });
         for child in root.children() {
             index(&*child.inner, owner, inside, ids);
         }

@@ -382,6 +382,11 @@ impl Element for Tabs {
         Ok(nodes)
     }
 
+    fn any_virtual_id(&self, matches: &mut dyn FnMut(ElementId) -> bool) -> bool {
+        Element::id(&self.tab_list).is_some_and(&mut *matches)
+            || self.tab_list.any_virtual_id(matches)
+    }
+
     fn contains_id(&self, id: ElementId) -> bool {
         self.id.get() == id
             || self.tab_list.contains_id(id)
