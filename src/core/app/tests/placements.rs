@@ -691,51 +691,35 @@ fn removing_the_last_placement_cancels_a_listener_queued_during_render() {
     assert_eq!(queue_during_render(false, AfterCall::Unmount), [0, 0]);
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 enum BuilderEffect {
     Notify,
     Emit,
-    Burst,
+    BeforeFrame,
+    BeforeRebuild,
+    Listener,
 }
 
-fn builder_renders(effect: BuilderEffect) -> Vec<u32> {
-    struct Reader(Entity<u32>, Rc<RefCell<Vec<u32>>>);
-
-    impl View for Reader {
-        type Element = crate::Div;
-
-        fn render(&mut self, cx: &mut ViewContext<Self>) -> Self::Element {
-            let value = *cx.app().get(self.0).unwrap();
-            self.1.borrow_mut().push(value);
-            crate::div()
-                .w_full()
-                .h(20.0)
-                .bg(crate::Color::hex(0x123456 + value))
-        }
-    }
-
+fn builder_renders(effect: BuilderEffect, end: u32) -> Vec<u32> {
     let renders = Rc::new(RefCell::new(Vec::new()));
     let fire = Cell::new(false);
+    let model_id = Cell::new(None);
     let mut pair = None;
     let mut session = crate::testing::mount(Size::new(100.0, 50.0), |app| {
         let (id, model, _watch) = pair.get_or_insert_with(|| {
             let model = app.create(0u32);
+            model_id.set(Some(model.id()));
             let watch = match effect {
                 BuilderEffect::Emit => app.subscribe(model, |m, _: &(), app| {
                     m.update(app, |value, _| *value += 1).unwrap();
                 }),
-                _ => app.observe(model, move |m, app| {
-                    let value = {
-                        let mut value = app.get_mut(m).unwrap();
-                        *value += 1;
-                        *value
-                    };
-                    if effect == BuilderEffect::Burst && value < 65 {
-                        app.notify(m.id());
-                    }
-                }),
+                _ => observe_burst(app, model, end),
             };
-            (app.new_view(Reader(model, renders.clone())), model, watch)
+            (
+                app.new_view(BurstReader(model, renders.clone())),
+                model,
+                watch,
+            )
         });
         if fire.replace(false) {
             match effect {
@@ -751,35 +735,53 @@ fn builder_renders(effect: BuilderEffect) -> Vec<u32> {
     })
     .unwrap();
     let initial = session.primitive_snapshot().unwrap();
-    fire.set(true);
-    session.app_context_mut().request_rebuild();
+    match effect {
+        BuilderEffect::BeforeFrame | BuilderEffect::BeforeRebuild => {
+            session.app_context_mut().notify(model_id.get().unwrap());
+        }
+        BuilderEffect::Listener => {
+            let point = crate::Point::new(5.0, 5.0);
+            session.pointer_down(point);
+            assert!(session.pointer_up(point));
+        }
+        _ => fire.set(true),
+    }
+    if !matches!(effect, BuilderEffect::BeforeFrame | BuilderEffect::Listener) {
+        session.app_context_mut().request_rebuild();
+    }
+    for start in (0..end).step_by(64) {
+        session.frame().unwrap();
+        assert_ne!(initial, session.primitive_snapshot().unwrap());
+        assert_eq!(session.app_context().has_frame_work(), start + 64 < end);
+    }
     session.frame().unwrap();
-    let after = session.primitive_snapshot().unwrap();
-    let pending = session.app_context().has_frame_work();
-    session.frame().unwrap();
-    assert_ne!(
-        initial, after,
-        "renders after two frames: {renders:?}, pending: {pending}"
-    );
-    assert_eq!(pending, effect == BuilderEffect::Burst);
     assert!(!session.app_context().has_frame_work());
     renders.take()
 }
 
 #[test]
 fn a_builder_notification_reaches_observers_before_both_readers_render() {
-    assert_eq!(builder_renders(BuilderEffect::Notify), [0, 0, 1, 1]);
+    assert_eq!(builder_renders(BuilderEffect::Notify, 1), [0, 0, 1, 1]);
 }
 
 #[test]
 fn a_builder_event_can_notify_a_newly_dirty_reader() {
-    assert_eq!(builder_renders(BuilderEffect::Emit), [0, 0, 1, 1]);
+    assert_eq!(builder_renders(BuilderEffect::Emit, 1), [0, 0, 1, 1]);
 }
 
 #[test]
 fn a_builder_notification_burst_yields_and_finishes_the_reader_update() {
-    assert_eq!(
-        builder_renders(BuilderEffect::Burst),
-        [0, 0, 64, 64, 65, 65]
-    );
+    use BuilderEffect::*;
+    for source in [Notify, BeforeFrame, BeforeRebuild, Listener] {
+        assert_eq!(
+            builder_renders(source, 65),
+            [0, 0, 64, 64, 65, 65],
+            "{source:?}"
+        );
+        assert_eq!(
+            builder_renders(source, 129),
+            [0, 0, 64, 64, 128, 128, 129, 129],
+            "{source:?}"
+        );
+    }
 }

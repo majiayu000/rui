@@ -728,4 +728,65 @@ fn a_retained_root_listener_wakes_only_its_open_window() {
     assert_eq!(runs.get(), 2);
 }
 
+struct BurstReader(Entity<u32>, Rc<RefCell<Vec<u32>>>);
+
+impl View for BurstReader {
+    type Element = crate::Div;
+
+    fn render(&mut self, cx: &mut ViewContext<Self>) -> Self::Element {
+        let value = *cx.app().get(self.0).unwrap();
+        self.1.borrow_mut().push(value);
+        crate::div()
+            .w_full()
+            .h(20.0)
+            .bg(crate::Color::hex(0x123456 + value))
+            .on_click(cx.listener(|this, cx| cx.app_mut().notify(this.0.id())))
+    }
+}
+
+fn observe_burst(app: &mut AppContext, model: Entity<u32>, end: u32) -> crate::Subscription {
+    app.observe(model, move |m, app| {
+        let value = {
+            let mut value = app.get_mut(m).unwrap();
+            *value += 1;
+            *value
+        };
+        if value < end {
+            app.notify(m.id());
+        }
+    })
+}
+
+#[test]
+fn a_deferred_notification_reaches_the_window_that_rendered_before_it_finished() {
+    let mut app = crate::testing::headless_app();
+    let model = app.app_context_mut().create(0u32);
+    let _watch = observe_burst(app.app_context_mut(), model, 65);
+    let mut open = || {
+        let renders = Rc::new(RefCell::new(Vec::new()));
+        let id = app
+            .app_context_mut()
+            .new_view(BurstReader(model, renders.clone()));
+        let window = app
+            .open_window(WindowOptions::new(), move |_| {
+                crate::div().child(crate::elements::view(id))
+            })
+            .unwrap();
+        (window, renders)
+    };
+    let (first, a) = open();
+    let (second, b) = open();
+    app.app_context_mut().notify(model.id());
+    assert_eq!(app.frame().unwrap(), [first, second]);
+    assert_eq!(*a.borrow(), [0, 64]);
+    assert_eq!(*b.borrow(), [0, 65]);
+    assert!(!app.app_context().has_frame_work());
+    assert!(app.app_context().any_window_has_frame_work());
+    assert_eq!(app.frame().unwrap(), [first]);
+    assert_eq!(*a.borrow(), [0, 64, 65]);
+    assert_eq!(*b.borrow(), [0, 65]);
+    assert!(!app.app_context().any_window_has_frame_work());
+    assert!(app.frame().unwrap().is_empty());
+}
+
 mod placements;
