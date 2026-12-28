@@ -1,9 +1,9 @@
 use rui::advanced_ui::{Theme, button};
 use rui::core::color::Rgba;
-use rui::core::geometry::{Bounds, Edges, Size};
+use rui::core::geometry::{Bounds, Edges, Point, Size};
 use rui::core::style::Corners;
-use rui::elements::{div, image, text};
-use rui::renderer::Primitive;
+use rui::elements::{canvas, div, image, text};
+use rui::renderer::{Picture, Primitive};
 use rui::testing::{
     PrimitiveSnapshot, PrimitiveSnapshotError, assert_primitive_snapshot_text, mount,
     primitive_snapshot,
@@ -174,4 +174,60 @@ fn primitive_snapshot_captures_advanced_ui_theme_tokens() {
             .contains("radii=(2.000, 2.000, 2.000, 2.000)")
     );
     assert!(snapshot.as_str().contains("font_size=17.500"));
+}
+
+#[test]
+fn primitive_snapshot_tracks_cached_canvas_contents() {
+    let capture = |key: u8, color: rui::Color| {
+        mount(Size::new(80.0, 30.0), move |_| {
+            canvas(move |bounds, painter| painter.fill(bounds, color))
+                .w(80.0)
+                .h(30.0)
+                .cache_key(key)
+        })
+        .expect("mount cached canvas")
+        .primitive_snapshot()
+        .expect("cached canvas snapshot")
+    };
+
+    let red = capture(1, rui::Color::RED);
+    assert!(red.as_str().contains(".picture primitives=1"));
+    assert!(red.as_str().contains("\n  primitive[0].quad bounds="));
+    assert_eq!(red, capture(2, rui::Color::RED));
+    assert_ne!(red, capture(3, rui::Color::BLUE));
+}
+
+#[test]
+fn primitive_snapshot_reports_unstable_images_at_the_enclosing_picture() {
+    let bounds = Bounds::from_xywh(0.0, 0.0, 20.0, 20.0);
+    for (source, kind) in [
+        (ImageSource::File("assets/image.png".into()), "file"),
+        (ImageSource::Texture(3), "texture"),
+    ] {
+        let image = Primitive::Image {
+            bounds,
+            source,
+            fit: ImageFit::Contain,
+            corner_radii: Corners::ZERO,
+            opacity: 1.0,
+        };
+        let result = primitive_snapshot(&[
+            Primitive::PushClip {
+                bounds,
+                corner_radii: Corners::ZERO,
+            },
+            Primitive::Picture {
+                picture: Picture::new(vec![image]),
+                offset: Point::ZERO,
+            },
+            Primitive::PopClip,
+        ]);
+        assert_eq!(
+            result,
+            Err(PrimitiveSnapshotError::UnsupportedImageSource {
+                index: 1,
+                source: kind,
+            })
+        );
+    }
 }
