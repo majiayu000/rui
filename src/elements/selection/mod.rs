@@ -27,7 +27,7 @@ mod leaf;
 
 pub(crate) use leaf::{LeafFont, LeafLayout, SelectableLeaf};
 
-use crate::advanced_ui::Theme;
+use crate::advanced_ui::{Theme, Tooltip};
 use crate::core::ElementId;
 use crate::core::SharedStr;
 use crate::core::action::{ActionId, ActionOutcome, StandardAction};
@@ -39,9 +39,10 @@ use crate::core::style::{Corners, Style};
 use crate::core::text_editing::{TextInputCommand, TextInputEvent};
 use crate::elements::element::{
     AnyElement, Element, EventContext, LayoutContext, PaintContext, PointerEvent, PointerEventKind,
-    StableId, dispatch_action_to_children,
+    StableId, dispatch_action_to_children, element_by_id,
 };
 use crate::elements::{StyledText, Text};
+use crate::renderer::text::TextMeasureCache;
 use crate::renderer::{Primitive, Scene};
 use std::any::Any;
 use std::ops::Range;
@@ -203,12 +204,15 @@ impl SelectionScope {
         text
     }
 
-    /// Whether `point` is over an overlay opened from inside the scope, which
-    /// the scope's selection leaves alone.
+    /// An interactive overlay keeps the press. A tooltip can cover its own
+    /// text in a small window, but never takes pointer input.
     fn over_own_overlay(&self, cx: &EventContext, point: Point) -> bool {
-        cx.overlays()
-            .iter()
-            .any(|overlay| overlay.bounds.contains(point) && self.child.contains_id(overlay.owner))
+        cx.overlays().iter().any(|overlay| {
+            overlay.bounds.contains(point)
+                && self.child.contains_id(overlay.owner)
+                && !element_by_id(self, overlay.owner)
+                    .is_some_and(|owner| (owner as &dyn Any).is::<Tooltip>())
+        })
     }
 
     /// Each text the selection covers, with the bytes of it selected.
@@ -300,11 +304,10 @@ impl SelectionScope {
         }
     }
 
-    /// The place in the scope's text nearest `point`: in the text under it,
-    /// else the nearest one, up or down first.
-    fn point_at(&self, point: Point) -> Option<TextPoint> {
+    /// The text under `point`, else the nearest one, up or down first.
+    fn leaf_at(&self, point: Point) -> Option<usize> {
         let leaves = &self.state.leaves;
-        let leaf = leaves
+        leaves
             .iter()
             .position(|leaf| leaf.contains(point))
             .or_else(|| {
@@ -312,11 +315,15 @@ impl SelectionScope {
                     let (a, b) = (leaves[*a].distance(point), leaves[*b].distance(point));
                     a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1))
                 })
-            })?;
-        Some(TextPoint {
+            })
+    }
+
+    fn point_at(&self, leaf: usize, point: Point, granularity: Granularity) -> TextPoint {
+        let geometry = self.state.leaves[leaf].geometry();
+        TextPoint {
             leaf,
-            offset: leaves[leaf].geometry().offset_at(point),
-        })
+            offset: geometry.offset_at(point, granularity == Granularity::Word),
+        }
     }
 
     /// The word or paragraph around `at`, or just `at`.
@@ -394,7 +401,7 @@ impl SelectionScope {
 
     /// Start selecting at a press, the texts collected.
     fn press(&mut self, cx: &mut EventContext, event: &PointerEvent) -> bool {
-        let Some(at) = self.point_at(event.position) else {
+        let Some(leaf) = self.leaf_at(event.position) else {
             return false;
         };
         let granularity = match self.count_click(event.position) {
@@ -402,6 +409,7 @@ impl SelectionScope {
             2 => Granularity::Word,
             _ => Granularity::Paragraph,
         };
+        let at = self.point_at(leaf, event.position, granularity);
         let extend = cx.modifiers().shift && granularity == Granularity::Character;
         let origin = match (&self.state.selection, extend) {
             (Some(selection), true) => (selection.anchor, selection.anchor),
@@ -442,7 +450,8 @@ impl SelectionScope {
         if self.state.press.is_none_or(|p| p.canceled) {
             return;
         }
-        if let Some(at) = self.point_at(event.position) {
+        if let Some(leaf) = self.leaf_at(event.position) {
+            let at = self.point_at(leaf, event.position, press.granularity);
             self.extend_press(press, at);
             cx.request_redraw();
         }
@@ -485,6 +494,10 @@ impl Element for SelectionScope {
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
         self.child.layout(cx)
+    }
+
+    fn refresh_text_geometry(&mut self, text_measurer: &mut TextMeasureCache) {
+        self.child.refresh_text_geometry(text_measurer);
     }
 
     fn paint(&mut self, cx: &mut PaintContext) {

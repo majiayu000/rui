@@ -180,6 +180,76 @@ fn double_click_selects_a_word_and_triple_click_a_paragraph() {
     assert_eq!(copy(&mut session).as_deref(), Some("alpha beta gamma"));
 }
 
+/// A point inside a shaped cluster, independent of the installed font.
+fn cluster_point(primitives: &[Primitive], line: &str, byte: usize, fraction: f32) -> Point {
+    use rui::renderer::text::{TextMeasureCache, TextRequest};
+
+    let bounds = text_bounds(primitives, line);
+    let plan = TextMeasureCache::new()
+        .shape_single_line(TextRequest::new(line, 20.0, 400, None, 1.2))
+        .unwrap();
+    let cluster = plan
+        .clusters()
+        .iter()
+        .find(|c| c.byte_start == byte)
+        .unwrap();
+    Point::new(
+        bounds.x() - plan.metrics().ink_bounds.x()
+            + cluster.x_offset
+            + fraction * cluster.advance_width,
+        bounds.y() + bounds.height() * 0.5,
+    )
+}
+
+#[test]
+fn double_click_selects_the_word_containing_the_hit_cluster() {
+    for (line, byte, fraction, expected) in [
+        ("hello world", 4, 0.75, "hello"),
+        ("hello, world", 4, 0.75, "hello"),
+        ("hello, world", 5, 0.75, ","),
+        ("hello world", 5, 0.75, " "),
+        ("abc שלום 123", "abc שלו".len(), 0.25, "שלום"),
+    ] {
+        let mut session = mount(Size::new(400.0, 100.0), |_| {
+            text(line).size(20.0).line_height(1.2).selectable()
+        })
+        .unwrap();
+        let hit = cluster_point(session.primitives(), line, byte, fraction);
+        click(&mut session, hit, 2);
+        assert_eq!(
+            copy(&mut session).as_deref(),
+            Some(expected),
+            "{line:?} at byte {byte}"
+        );
+    }
+}
+
+#[test]
+fn drag_uses_the_nearest_caret_unless_selecting_by_word() {
+    let line = "hi hello world";
+    for (by_word, fraction, expected) in [
+        (false, 0.25, "hi hell"),
+        (false, 0.75, "hi hello"),
+        (true, 0.75, "hi hello"),
+    ] {
+        let mut session = mount(Size::new(400.0, 100.0), |_| {
+            text(line).size(20.0).line_height(1.2).selectable()
+        })
+        .unwrap();
+        let start = cluster_point(session.primitives(), line, 0, 0.25);
+        let end = cluster_point(session.primitives(), line, 7, fraction);
+        if by_word {
+            click(&mut session, start, 1);
+        }
+        drag(&mut session, start, end);
+        assert_eq!(
+            copy(&mut session).as_deref(),
+            Some(expected),
+            "by_word={by_word}"
+        );
+    }
+}
+
 #[test]
 fn a_drag_crosses_texts_in_document_order_and_shift_click_extends_it() {
     let mut session = mount(Size::new(400.0, 300.0), |_| {
