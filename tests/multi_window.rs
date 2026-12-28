@@ -73,6 +73,71 @@ fn two_panels() -> (
 }
 
 #[test]
+fn closing_the_current_window_during_prepare_preserves_the_next_windows_work() {
+    let (mut app, shared, left, right) = two_panels();
+    app.app_context()
+        .app_handle()
+        .update(move |cx| {
+            assert_eq!(cx.active_window(), Some(left));
+            assert!(cx.close_window(left));
+            assert_eq!(cx.active_window(), Some(right));
+            *cx.get_mut(shared).unwrap() = 7;
+            cx.notify(shared.id());
+            cx.focus(RIGHT_LABEL);
+        })
+        .unwrap();
+
+    assert_eq!(app.frame().unwrap(), [right]);
+    assert_eq!(
+        label(&app, right, RIGHT_LABEL),
+        "shared 7 clicks 0 size 500x400"
+    );
+    assert_eq!(app.focused_element(right).unwrap(), Some(RIGHT_LABEL));
+    assert!(app.frame().unwrap().is_empty());
+}
+
+#[test]
+fn closing_a_window_before_pointer_up_skips_its_click() {
+    use rui::core::event::MouseButton;
+    use rui::elements::element::{PointerEvent, PointerEventKind};
+
+    let mut app = headless_app();
+    let first = app.open_window(WindowOptions::new(), |_| div()).unwrap();
+    let clicks = Rc::new(Cell::new(0));
+    let button = Rc::clone(&clicks);
+    let second = app
+        .open_window(WindowOptions::new(), move |_| {
+            let button = Rc::clone(&button);
+            div()
+                .w(100.0)
+                .h(40.0)
+                .on_click(move || button.set(button.get() + 1))
+        })
+        .unwrap();
+    let position = Point::new(5.0, 5.0);
+    let pointer = |kind| PointerEvent {
+        kind,
+        position,
+        button: Some(MouseButton::Left),
+    };
+    app.click(second, position).unwrap();
+    assert_eq!(clicks.get(), 1);
+
+    app.pointer_event(second, pointer(PointerEventKind::Down))
+        .unwrap();
+    app.app_context_mut()
+        .defer(rui::core::TaskPriority::Input, move |cx| {
+            assert!(cx.close_window(second));
+        });
+    app.pointer_event(second, pointer(PointerEventKind::Up))
+        .unwrap();
+
+    assert_eq!(app.app_context().active_window(), Some(first));
+    assert_eq!(clicks.get(), 1);
+    assert!(app.frame().unwrap().is_empty());
+}
+
+#[test]
 fn two_windows_keep_their_own_viewport_and_tree() {
     let (app, _, left, right) = two_panels();
 
