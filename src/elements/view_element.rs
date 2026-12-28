@@ -74,13 +74,20 @@ impl ViewElement {
             if self.placement.is_none() {
                 self.placement = Some(app.place_view(self.view));
             }
-            let mut next = app.render_child_view(self.view);
-            if let Some(previous) = &mut self.content {
-                // Keeps the parts that did not change, with their layout and paint.
-                next.reconcile(previous);
+            if let Some(mut next) = app.render_child_view(self.view) {
+                if let Some(previous) = &mut self.content {
+                    // Keeps the parts that did not change, with their layout and paint.
+                    next.reconcile(previous);
+                }
+                self.content = Some(next);
+                changed = true;
+            } else if self.content.is_none() {
+                // A retained placement can keep its last element after release. A new one cannot.
+                panic!(
+                    "view {:?} is placed in a tree but was released, or never created with new_view",
+                    self.view
+                );
             }
-            self.content = Some(next);
-            changed = true;
         }
         if let Some(content) = &mut self.content {
             changed |= content.refresh_views(app, dirty);

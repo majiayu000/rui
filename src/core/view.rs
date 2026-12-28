@@ -73,10 +73,12 @@ impl ViewNotifier {
         }
     }
 
+    pub(crate) fn is_notified(&self) -> bool {
+        self.notified.get()
+    }
+
     pub(crate) fn take_notified(&self) -> bool {
-        let notified = self.notified.get();
-        self.notified.set(false);
-        notified
+        self.notified.replace(false)
     }
 }
 
@@ -370,7 +372,7 @@ impl<'a, T: 'static> ViewContext<'a, T> {
 
 /// A view rendered inside other views' trees, kept between renders.
 pub(crate) trait ChildView {
-    /// Apply queued listener updates and render.
+    /// Render after queued updates have run and the view is still live.
     fn render_any(&mut self, app: &mut AppContext) -> crate::elements::AnyElement;
     /// Apply queued listener updates without rendering.
     fn apply_updates(&mut self, app: &mut AppContext);
@@ -384,11 +386,11 @@ impl<T> AsMut<AppContext> for ViewContext<'_, T> {
 
 impl<V: View> ChildView for crate::core::app::RuntimeView<V> {
     fn render_any(&mut self, app: &mut AppContext) -> crate::elements::AnyElement {
-        crate::elements::AnyElement::new(self.render(app))
+        crate::elements::AnyElement::new(self.render_after_updates(app))
     }
 
     fn apply_updates(&mut self, app: &mut AppContext) {
-        crate::core::app::RuntimeView::apply_updates(self, app);
+        crate::core::app::RuntimeView::apply_updates(self, app, true);
     }
 }
 
@@ -424,7 +426,7 @@ mod tests {
         let mut app = AppContext::new();
         let result = Rc::new(Cell::new(None));
         let child = app.new_view(Child(Rc::clone(&result)));
-        let old_element = app.render_child_view(child.id());
+        let old_element = app.render_child_view(child.id()).expect("live child");
         assert!(app.release(child));
         app.run_until_parked();
         assert_eq!(result.get(), Some(Err(ViewReleased)));
