@@ -74,8 +74,10 @@ impl GlyphResolver {
     /// to no glyph, or when no font could be loaded. A character that shapes to
     /// several glyphs gets the first.
     pub fn resolve(&mut self, ch: char) -> Option<FontGlyph> {
-        self.forget_old_fonts();
-        if let Some(glyph) = self.resolved.get(&ch) {
+        // Shaping refreshes the snapshot on a miss. A hit must not retry a failed font load.
+        if self.generation == system_font_generation()
+            && let Some(glyph) = self.resolved.get(&ch)
+        {
             return *glyph;
         }
         let mut buffer = [0u8; 4];
@@ -92,6 +94,7 @@ impl GlyphResolver {
             .shape_single_line(request)
             .ok()
             .and_then(|plan| plan.glyphs().first().cloned())
+            .filter(|glyph| glyph.glyph_id != 0)
             .map(|glyph| FontGlyph {
                 font_index: glyph.font_index as u32,
                 glyph_id: glyph.glyph_id,
@@ -142,5 +145,39 @@ mod tests {
         assert_eq!(resolver.resolved.len(), 1, "answered from memory");
         let (ascent, descent) = resolver.ascent_descent(14.0).expect("metrics");
         assert!(ascent > 0.0 && descent < 0.0);
+    }
+
+    #[test]
+    fn a_cached_character_resolves_again_when_the_font_set_changes() {
+        let mut resolver = GlyphResolver::new(None, 400);
+        let Some(mut stale) = resolver.resolve('0') else {
+            return; // No font on this machine.
+        };
+        // Leave this resolver one generation behind without changing other tests' fonts.
+        stale.font_generation = stale.font_generation.wrapping_sub(1);
+        resolver.measurer.font_generation = stale.font_generation;
+        resolver.generation = stale.font_generation;
+        resolver.resolved.insert('0', Some(stale));
+
+        assert!(!stale.is_current());
+        assert!(resolver.resolve('0').expect("digit").is_current());
+    }
+
+    #[test]
+    fn a_cached_miss_does_not_retry_an_empty_font_set() {
+        let mut resolver = GlyphResolver::new(None, 400);
+        resolver.measurer = TextMeasureCache::retryable_without_font();
+        resolver.measurer.font_generation = resolver.generation;
+        resolver.resolved.insert('0', None);
+        let empty = resolver.measurer.fonts.clone();
+
+        assert_eq!(resolver.resolve('0'), None);
+        assert!(std::sync::Arc::ptr_eq(&empty, &resolver.measurer.fonts));
+    }
+
+    #[test]
+    fn a_missing_character_resolves_to_none() {
+        let mut resolver = GlyphResolver::new(None, 400);
+        assert_eq!(resolver.resolve('\u{10ffff}'), None);
     }
 }

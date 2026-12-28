@@ -63,7 +63,7 @@ pub fn register_font(bytes: impl Into<Cow<'static, [u8]>>) -> Result<Vec<String>
 pub fn register_font_file(path: impl AsRef<Path>) -> Result<Vec<String>, TextError> {
     let path = path.as_ref();
     let label = path.to_string_lossy();
-    let bytes = read_font_file(&label).map_err(|error| FontLoadError::new(&label, error))?;
+    let bytes = read_font_file(path).map_err(|error| FontLoadError::new(&label, error))?;
     register(Arc::new(bytes), &label)
 }
 
@@ -102,8 +102,7 @@ pub(crate) fn add_installed_family(family: &str) -> bool {
     added.looked_up.push(key.clone());
     let mut found = false;
     for entry in installed_faces().iter().filter(|entry| entry.key == key) {
-        let label = entry.path.to_string_lossy();
-        let Ok(bytes) = read_font_file(&label) else {
+        let Ok(bytes) = read_font_file(&entry.path) else {
             continue;
         };
         if let Some(face) = TextShapingFont::new(entry.family.clone(), entry.index, Arc::new(bytes))
@@ -133,7 +132,7 @@ fn installed_faces() -> &'static [InstalledFace] {
         }
         let mut faces = Vec::new();
         for path in files {
-            let Ok(bytes) = read_font_file(&path.to_string_lossy()) else {
+            let Ok(bytes) = read_font_file(&path) else {
                 continue;
             };
             let data = bytes.as_slice();
