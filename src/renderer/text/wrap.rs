@@ -148,7 +148,12 @@ impl WrapEntry {
             .flat_map(|wrapped| &wrapped.lines)
             .map(|line| line.content.len() + size_of::<TextLine>())
             .sum();
-        key.text.retained_bytes() + paragraphs + lines
+        // Even an empty paragraph keeps its slot and the initial prefix sum.
+        key.text.retained_bytes()
+            + self.paragraphs.capacity() * size_of::<BreakParagraph>()
+            + paragraphs
+            + self.results.capacity() * size_of::<WrapResult<PlainWrap>>()
+            + lines
     }
 }
 
@@ -549,8 +554,9 @@ impl BreakParagraph {
     }
 
     pub(super) fn retained_bytes(&self) -> usize {
-        self.clusters.len() * (size_of::<BreakCluster>() + size_of::<f32>())
-            + self.segments.len() * size_of::<Segment>()
+        self.clusters.capacity() * size_of::<BreakCluster>()
+            + self.prefix.capacity() * size_of::<f32>()
+            + self.segments.capacity() * size_of::<Segment>()
     }
 }
 
@@ -610,6 +616,21 @@ mod tests {
         let font = TextShapingFont::new("JetBrains Mono", 0, Arc::new(FontBytes::Static(bytes)))
             .expect("fixture face");
         TextMeasureCache::with_fonts(Arc::new(vec![font]), false, false)
+    }
+
+    #[test]
+    fn empty_paragraphs_count_toward_the_wrap_budget() {
+        let mut cache = fixture_cache();
+        // At min-content width no lines are kept, but even the empty paragraphs'
+        // slots alone exceed the budget, counting the final empty paragraph.
+        let text = "\n".repeat(MAX_RETAINED_METRIC_BYTES / size_of::<BreakParagraph>());
+        cache.wrapped_size(request(&text), 0.0, None).unwrap();
+        assert_eq!(cache.wraps.entries.len(), 0);
+
+        let short = request("0\n\n0");
+        let size = cache.wrapped_size(short, 0.0, None).unwrap();
+        assert_eq!(cache.wraps.entries.len(), 1);
+        assert_eq!(cache.wrap_shared(short, 0.0, None).unwrap().size, size);
     }
 
     #[test]

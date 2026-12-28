@@ -235,25 +235,27 @@ impl TextMeasureCache {
         let value = read(&result.wrapped);
         entry.results.truncate(KEPT_RESULTS - 1);
         entry.results.insert(0, result);
-        let bytes = content.len()
-            + entry
-                .paragraphs
-                .iter()
-                .map(|paragraph| {
-                    paragraph.layout.retained_bytes() + paragraph.spans.len() * size_of::<usize>()
-                })
-                .sum::<usize>()
-            + entry
-                .results
-                .iter()
-                .flat_map(|result| &result.wrapped.lines)
-                .map(|line| size_of::<RichLine>() + line.pieces.len() * size_of::<RichPiece>())
-                .sum::<usize>();
         let key = RichKey {
             content: content.to_string(),
             spans: spans.to_vec(),
             max_lines,
         };
+        let mut bytes = key.content.capacity()
+            + key.spans.capacity() * size_of::<RichSpan>()
+            + entry.paragraphs.capacity() * size_of::<RichParagraph>()
+            + entry.results.capacity() * size_of::<WrapResult<Arc<RichWrapped>>>();
+        for paragraph in &entry.paragraphs {
+            bytes += paragraph.layout.retained_bytes()
+                + paragraph.spans.capacity() * size_of::<usize>()
+                + paragraph.levels.as_ref().map_or(0, Vec::capacity);
+        }
+        for result in &entry.results {
+            let lines = &result.wrapped.lines;
+            bytes += size_of::<RichWrapped>() + lines.capacity() * size_of::<RichLine>();
+            for line in lines {
+                bytes += line.pieces.capacity() * size_of::<RichPiece>();
+            }
+        }
         self.rich_wraps.entries.insert(hash, key, entry, bytes);
         Ok(value)
     }
@@ -267,26 +269,33 @@ impl TextMeasureCache {
     ) -> Vec<RichParagraph> {
         let mut paragraphs = Vec::new();
         let mut offset = 0;
+        let mut index = 0;
+        let mut span_start = 0;
         for paragraph in content.split('\n') {
             let end = offset + paragraph.len();
             let mut clusters = Vec::new();
             let mut cluster_spans = Vec::new();
-            let mut span_start = 0;
-            for (index, span) in spans.iter().enumerate() {
+            while span_start < end {
+                let span = &spans[index];
                 let span_end = span_start + span.len;
                 let (from, to) = (span_start.max(offset), span_end.min(end));
+                if from < to {
+                    let parts =
+                        self.shape_counted(span.request(&content[from..to]), primaries[index]);
+                    for cluster in parts.clusters.iter() {
+                        let mut cluster = BreakCluster::from(cluster);
+                        cluster.byte_start += from - offset;
+                        cluster.byte_end += from - offset;
+                        clusters.push(cluster);
+                        cluster_spans.push(index);
+                    }
+                }
+                // Keep a span that crosses the newline for the next paragraph.
+                if span_end > end {
+                    break;
+                }
                 span_start = span_end;
-                if from >= to {
-                    continue;
-                }
-                let parts = self.shape_counted(span.request(&content[from..to]), primaries[index]);
-                for cluster in parts.clusters.iter() {
-                    let mut cluster = BreakCluster::from(cluster);
-                    cluster.byte_start += from - offset;
-                    cluster.byte_end += from - offset;
-                    clusters.push(cluster);
-                    cluster_spans.push(index);
-                }
+                index += 1;
             }
             let levels = line_levels(&content[offset..end], BaseDirection::Auto).map(|levels| {
                 clusters
@@ -619,6 +628,37 @@ mod tests {
             .measure_single_line(TextRequest::new(content, size, weight, None, 1.4))
             .expect("measure")
             .advance_width
+    }
+
+    #[test]
+    fn styles_cross_paragraphs_and_empty_lines() {
+        let mut cache = TextMeasureCache::new();
+        let content = "\nAé\n\nB字\n";
+        let mut spans: Vec<_> = ["", "\n", "A", "", "é\n\nB", "字", "\n", ""]
+            .iter()
+            .zip([30.0, 11.0, 14.0, 31.0, 17.0, 15.0, 20.0, 23.0])
+            .map(|(text, size)| style(text.len(), size, 400))
+            .collect();
+        spans[4].font_weight = 700;
+        let wrapped = cache
+            .wrap_rich(content, &spans, f32::INFINITY, None)
+            .expect("rich");
+        assert_eq!(texts(content, &wrapped), ["", "Aé", "", "B字", ""]);
+        let pieces = wrapped.lines.iter().flat_map(|line| &line.pieces);
+        assert_eq!(pieces.map(|p| p.span).collect::<Vec<_>>(), [2, 4, 4, 5]);
+        for (line, size) in [(0, 11.0), (2, 17.0), (4, 23.0)] {
+            assert!((wrapped.lines[line].height - size * 1.4).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn oversized_paragraphs_are_not_kept_even_when_truncated() {
+        let mut cache = TextMeasureCache::new();
+        let text = "\n".repeat(MAX_RETAINED_METRIC_BYTES / size_of::<RichParagraph>());
+        let spans = [style(text.len(), 14.0, 400)];
+        let result = cache.wrap_rich(&text, &spans, 100.0, Some(1)).unwrap();
+        assert_eq!(texts(&text, &result), [ELLIPSIS]);
+        assert_eq!(cache.rich_wraps.entries.len(), 0);
     }
 
     #[test]
