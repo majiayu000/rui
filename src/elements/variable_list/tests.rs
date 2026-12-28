@@ -532,3 +532,102 @@ fn a_closing_dialog_exposes_only_the_current_callback_for_ime_cancellation() {
         }
     }
 }
+
+#[test]
+fn extensions_keep_only_live_invalidations() {
+    let view = Size::new(240.0, 100.0);
+    for (range, new) in [(0..100, 0), (1..101, 100)] {
+        let h = VariableListHandle::new();
+        let list = |ids: std::ops::Range<u64>| {
+            variable_list(&h, ids.map(ElementId), |_| div().h(60.0))
+                .w(240.0)
+                .h(100.0)
+        };
+        h.scroll_to_item(ElementId(50));
+        let mut p = Presenter::with_root(view, list(1..100));
+        p.layout(view).unwrap();
+        for id in [0, 1, 100] {
+            h.invalidate(ElementId(id));
+        }
+        let mut next = list(range);
+        reconcile(&mut next, p.root_mut());
+        *p.root_mut() = next;
+        p.layout(view).unwrap();
+        assert_eq!(h.anchor(), Some((ElementId(50), 0.0)));
+        assert_eq!(
+            h.0.borrow().invalid,
+            HashSet::from([ElementId(1), ElementId(new)])
+        );
+    }
+}
+
+#[test]
+fn extensions_reject_duplicate_and_ephemeral_ids() {
+    let h = VariableListHandle::new();
+    let view = Size::new(240.0, 100.0);
+    let list = |ids: &[ElementId]| {
+        variable_list(&h, ids.iter().copied(), |_| div().h(60.0))
+            .w(240.0)
+            .h(100.0)
+    };
+    let (a, b) = (ElementId(1), ElementId(2));
+    Presenter::with_root(view, list(&[a, b]))
+        .layout(view)
+        .unwrap();
+    for id in [a, ElementId::new()] {
+        for ids in [[id, a, b], [a, id, b], [a, b, id]] {
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| list(&ids))).is_err());
+        }
+    }
+}
+
+#[test]
+fn estimates_follow_ordered_fractional_heights_after_offscreen_edits_and_resize() {
+    let view = Size::new(240.0, 300.0);
+    let h = VariableListHandle::new();
+    let list = |width| {
+        variable_list(&h, (1..=1000).map(ElementId), |id| {
+            div().h(if id.0.is_multiple_of(2) { 80.3 } else { 20.1 })
+        })
+        .w(width)
+        .h(300.0)
+    };
+    let mut p = Presenter::with_root(view, list(240.0));
+    p.layout_surfaces_mut().0.disable_rounding();
+    let check = |p: &mut Presenter<VariableList>| {
+        p.layout(view).unwrap();
+        let (first, within) = h.anchor().unwrap();
+        let s = h.0.borrow();
+        let mut sum = 0.0;
+        for id in &s.ids {
+            if *id == first {
+                assert_eq!(h.offset(), sum + within);
+            }
+            sum += s.heights.get(id).copied().unwrap_or(ESTIMATE);
+        }
+        assert_eq!(h.estimated_total_height(), sum);
+    };
+    check(&mut p);
+    assert_ne!(h.0.borrow().heights[&ElementId(1)].fract(), 0.0);
+    h.scroll_to_item(ElementId(700));
+    check(&mut p);
+    assert!(
+        p.with_event_context(|root, cx| root.handle_scroll_event(cx, &wheel(0.125)))
+            .0
+    );
+    check(&mut p);
+    let before = h.offset();
+    h.invalidate(ElementId(1));
+    check(&mut p);
+    assert!(h.offset() > before);
+    check(&mut p);
+    let mut next = list(160.0);
+    reconcile(&mut next, p.root_mut());
+    *p.root_mut() = next;
+    check(&mut p);
+    assert_eq!(h.anchor(), Some((ElementId(700), 0.125)));
+    assert!(!h.0.borrow().heights.contains_key(&ElementId(2)));
+    p.layout_surfaces_mut().0.enable_rounding();
+    check(&mut p);
+    assert_eq!(h.0.borrow().heights[&ElementId(700)].fract(), 0.0);
+}
