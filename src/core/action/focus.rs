@@ -81,7 +81,10 @@ pub(crate) fn can_refocus<E: Element>(root: &E, id: ElementId, scope: Option<Ele
     if !root.contains_id(id) {
         return false;
     }
-    let nodes = match root.accessibility_nodes(&AccessibilityContext::new(None)) {
+    // Validate the target and its ancestors even if a sibling cannot publish.
+    let mut cx = AccessibilityContext::new(None);
+    cx.request_target = Some(id);
+    let nodes = match root.accessibility_nodes(&cx) {
         Ok(nodes) => nodes,
         Err(err) => {
             log::error!("cannot restore focus: the tree's accessibility nodes failed: {err}");
@@ -102,7 +105,9 @@ pub(crate) fn can_refocus<E: Element>(root: &E, id: ElementId, scope: Option<Ele
 
 /// Whether `id` is `scope` or inside it.
 pub(crate) fn scope_contains<E: Element>(root: &E, scope: ElementId, id: ElementId) -> bool {
-    let Ok(nodes) = root.accessibility_nodes(&AccessibilityContext::new(None)) else {
+    let mut cx = AccessibilityContext::new(None);
+    cx.request_target = Some(id);
+    let Ok(nodes) = root.accessibility_nodes(&cx) else {
         return false;
     };
     match find_node(&nodes, scope) {
