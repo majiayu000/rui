@@ -487,6 +487,10 @@ impl Input {
 
     fn sync_state_from_editor(&mut self) {
         self.state.value = self.editor.text().to_string();
+        self.sync_selection_and_mark();
+    }
+
+    fn sync_selection_and_mark(&mut self) {
         self.state.cursor_position = self.editor.selection().head();
 
         let range = self.editor.selection().normalized_range();
