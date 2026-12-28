@@ -188,6 +188,9 @@ pub struct Scene {
 
     overlays: overlay::OverlayLayers,
 
+    /// A list received a scroll request after layout and still needs new rows.
+    pub(crate) pending_scroll_layout: bool,
+
     /// The texts painted into a scene a selection scope collects them with,
     /// in paint order. `None` in every other scene.
     pub(crate) selection: Option<Vec<crate::elements::selection::SelectableLeaf>>,
@@ -218,6 +221,7 @@ impl Scene {
             hit_regions_scanned: Cell::new(0),
             hit_index: RefCell::default(),
             overlays: overlay::OverlayLayers::default(),
+            pending_scroll_layout: false,
             selection: None,
         }
     }
@@ -250,6 +254,7 @@ impl Scene {
         self.hit_regions_scanned.set(0);
         self.hit_index.get_mut().clear();
         self.overlays.clear();
+        self.pending_scroll_layout = false;
     }
 
     /// Insert a primitive into the scene

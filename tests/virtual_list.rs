@@ -520,3 +520,118 @@ fn scroll_to_item_moves_as_little_as_it_needs() {
     assert_eq!(handle.offset(), 1_000.0 * ROW - 200.0);
     assert!(has_row(&session, 999));
 }
+
+#[test]
+fn moving_an_implicit_editor_clears_positional_focus() {
+    check_implicit_editor(false, None);
+    check_implicit_editor(true, None);
+}
+
+#[test]
+fn moving_an_implicit_editor_under_a_stable_key_preserves_composition() {
+    check_implicit_editor(true, Some(Anchor::List));
+    check_implicit_editor(true, Some(Anchor::Row));
+}
+
+#[derive(Clone, Copy)]
+enum Anchor {
+    List,
+    Row,
+}
+
+fn check_implicit_editor(composing: bool, anchor: Option<Anchor>) {
+    use rui::core::WindowOptions;
+    use rui::core::text_editing::TextInputEvent::{
+        BeginComposition, CommitComposition, InsertText,
+    };
+    use rui::elements::{AnyElement, input};
+    use rui::testing::headless_app;
+    use std::cell::RefCell;
+
+    let mut app = headless_app();
+    let outer = VirtualListHandle::new();
+    let inner = [VirtualListHandle::new(), VirtualListHandle::new()];
+    let order = Rc::new(Cell::new([0usize, 1]));
+    let keys = order.clone();
+    let values = Rc::new(RefCell::new([String::new(), String::new()]));
+    let rows = values.clone();
+    let window = app
+        .open_window(WindowOptions::new().size(240.0, 160.0), move |_| {
+            let order = keys.get();
+            let inner = inner.clone();
+            let rows = rows.clone();
+            virtual_list(&outer, 2, 80.0, move |i| {
+                let item = order[i];
+                let rows = rows.clone();
+                let list = virtual_list(&inner[item], 1, 40.0, move |_| -> AnyElement {
+                    let changed = rows.clone();
+                    let field = input()
+                        .accessibility_label(["A", "B"][item])
+                        .value(rows.borrow()[item].clone())
+                        .on_change(move |s| changed.borrow_mut()[item] = s.to_owned());
+                    if matches!(anchor, Some(Anchor::Row)) {
+                        div()
+                            .id(["row-A", "row-B"][item])
+                            .w_full()
+                            .child(field)
+                            .into()
+                    } else {
+                        field.into()
+                    }
+                })
+                .w(240.0)
+                .h(80.0);
+                if matches!(anchor, Some(Anchor::List)) {
+                    list.id(["inner-A", "inner-B"][item])
+                } else {
+                    list
+                }
+            })
+            .w(240.0)
+            .h(160.0)
+        })
+        .unwrap();
+    app.click(window, Point::new(80.0, 100.0)).unwrap();
+    let owner = app.focused_element(window).unwrap().unwrap();
+    assert!(owner.is_derived());
+    let (first, late) = if composing {
+        (
+            BeginComposition("pin".into()),
+            CommitComposition("拼".into()),
+        )
+    } else {
+        (InsertText("pin".into()), InsertText("晚".into()))
+    };
+    assert!(app.dispatch_text_input_event(window, &first).unwrap());
+    assert_eq!(values.borrow()[1], "pin");
+
+    // A rebuild at the same position keeps the editor even without a key.
+    app.app_context_mut().request_rebuild();
+    app.frame().unwrap();
+    assert_eq!(app.focused_element(window).unwrap(), Some(owner));
+    order.set([1, 0]);
+    app.app_context_mut().request_rebuild();
+    app.frame().unwrap();
+
+    let keyed = anchor.is_some();
+    let tree = app.accessibility_tree(window).unwrap();
+    let fields = tree.roots();
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].a11y_label(), Some("B"));
+    assert_eq!(fields[1].a11y_label(), Some("A"));
+    assert_ne!(fields[0].a11y_id(), fields[1].a11y_id());
+    assert_eq!(fields[0].a11y_focused(), keyed);
+    assert_eq!(fields[0].a11y_text_composition().is_some(), keyed);
+    assert!(!fields[1].a11y_focused());
+    assert!(fields[1].a11y_text_composition().is_none());
+    assert_eq!(app.focused_element(window).unwrap(), keyed.then_some(owner));
+    assert_eq!(app.dispatch_text_input_event(window, &late).unwrap(), keyed);
+    assert_eq!(values.borrow()[0], "");
+    assert_eq!(values.borrow()[1], if keyed { "拼" } else { "pin" });
+
+    app.click(window, Point::new(80.0, 20.0)).unwrap();
+    let insert = InsertText("x".into());
+    assert!(app.dispatch_text_input_event(window, &insert).unwrap());
+    assert_eq!(values.borrow()[0], "");
+    assert_eq!(values.borrow()[1], if keyed { "拼x" } else { "pinx" });
+}

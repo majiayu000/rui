@@ -1,6 +1,8 @@
 mod layout;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod row_batch;
 
 use crate::core::ElementId;
 use crate::core::app::AppContext;
@@ -269,11 +271,7 @@ impl FramePipeline {
     }
 }
 
-/// One named step of a frame, in the order [`FramePipeline::run_frame`] runs it.
-///
-/// The native and headless runners are both driven by [`FrameStage::ORDER`], so
-/// reordering that array reorders both paths. Neither runner writes its own
-/// stage sequence.
+/// Steps of [`FramePipeline::run_frame`] for native and headless runners.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameStage {
     /// Fold pending runtime-view notifications into the redraw request.
@@ -282,11 +280,8 @@ pub enum FrameStage {
     Rebuild,
     /// Compute layout for the rebuilt tree.
     Layout,
-    /// Dispatch backend-neutral events into the laid-out tree.
-    ///
-    /// This runs *after* [`FrameStage::Layout`], so handlers see the bounds of
-    /// the frame being drawn. If an event changes intrinsic size, run layout
-    /// once more before [`FrameStage::Paint`], without dispatching events again.
+    /// Dispatch once against the current bounds. Resolve requested layout
+    /// changes before [`FrameStage::Paint`], rebuilding stale rows first.
     DispatchEvents,
     /// Paint the tree into the presenter's scene.
     Paint,
@@ -341,8 +336,7 @@ pub enum FramePresentation {
 /// draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdlePolicy {
-    /// Run every remaining stage regardless. Headless drives frames explicitly,
-    /// so a requested frame is always produced.
+    /// Always produce the requested frame, including when driving a headless window.
     AlwaysDraw,
     /// Stop after `Prepare` and report no frame. The native runner waits for the
     /// next platform event instead of redrawing.
@@ -420,14 +414,8 @@ impl FramePipeline {
         Ok(bounds)
     }
 
-    /// Runs one frame through [`FrameStage::ORDER`].
-    ///
-    /// `dispatch_events` and `present_frame` are the two stages a runner has to
-    /// supply, because only it knows which events arrived and which backend (if
-    /// any) receives the scene. Every other stage is shared.
-    ///
-    /// Returns `Ok(None)` only under [`IdlePolicy::SkipWhenIdle`] when there was
-    /// nothing to draw.
+    /// Runs [`FrameStage::ORDER`] with the runner's event and presentation hooks.
+    /// Returns `Ok(None)` only when idle under [`IdlePolicy::SkipWhenIdle`].
     pub fn run_frame<E, F, D, P>(
         context: &mut AppContext,
         presenter: &mut Presenter<E>,
@@ -477,11 +465,23 @@ impl FramePipeline {
                 FrameStage::DispatchEvents => {
                     let started_at = Instant::now();
                     presenter.apply_focus_request(context);
-                    if let Some(dispatch) = dispatch_events.take() {
-                        dispatch(presenter, context)?;
-                    }
+                    // Distinguish new invalidations from work queued by the first build.
+                    let pending = std::mem::take(&mut context.frame.needs_rebuild);
+                    let result = dispatch_events
+                        .take()
+                        .map_or(Ok(()), |f| f(presenter, context));
+                    let invalidated = context.frame.needs_rebuild;
+                    context.frame.needs_rebuild |= pending;
+                    result?;
                     durations.dispatch_ns = started_at.elapsed().as_nanos();
                     if presenter.layout_requested() {
+                        // The old row count and callbacks may no longer be valid.
+                        if invalidated {
+                            let started_at = Instant::now();
+                            context.flush_effects();
+                            presenter.rebuild_if_needed(context, build_root);
+                            durations.rebuild_ns += started_at.elapsed().as_nanos();
+                        }
                         let started_at = Instant::now();
                         presenter.layout(viewport_size)?;
                         durations.layout_ns += started_at.elapsed().as_nanos();
@@ -490,10 +490,7 @@ impl FramePipeline {
                 FrameStage::Paint => {
                     let started_at = Instant::now();
                     presenter.paint();
-                    // Which modals are open is known only once they paint, so
-                    // when that moves focus, paint again for this frame to
-                    // show the new ring. The scene then no longer follows the
-                    // presented one, so the renderer redraws it whole.
+                    // A modal can move focus during paint. Show the new ring now.
                     if presenter.sync_modal_focus(context.frame.focused) {
                         presenter.paint();
                     }
@@ -510,6 +507,9 @@ impl FramePipeline {
                 }
                 FrameStage::Finish => {
                     Self::finish_frame(context);
+                    if presenter.scene().pending_scroll_layout {
+                        context.preserve_frame_work();
+                    }
                     match presentation.take() {
                         Some(FramePresentation::Presented(diagnostics)) => {
                             presenter.complete_presented_frame(diagnostics);

@@ -391,6 +391,9 @@ impl TextArea {
             // the input method can cancel its provisional text.
             if self.editor.composition().is_some() {
                 self.id.adopt(previous.id.get());
+                // A moved row checks the old snapshot to see if the mark transferred.
+                previous.state.composition_range = None;
+                previous.state.marked_text = None;
             }
             self.sync_state_from_editor();
             // Drag anchors and visual caret positions refer to this editor's text.

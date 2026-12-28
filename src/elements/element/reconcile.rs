@@ -3,12 +3,15 @@
 use super::AnyElement;
 use crate::core::ElementId;
 use crate::core::entity::EntityId;
+use crate::elements::{VariableList, VirtualList};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ReconcileKey {
     Id(ElementId),
     View(EntityId),
+    // The previous and next lists both hold the allocation throughout pairing.
+    List(*const ()),
 }
 
 /// Reconcile freshly built `children` with the `previous` ones, as
@@ -34,17 +37,17 @@ pub(crate) fn reconcile_children(children: &mut [AnyElement], previous: &mut [An
         .filter(|child| child.paint_record.keyed)
         .count();
     let mut keyed = HashMap::with_capacity(key_count);
-    // Walk backwards so repeated views are consumed in their original order.
+    // Repeated views or shared list handles pair in their original order.
     // Only duplicates need links. An explicit element id still keeps its last match.
-    let mut next_view = Vec::new();
+    let mut next_match = Vec::new();
     for at in (index..previous.len()).rev() {
         match previous[at].reconcile_key() {
-            Some(key @ ReconcileKey::View(_)) => {
+            Some(key @ (ReconcileKey::View(_) | ReconcileKey::List(_))) => {
                 if let Some(next) = keyed.insert(key, at) {
-                    if next_view.is_empty() {
-                        next_view.resize(at - index + 1, None);
+                    if next_match.is_empty() {
+                        next_match.resize(at - index + 1, None);
                     }
-                    next_view[at - index] = Some(next);
+                    next_match[at - index] = Some(next);
                 }
             }
             Some(key) => {
@@ -56,7 +59,7 @@ pub(crate) fn reconcile_children(children: &mut [AnyElement], previous: &mut [An
     for (at, child) in children.iter_mut().enumerate().skip(index) {
         let old = match child.reconcile_key() {
             Some(key) => keyed.remove(&key).inspect(|&old| {
-                if let Some(&Some(next)) = next_view.get(old - index) {
+                if let Some(&Some(next)) = next_match.get(old - index) {
                     keyed.insert(key, next);
                 }
             }),
@@ -65,6 +68,9 @@ pub(crate) fn reconcile_children(children: &mut [AnyElement], previous: &mut [An
                 .is_some_and(|old| old.reconcile_key().is_none())
                 .then_some(at),
         };
+        if old != Some(at) && (old.is_some() || child.list_handle().is_some()) {
+            VariableList::prepare_move(child, false);
+        }
         match old {
             Some(old) => {
                 let kept = child.reconcile(&mut previous[old]);
@@ -77,15 +83,40 @@ pub(crate) fn reconcile_children(children: &mut [AnyElement], previous: &mut [An
 }
 
 impl AnyElement {
-    /// What pairs this element with the one it replaces when its siblings
-    /// move: its explicit id, or the view it shows.
+    pub(in crate::elements) fn list_handle(&self) -> Option<*const ()> {
+        self.downcast_ref::<VirtualList>()
+            .map(VirtualList::handle_key)
+            .or_else(|| {
+                self.downcast_ref::<VariableList>()
+                    .map(VariableList::handle_key)
+            })
+    }
+
+    pub(in crate::elements) fn has_key_on_path(&self, owner: ElementId) -> bool {
+        if self
+            .id()
+            .is_some_and(|id| !id.is_derived() && !id.is_ephemeral())
+        {
+            return self.contains_id(owner);
+        }
+        self.children()
+            .iter()
+            .any(|child| child.has_key_on_path(owner))
+    }
+
+    /// Explicit IDs take precedence over a list handle or the view being shown.
     fn reconcile_key(&self) -> Option<ReconcileKey> {
         if !self.paint_record.keyed {
             return None;
         }
-        match self.inner.id() {
-            Some(id) if !id.is_ephemeral() => Some(ReconcileKey::Id(id)),
-            _ => crate::elements::view_element::view_of(&*self.inner).map(ReconcileKey::View),
+        let id = self.inner.id().filter(|id| !id.is_ephemeral());
+        if id.is_none_or(ElementId::is_derived)
+            && let Some(key) = self.list_handle()
+        {
+            return Some(ReconcileKey::List(key));
         }
+        id.map(ReconcileKey::Id).or_else(|| {
+            crate::elements::view_element::view_of(&*self.inner).map(ReconcileKey::View)
+        })
     }
 }

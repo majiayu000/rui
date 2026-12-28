@@ -6,12 +6,12 @@ use crate::core::event::MouseButton;
 use crate::core::geometry::{Bounds, Edges, Point, Size};
 use crate::core::style::{
     AlignItems, Background, Corners, Dimension as StyleDimension, Display, FlexDirection,
-    JustifyContent, Overflow, Position, Shadow, Style,
+    JustifyContent, Position, Shadow, Style,
 };
 use crate::core::text_editing::{TextInputCommand, TextInputEvent};
 use crate::elements::element::{
     AnyElement, Capabilities, Element, EventContext, LayoutContext, PaintContext, PointerEvent,
-    PointerEventKind, StableId, dispatch_action_to_children, style_to_taffy,
+    PointerEventKind, StableId, dispatch_action_to_children,
 };
 use crate::elements::text::{FontWeight, TextStyleRefinement};
 use crate::renderer::text::TextMeasureCache;
@@ -388,19 +388,6 @@ impl Div {
         self
     }
 
-    // Overflow
-    pub fn overflow_hidden(mut self) -> Self {
-        self.style.overflow_x = Overflow::Hidden;
-        self.style.overflow_y = Overflow::Hidden;
-        self
-    }
-
-    pub fn overflow_scroll(mut self) -> Self {
-        self.style.overflow_x = Overflow::Scroll;
-        self.style.overflow_y = Overflow::Scroll;
-        self
-    }
-
     // Position
     pub fn absolute(mut self) -> Self {
         self.style.position = Position::Absolute;
@@ -539,6 +526,7 @@ impl Element for Div {
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
+        let taffy_style = self.layout_style();
         // A retained parent keeps its storage, but every child gets its current node.
         let child_nodes = &mut self.child_nodes;
         child_nodes.clear();
@@ -546,7 +534,6 @@ impl Element for Div {
             child_nodes.extend(self.children.iter_mut().map(|child| child.layout(cx)));
         });
 
-        let taffy_style = style_to_taffy(&self.style);
         let node = cx
             .new_with_children(taffy_style, child_nodes)
             .expect("Failed to create layout node");
@@ -580,6 +567,7 @@ impl Element for Div {
         // A release that ends a drag drops instead of clicking.
         let dragging = cx.is_dragging();
         let mut handled = false;
+        let clip = self.hides_overflow();
 
         for (child, node) in self
             .children
@@ -591,8 +579,7 @@ impl Element for Div {
             if !is_press && child.pointer_inert() {
                 continue;
             }
-            let child_bounds = cx.child_bounds(node).unwrap_or(cx.bounds());
-            let mut child_cx = cx.with_bounds(child_bounds);
+            let mut child_cx = Self::child_event_context(cx, node, clip);
             let child_handled = child.handle_pointer_event(&mut child_cx, event);
             if !is_move && child_handled {
                 handled = true;
@@ -666,7 +653,7 @@ impl Element for Div {
         cx: &mut EventContext,
         event: &crate::core::event::ScrollEvent,
     ) -> bool {
-        let mut handled = false;
+        let clip = self.hides_overflow();
 
         for (child, node) in self
             .children
@@ -674,16 +661,14 @@ impl Element for Div {
             .zip(self.child_nodes.iter().copied())
             .rev()
         {
-            let child_bounds = cx.child_bounds(node).unwrap_or(cx.bounds());
-            let mut child_cx = cx.with_bounds(child_bounds);
+            let mut child_cx = Self::child_event_context(cx, node, clip);
 
             if child.handle_scroll_event(&mut child_cx, event) {
-                handled = true;
-                break;
+                return true;
             }
         }
 
-        handled
+        false
     }
 
     fn handle_key_event(
@@ -794,6 +779,7 @@ pub fn div() -> Div {
 
 mod actions;
 mod drag;
+mod overflow;
 mod paint;
 #[cfg(test)]
 mod tests;
