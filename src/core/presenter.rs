@@ -16,6 +16,7 @@ use crate::elements::element::{
 use crate::renderer::RendererDiagnostics;
 use crate::renderer::Scene;
 use crate::renderer::text::{FastMap, TextMeasureCache};
+use std::cell::Cell;
 use std::rc::Rc;
 use taffy::prelude::TaffyTree;
 
@@ -39,6 +40,13 @@ pub struct PointerDispatch {
     pub stopped: bool,
     /// An element asked for a redraw while handling the event.
     pub redraw_requested: bool,
+}
+
+#[derive(Clone, Copy)]
+struct PointerCapture {
+    target: ElementId,
+    // An ancestor can stop a press without the hit element ever seeing it.
+    claimed: bool,
 }
 
 /// Per-window presentation state.
@@ -72,7 +80,7 @@ pub struct Presenter<E = ()> {
     /// so new regions and updated status messages are announced once per change.
     live_regions: FastMap<ElementId, String>,
     last_pointer_hit_target: Option<ElementId>,
-    pointer_capture_target: Option<ElementId>,
+    pointer_capture_target: Option<PointerCapture>,
     /// The cursor the elements under the pointer asked for at its last move.
     cursor: Cursor,
     renderer_diagnostics: Option<RendererDiagnostics>,
@@ -292,7 +300,7 @@ impl<E> Presenter<E> {
     }
 
     pub fn pointer_dispatch_target(&self, hit_target: Option<ElementId>) -> Option<ElementId> {
-        self.pointer_capture_target.or(hit_target)
+        self.pointer_capture_target.map(|c| c.target).or(hit_target)
     }
 
     pub fn previous_pointer_target(&self, kind: PointerEventKind) -> Option<ElementId> {
@@ -312,7 +320,10 @@ impl<E> Presenter<E> {
     ) {
         match kind {
             PointerEventKind::Down if stopped => {
-                self.pointer_capture_target = dispatch_target;
+                self.pointer_capture_target = dispatch_target.map(|target| PointerCapture {
+                    target,
+                    claimed: false,
+                });
             }
             PointerEventKind::Up => {
                 self.pointer_capture_target = None;
@@ -446,7 +457,7 @@ where
         }
         if self
             .pointer_capture_target
-            .is_some_and(|id| !self.root.contains_id(id))
+            .is_some_and(|capture| !self.root.contains_id(capture.target))
         {
             self.pointer_capture_target = None;
         }
@@ -515,6 +526,12 @@ where
         let window = self.window_bounds();
         let mut event_cx =
             EventContext::new(self.root_bounds, &self.taffy, &mut self.focused_element);
+        let capture = Cell::new(
+            self.pointer_capture_target
+                .filter(|c| c.claimed)
+                .map(|c| c.target),
+        );
+        event_cx.pointer_capture = Some(&capture);
         event_cx.set_drag(Rc::clone(&self.drag));
         event_cx.set_overlays(self.scene.overlay_stack());
         event_cx.set_window(window);
@@ -622,14 +639,25 @@ where
         };
         let dismissed = self.dismiss_light_overlays(event, &overlays, dispatch_target);
 
-        let ((stopped, cursor), redraw_requested) = self.with_event_context(|root, event_cx| {
-            event_cx.set_hit_target(dispatch_target);
-            event_cx.set_previous_hit_target(previous_target);
-            event_cx.set_overlays(overlays);
-            event_cx.set_modifiers(modifiers);
-            let stopped = root.dispatch_pointer_event(event_cx, event).is_stopped();
-            (stopped, event_cx.cursor())
-        });
+        let ((stopped, cursor, claimed), redraw_requested) =
+            self.with_event_context(|root, event_cx| {
+                event_cx.set_hit_target(dispatch_target);
+                event_cx.set_previous_hit_target(previous_target);
+                event_cx.set_overlays(overlays);
+                event_cx.set_modifiers(modifiers);
+                // A new press must be claimed by its own recipient.
+                if event.kind == PointerEventKind::Down
+                    && let Some(capture) = event_cx.pointer_capture
+                {
+                    capture.set(None);
+                }
+                let stopped = root.dispatch_pointer_event(event_cx, event).is_stopped();
+                (
+                    stopped,
+                    event_cx.cursor(),
+                    event_cx.pointer_capture.and_then(Cell::get),
+                )
+            });
         let preview_ended = self.drag_end_on_release(event);
         if self.is_dragging() {
             self.cursor = Cursor::Grabbing;
@@ -640,6 +668,12 @@ where
         }
 
         self.update_pointer_tracking(event.kind, stopped, dispatch_target, hit_target);
+        if event.kind == PointerEventKind::Down
+            && stopped
+            && let Some(capture) = &mut self.pointer_capture_target
+        {
+            capture.claimed = claimed == Some(capture.target);
+        }
 
         PointerDispatch {
             stopped,
