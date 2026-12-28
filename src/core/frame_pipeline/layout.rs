@@ -105,11 +105,13 @@ impl FramePipeline {
                 list.measure(taffy);
             }
             let resize = pass < viewports && lists.iter().any(|list| list.needs_layout());
-            confirm_focus = !resize && lists.iter().any(|list| list.confirm_focus);
-            let changed = resize || confirm_focus;
+            let changed = resize || lists.iter().any(|list| list.confirm_focus);
+            let mut new_request = false;
             for list in lists {
-                list.finish(changed);
+                new_request |= list.finish(changed);
             }
+            // A row callback can reveal another sibling on the next pass.
+            confirm_focus = !resize && (!new_request || pass >= viewports);
             pass += 1;
             if !changed {
                 return Self::root_bounds(taffy, root_node);
