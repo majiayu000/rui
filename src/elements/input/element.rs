@@ -20,6 +20,9 @@ impl Element for Input {
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
+        if self.state.disabled && cx.focused == Some(self.id.get()) {
+            cx.focused = None;
+        }
         let height = self.height();
         self.update_text_layout(cx.text_measurer(), height);
         let mut style = style_to_taffy(&self.style);

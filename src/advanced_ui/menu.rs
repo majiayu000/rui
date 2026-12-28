@@ -77,6 +77,8 @@ pub struct Menu {
     label: String,
     items: Vec<MenuItem>,
     item_ids: Vec<ElementId>,
+    /// Kept only until layout can check where focus was before a rebuild.
+    previous_item_ids: Vec<ElementId>,
     selected: Option<String>,
     size: ControlSize,
     theme: Theme,
@@ -107,6 +109,7 @@ impl Menu {
             label,
             items,
             item_ids,
+            previous_item_ids: Vec::new(),
             selected: None,
             size: ControlSize::default(),
             theme,
@@ -120,7 +123,25 @@ impl Menu {
     pub fn id(mut self, id: impl Into<ElementId>) -> Self {
         let id = id.into();
         self.id = StableId::explicit(id);
+        // A popup may publish its items before its first layout.
+        self.assign_item_ids();
         self
+    }
+
+    fn assign_item_ids(&mut self) {
+        // A replacement at the same index must not inherit a focused command.
+        // Include position because a menu can contain repeated values.
+        for (index, id) in self.item_ids.iter_mut().enumerate() {
+            let item = &self.items[index];
+            // Hash byte slices so the lengths distinguish trailing NULs from padding.
+            let key = ElementId::key(&(
+                index,
+                item.value().as_bytes(),
+                item.label().as_bytes(),
+                item.is_disabled(),
+            ));
+            *id = ElementId::derived(self.id.get(), key.0, TypeId::of::<MenuItem>());
+        }
     }
 
     pub fn selected(mut self, value: impl Into<String>) -> Self {
@@ -246,18 +267,90 @@ impl Menu {
         self.indexed_state.update_hover(index, cx, self.state);
     }
 
-    pub(super) fn replaced_item_ids(&self, items: &[MenuItem]) -> Vec<ElementId> {
-        self.items
-            .iter()
-            .enumerate()
-            .filter(|(index, item)| items.get(*index) != Some(*item))
-            .map(|(index, _)| self.item_ids[index])
-            .collect()
+    pub(super) fn reconcile_transient_state(&mut self, previous: &mut Self) {
+        let same = self.id.is_explicit() == previous.id.is_explicit()
+            && (!self.id.is_explicit() || self.id == previous.id);
+        if same && self.state.can_activate() {
+            self.previous_item_ids = std::mem::take(&mut previous.item_ids);
+        }
     }
 
-    pub(super) fn focused_item_index(&self, cx: &EventContext) -> Option<usize> {
-        let focused = cx.focused_id()?;
-        self.item_ids.iter().position(|id| *id == focused)
+    pub(super) fn layout_for_owner(&mut self, owner: ElementId, cx: &mut LayoutContext) -> NodeId {
+        if !self.id.is_explicit() {
+            self.assign_item_ids();
+        }
+        if self.state.disabled() && cx.focused.is_some_and(|id| self.contains_id(id)) {
+            cx.focused = None;
+        }
+        let previous = std::mem::take(&mut self.previous_item_ids);
+        if let Some(focused) = cx.focused
+            && previous.contains(&focused)
+            && !self.contains_id(focused)
+        {
+            // A different command must not inherit the removed row's focus.
+            self.indexed_state.clear();
+            cx.focused = Some(owner);
+        }
+        let mut style = style_to_taffy(&self.style);
+        style.size.width = Dimension::Length(self.preferred_width(cx));
+        style.size.height =
+            Dimension::Length(self.item_height() * self.items.len() as f32 + MENU_PADDING * 2.0);
+
+        cx.new_leaf(style)
+            .unwrap_or_else(|err| panic!("failed to create advanced menu layout node: {err}"))
+    }
+
+    /// For keyboard focus on the control, use its highlight. A screen reader
+    /// can instead put focus on a particular row, even without a highlight.
+    pub(super) fn keyboard_index(&self, owner: ElementId, cx: &EventContext) -> Option<usize> {
+        if !cx.is_focused(Some(owner))
+            && let Some(focused) = cx.focused_id()
+            && let Some(index) = self.item_ids.iter().position(|id| *id == focused)
+        {
+            return Some(index);
+        }
+        self.hovered_index()
+    }
+
+    pub(super) fn highlight_from_keyboard(
+        &mut self,
+        owner: ElementId,
+        index: Option<usize>,
+        cx: &mut EventContext,
+    ) -> bool {
+        self.highlight(index, cx);
+        if let Some(index) = index
+            && !cx.is_focused(Some(owner))
+        {
+            cx.request_focus(Some(self.item_ids[index]));
+        }
+        index.is_some()
+    }
+
+    fn handle_focused_key(&mut self, cx: &mut EventContext, key: KeyCode) -> bool {
+        let owner = self.id.get();
+        let next = match key {
+            KeyCode::ArrowDown => {
+                self.next_enabled_index(self.keyboard_index(owner, cx), MenuDirection::Forward)
+            }
+            KeyCode::ArrowUp => {
+                self.next_enabled_index(self.keyboard_index(owner, cx), MenuDirection::Backward)
+            }
+            KeyCode::Home => self.next_enabled_index(None, MenuDirection::Forward),
+            KeyCode::End => self.next_enabled_index(None, MenuDirection::Backward),
+            KeyCode::Enter | KeyCode::Space => {
+                return self
+                    .keyboard_index(owner, cx)
+                    .is_some_and(|index| self.activate_index(index, cx));
+            }
+            KeyCode::Escape if self.hovered_index().is_some() && cx.is_escape_target(owner) => {
+                self.indexed_state.clear();
+                cx.request_redraw();
+                return true;
+            }
+            _ => return false,
+        };
+        self.highlight_from_keyboard(owner, next, cx)
     }
 
     pub(crate) fn next_enabled_index(
@@ -305,7 +398,6 @@ impl crate::advanced_ui::transient::PressState for Menu {
     }
 
     fn same_item(&self, previous: &Self, index: usize) -> bool {
-        // Row ids are derived from the position, not from the command.
         self.items
             .get(index)
             .is_some_and(|item| !item.disabled && Some(item) == previous.items.get(index))
@@ -326,18 +418,7 @@ impl Element for Menu {
     }
 
     fn layout(&mut self, cx: &mut LayoutContext) -> NodeId {
-        // Item ids follow the menu's stable id, which layout has given it.
-        let parent = self.id.get();
-        for (index, id) in self.item_ids.iter_mut().enumerate() {
-            *id = ElementId::derived(parent, index as u64, TypeId::of::<MenuItem>());
-        }
-        let mut style = style_to_taffy(&self.style);
-        style.size.width = Dimension::Length(self.preferred_width(cx));
-        style.size.height =
-            Dimension::Length(self.item_height() * self.items.len() as f32 + MENU_PADDING * 2.0);
-
-        cx.new_leaf(style)
-            .unwrap_or_else(|err| panic!("failed to create advanced menu layout node: {err}"))
+        self.layout_for_owner(self.id.get(), cx)
     }
 
     fn paint(&mut self, cx: &mut PaintContext) {
@@ -370,23 +451,31 @@ impl Element for Menu {
             let hovered = self.indexed_state.hovered_index() == Some(index);
             let selected = self.selected.as_deref() == Some(self.items[index].value());
             let disabled = self.state.disabled() || self.items[index].disabled;
+            let focused = !disabled && cx.is_focused(self.item_ids[index]);
 
-            if hovered || selected {
+            if hovered || selected || focused {
                 let item_background = if hovered && selected {
                     self.theme.colors.primary.rest.background.with_alpha(0.24)
                 } else if selected {
                     self.theme.colors.primary.rest.background.with_alpha(0.14)
-                } else {
+                } else if hovered {
                     self.theme.surface_color_for_state(ControlState {
                         hovered: true,
                         ..self.state.into()
                     })
+                } else {
+                    Color::TRANSPARENT
+                };
+                let (border, border_widths) = if focused {
+                    (self.theme.state.focus_ring, Edges::all(2.0))
+                } else {
+                    (Color::TRANSPARENT, Edges::ZERO)
                 };
                 cx.paint(Primitive::Quad {
                     bounds: item_bounds,
                     background: item_background.to_rgba(),
-                    border_color: Color::TRANSPARENT.to_rgba(),
-                    border_widths: Edges::ZERO,
+                    border_color: border.to_rgba(),
+                    border_widths,
                     corner_radii: Corners::all(self.theme.control_radius()),
                 });
             }
@@ -501,102 +590,29 @@ impl Element for Menu {
             self.indexed_state.clear();
             return false;
         }
-        if event.modifiers != Modifiers::none() {
+        if event.modifiers != Modifiers::none()
+            || (event.is_repeat && matches!(event.key, KeyCode::Enter | KeyCode::Space))
+        {
             return false;
         }
-
-        match event.key {
-            KeyCode::ArrowDown => {
-                let next = self
-                    .next_enabled_index(self.indexed_state.hovered_index(), MenuDirection::Forward);
-                self.indexed_state.update_hover(next, cx, self.state);
-                next.is_some()
-            }
-            KeyCode::ArrowUp => {
-                let next = self.next_enabled_index(
-                    self.indexed_state.hovered_index(),
-                    MenuDirection::Backward,
-                );
-                self.indexed_state.update_hover(next, cx, self.state);
-                next.is_some()
-            }
-            KeyCode::Home => {
-                let next = self.next_enabled_index(None, MenuDirection::Forward);
-                self.indexed_state.update_hover(next, cx, self.state);
-                next.is_some()
-            }
-            KeyCode::End => {
-                let next = self.next_enabled_index(None, MenuDirection::Backward);
-                self.indexed_state.update_hover(next, cx, self.state);
-                next.is_some()
-            }
-            KeyCode::Enter | KeyCode::Space if !event.is_repeat => self
-                .indexed_state
-                .hovered_index()
-                .map(|index| self.activate_index(index, cx))
-                .unwrap_or(false),
-            KeyCode::Escape if self.indexed_state.hovered_index().is_some() => {
-                self.indexed_state.clear();
-                cx.request_redraw();
-                true
-            }
-            _ => false,
-        }
+        self.handle_focused_key(cx, event.key)
     }
 
     fn handle_action(&mut self, cx: &mut EventContext, action: &ActionId) -> ActionOutcome {
-        if !self.state.can_activate() {
-            return ActionOutcome::Ignored;
-        }
-        if matches!(action, ActionId::Standard(StandardAction::Activate))
-            && let Some(index) = self.focused_item_index(cx)
+        let key = match action {
+            ActionId::Standard(StandardAction::MoveDown) => KeyCode::ArrowDown,
+            ActionId::Standard(StandardAction::MoveUp) => KeyCode::ArrowUp,
+            ActionId::Standard(StandardAction::Activate) => KeyCode::Enter,
+            ActionId::Standard(StandardAction::Cancel) => KeyCode::Escape,
+            _ => return ActionOutcome::Ignored,
+        };
+        if self.state.can_activate()
+            && self.has_keyboard_focus(cx)
+            && self.handle_focused_key(cx, key)
         {
-            return if self.activate_index(index, cx) {
-                ActionOutcome::handled("advanced_ui.menu")
-            } else {
-                ActionOutcome::Ignored
-            };
-        }
-        if !cx.is_focused(Some(self.id.get())) {
-            return ActionOutcome::Ignored;
-        }
-        match action {
-            ActionId::Standard(StandardAction::MoveDown) => {
-                let next = self
-                    .next_enabled_index(self.indexed_state.hovered_index(), MenuDirection::Forward);
-                self.indexed_state.update_hover(next, cx, self.state);
-                if next.is_some() {
-                    ActionOutcome::handled("advanced_ui.menu")
-                } else {
-                    ActionOutcome::Ignored
-                }
-            }
-            ActionId::Standard(StandardAction::MoveUp) => {
-                let next = self.next_enabled_index(
-                    self.indexed_state.hovered_index(),
-                    MenuDirection::Backward,
-                );
-                self.indexed_state.update_hover(next, cx, self.state);
-                if next.is_some() {
-                    ActionOutcome::handled("advanced_ui.menu")
-                } else {
-                    ActionOutcome::Ignored
-                }
-            }
-            ActionId::Standard(StandardAction::Activate) => self
-                .indexed_state
-                .hovered_index()
-                .filter(|&index| self.activate_index(index, cx))
-                .map(|_| ActionOutcome::handled("advanced_ui.menu"))
-                .unwrap_or(ActionOutcome::Ignored),
-            ActionId::Standard(StandardAction::Cancel)
-                if self.indexed_state.hovered_index().is_some() =>
-            {
-                self.indexed_state.clear();
-                cx.request_redraw();
-                ActionOutcome::handled("advanced_ui.menu")
-            }
-            _ => ActionOutcome::Ignored,
+            ActionOutcome::handled("advanced_ui.menu")
+        } else {
+            ActionOutcome::Ignored
         }
     }
 

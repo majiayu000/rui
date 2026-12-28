@@ -389,3 +389,93 @@ fn test_single_item_list() {
     assert_eq!(l.len(), 1);
     assert!(!l.is_empty());
 }
+
+#[test]
+fn escape_reaches_a_popover_in_another_row() {
+    use crate::advanced_ui::{Button, Popover};
+    use crate::core::event::{KeyCode, KeyEvent, Modifiers};
+    use crate::core::geometry::Size;
+
+    let mut session = crate::testing::mount(Size::new(320., 260.), |_| {
+        list()
+            .no_marker()
+            .item(Button::new("Other").id("other"))
+            .item(
+                Popover::new("Help", Button::new("Open"), Button::new("Details"))
+                    .id("help")
+                    .open(true),
+            )
+    })
+    .unwrap();
+    session.app_context_mut().focus(ElementId::named("other"));
+    session.frame().unwrap();
+    assert_eq!(session.scene().overlays().len(), 1);
+    let escape = KeyEvent::new(KeyCode::Escape, Modifiers::none());
+    assert!(session.dispatch_key_event(&escape));
+    assert!(session.scene().overlays().is_empty());
+}
+
+#[test]
+fn a_dialog_opening_in_a_later_row_intercepts_space_before_a_focused_button() {
+    use crate::advanced_ui::{Button, Dialog};
+    use crate::core::event::{KeyCode, KeyEvent, Modifiers};
+    use crate::core::geometry::Size;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let open = Cell::new(false);
+    let fired = Rc::new(Cell::new(0));
+    let mut session = crate::testing::mount(Size::new(320., 260.), |_| {
+        let fired = Rc::clone(&fired);
+        list()
+            .no_marker()
+            .item(
+                Button::new("Delete")
+                    .id("delete")
+                    .on_click(move || fired.set(fired.get() + 1)),
+            )
+            .item(Dialog::new("Confirm", Button::new("Continue")).open(open.get()))
+    })
+    .unwrap();
+    let button = ElementId::named("delete");
+    session.app_context_mut().focus(button);
+    session.frame().unwrap();
+    assert_eq!(session.focused_element(), Some(button));
+    open.set(true);
+    session.app_context_mut().request_rebuild();
+    assert!(session.dispatch_key_event(&KeyEvent::new(KeyCode::Space, Modifiers::none())));
+    assert_eq!(fired.get(), 0, "Space activated a button behind the dialog");
+    assert_eq!(session.scene().overlays().len(), 1);
+}
+
+#[test]
+fn a_new_modal_blocks_activation_of_the_highlighted_menu_in_another_row() {
+    use crate::advanced_ui::{Button, Dialog, Menu};
+    use crate::core::event::{KeyCode, KeyEvent, Modifiers};
+    use crate::core::geometry::Size;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let open = Cell::new(false);
+    let fired = Rc::new(Cell::new(0));
+    let mut session = crate::testing::mount(Size::new(320., 260.), |_| {
+        let fired = Rc::clone(&fired);
+        list()
+            .no_marker()
+            .item(
+                Menu::new("File", [("delete", "Delete")])
+                    .id("menu")
+                    .on_select(move |_| fired.set(fired.get() + 1)),
+            )
+            .item(Dialog::new("Confirm", Button::new("Continue")).open(open.get()))
+    })
+    .unwrap();
+    session.app_context_mut().focus(ElementId::named("menu"));
+    session.frame().unwrap();
+    assert!(session.dispatch_key_event(&KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())));
+    open.set(true);
+    session.app_context_mut().request_rebuild();
+    let handled = session.dispatch_key_event(&KeyEvent::new(KeyCode::Enter, Modifiers::none()));
+    assert_eq!(fired.get(), 0, "Enter activated a menu behind the dialog");
+    assert!(handled);
+}

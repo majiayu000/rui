@@ -42,7 +42,10 @@ where
         // Blur first, so the old element's on_blur runs before the new one's on_focus.
         if self.focused_element().is_some() {
             self.set_focused_element(None);
-            self.with_event_context(|root, event_cx| sync_focus(root, event_cx));
+            self.with_event_context(|root, event_cx| {
+                event_cx.transferring_focus = next.is_some();
+                sync_focus(root, event_cx);
+            });
         }
         if next.is_some() {
             self.set_focused_element(next);

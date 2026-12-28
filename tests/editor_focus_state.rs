@@ -135,3 +135,113 @@ fn caret_and_blur_follow_focus_to_a_text_area_without_an_id() {
     assert!(area.a11y_multiline());
     assert!(area.a11y_focused());
 }
+
+#[test]
+fn disabled_root_editors_release_focus_until_the_user_returns() {
+    fn check<E: Element>(field: impl Fn(bool) -> E) {
+        let disabled = Cell::new(false);
+        let mut s = rui::testing::mount(Size::new(280.0, 80.0), |_| field(disabled.get())).unwrap();
+        let tab = KeyEvent::new(KeyCode::Tab, Modifiers::none());
+        let typing = KeyEvent::new(KeyCode::A, Modifiers::none()).with_char('a');
+        let has_caret = |scene: &[Primitive]| {
+            scene.iter().any(|p| {
+            matches!(p, Primitive::Quad { bounds, .. } if (bounds.width() - CARET_WIDTH).abs() < 0.01)
+        })
+        };
+        assert!(s.dispatch_key_event(&tab));
+        s.frame().unwrap();
+        let id = s.focused_element().unwrap();
+        assert!(has_caret(s.primitives()));
+        disabled.set(true);
+        s.app_context_mut().request_rebuild();
+        s.frame().unwrap();
+        let tree = s.accessibility_tree().unwrap();
+        let node = tree.find(id).unwrap();
+        assert!(!node.a11y_enabled());
+        assert!(!node.a11y_focused());
+        assert_eq!(s.focused_element(), None);
+        assert!(!has_caret(s.primitives()));
+        disabled.set(false);
+        s.app_context_mut().request_rebuild();
+        s.frame().unwrap();
+        assert!(!s.dispatch_key_event(&typing));
+        assert_eq!(
+            s.accessibility_tree()
+                .unwrap()
+                .find(id)
+                .unwrap()
+                .a11y_value(),
+            Some("")
+        );
+        assert!(s.dispatch_key_event(&tab));
+        assert!(s.dispatch_key_event(&typing));
+        s.frame().unwrap();
+        assert!(has_caret(s.primitives()));
+        assert_eq!(
+            s.accessibility_tree()
+                .unwrap()
+                .find(id)
+                .unwrap()
+                .a11y_value(),
+            Some("a")
+        );
+    }
+    check(|disabled| {
+        input()
+            .id("field")
+            .accessibility_label("Name")
+            .disabled(disabled)
+    });
+    check(|disabled| {
+        text_area()
+            .id("field")
+            .accessibility_label("Notes")
+            .disabled(disabled)
+    });
+}
+
+#[test]
+fn app_focus_blurs_the_previous_editor_before_focusing_in_either_direction() {
+    for in_list in [false, true] {
+        let name = ElementId::new();
+        let notes = ElementId::new();
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut session = rui::testing::mount(Size::new(280.0, 140.0), |_| {
+            let record = |label| {
+                let calls = Rc::clone(&calls);
+                move || calls.borrow_mut().push(label)
+            };
+            let first = input()
+                .id(name)
+                .accessibility_label("Name")
+                .on_focus(record("focus name"))
+                .on_blur(record("blur name"));
+            let second = text_area()
+                .id(notes)
+                .accessibility_label("Notes")
+                .on_focus(record("focus notes"))
+                .on_blur(record("blur notes"));
+            if in_list {
+                div().child(rui::elements::list().no_marker().item(first).item(second))
+            } else {
+                div().flex_col().child(first).child(second)
+            }
+        })
+        .unwrap();
+        for id in [name, notes, name] {
+            session.app_context_mut().focus(id);
+            session.frame().unwrap();
+            assert_eq!(session.focused_element(), Some(id));
+        }
+        assert_eq!(
+            *calls.borrow(),
+            [
+                "focus name",
+                "blur name",
+                "focus notes",
+                "blur notes",
+                "focus name"
+            ]
+        );
+    }
+}
