@@ -182,6 +182,7 @@ impl WindowFrameState {
 
     pub(crate) fn has_frame_work(&self) -> bool {
         self.dirty
+            || self.focus_request.is_some()
             || self.needs_rebuild
             || !self.pending_updates.is_empty()
             || self

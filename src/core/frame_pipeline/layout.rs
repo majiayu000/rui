@@ -77,9 +77,10 @@ impl FramePipeline {
         focused: &mut Option<ElementId>,
     ) -> Result<Bounds, FramePipelineError> {
         text_measurer.begin_frame();
-        // A list chooses rows before flex sizing. If the final viewport needs
-        // different rows, correct all affected lists in one more layout pass.
-        let mut retry = false;
+        // Each level can expose a new set of children during flex sizing.
+        // Allow one correction per level, independent of the number of siblings.
+        let mut pass = 0;
+        let mut depth = 0;
         loop {
             let mut cx = match nodes.as_deref_mut() {
                 Some(nodes) => LayoutContext::retained(taffy, viewport_size, text_measurer, nodes),
@@ -93,17 +94,22 @@ impl FramePipeline {
             *focused = cx.focused;
             let lists = std::mem::take(&mut cx.list_viewports);
             for list in &lists {
+                depth = depth.max(list.depth);
                 list.fit_parent(cx.taffy);
             }
             Self::compute_root_layout(cx, root_node, viewport_size)?;
-            let mut changed = false;
-            for list in lists {
-                changed |= list.update(taffy, retry);
+            // Decide after every sibling has reported its actual height.
+            for list in &lists {
+                list.measure(taffy);
             }
+            let changed = lists.iter().any(|list| list.needs_layout(pass <= depth));
+            for list in lists {
+                list.finish(changed);
+            }
+            pass += 1;
             if !changed {
                 return Self::root_bounds(taffy, root_node);
             }
-            retry = true;
         }
     }
 

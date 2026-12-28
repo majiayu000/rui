@@ -77,10 +77,12 @@ programmatic focus. Reconciliation transfers row instances only; new list props
 and handle stay authoritative. A surviving focused row stays mounted offscreen,
 so keyboard/IME state survives scrolling and view rebuilding. Explicitly invalidating that
 row cancels its active composition, clears focus, and rebuilds its new content
-immediately. Other visible invalidations also rebuild immediately. Removing a focused row cancels its active composition on
-the old logical editor before dropping it; the presenter clears the absent focus
-owner. Replacing a handle on the same reconciled list cancels old composition
-and rebuilds all rows. Root-list identity replacement also performs that cleanup.
+immediately. Other visible invalidations also rebuild immediately. Removal or
+invalidation cancels composition inside the old editor and clears focus. Calling
+its old change handler could write to a deleted row or overwrite a new value, so
+the application keeps its last value. A moved editor keeps its session and uses
+the handler for its current position. Replacing a handle or root-list ID also
+cancels the old composition and rebuilds all rows.
 Keep a nested list and its ancestors structurally present with stable container
 IDs during editing: removing the whole list/ancestor, or replacing a keyed nested
 list identity, bypasses existing reconciliation and is not covered by this

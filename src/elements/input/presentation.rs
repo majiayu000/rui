@@ -762,6 +762,9 @@ impl Input {
             // the input method can cancel its provisional text.
             if self.editor.composition().is_some() {
                 self.id.adopt(previous.id.get());
+                // A moved row checks the old snapshot to see if the mark transferred.
+                previous.state.composition_range = None;
+                previous.state.marked_text = None;
             }
             self.sync_state_from_editor();
             self.cancel_composition_if_locked();

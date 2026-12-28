@@ -56,7 +56,7 @@ pub struct TextArea {
     style: Style,
     state: TextAreaState,
     editor: TextEditBuffer,
-    value_supplied: bool,
+    pub(super) value_supplied: bool,
     width: Option<f32>,
     height: f32,
     on_change: Option<TextCallback>,
@@ -429,6 +429,17 @@ impl TextArea {
         }
     }
 
+    // The backing item has already changed. Roll back the old editor without
+    // delivering a write to the callback that referred to that item.
+    pub(super) fn discard_composition(&mut self) {
+        if self.editor.composition().is_some() {
+            self.editor
+                .cancel_composition()
+                .expect("active composition");
+            self.sync_state_from_editor();
+        }
+    }
+
     fn sync_state_from_editor(&mut self) {
         self.wheel_scrolled = false;
         self.state.value = self.editor.text().to_string();
@@ -488,7 +499,6 @@ impl Default for TextArea {
         Self::new()
     }
 }
-
 
 pub fn text_area() -> TextArea {
     TextArea::new()

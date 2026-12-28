@@ -56,7 +56,7 @@ pub struct Input {
     style: Style,
     state: InputState,
     editor: TextEditBuffer,
-    value_supplied: bool,
+    pub(super) value_supplied: bool,
     width: Option<f32>,
     height: Option<f32>,
     on_change: Option<TextCallback>,
@@ -473,6 +473,17 @@ impl Input {
         }
     }
 
+    // The backing item has already changed. Roll back the old editor without
+    // delivering a write to the callback that referred to that item.
+    pub(super) fn discard_composition(&mut self) {
+        if self.editor.composition().is_some() {
+            self.editor
+                .cancel_composition()
+                .expect("active composition");
+            self.sync_state_from_editor();
+        }
+    }
+
     fn sync_state_from_editor(&mut self) {
         self.state.value = self.editor.text().to_string();
         self.state.cursor_position = self.editor.selection().head();
@@ -546,7 +557,6 @@ impl Default for Input {
         Self::new()
     }
 }
-
 
 /// Create a new Input
 pub fn input() -> Input {

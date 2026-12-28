@@ -119,6 +119,10 @@ pub fn reconcile(next: &mut dyn Element, previous: &mut dyn Element) -> bool {
     if kind == TypeId::of::<crate::elements::ViewElement>() {
         return props;
     }
+    if let Some(list) = (next as &mut dyn Any).downcast_mut::<crate::elements::VirtualList>() {
+        list.take_rows_from((previous as &mut dyn Any).downcast_mut().unwrap());
+        return false;
+    }
     if kind == TypeId::of::<crate::elements::VariableList>() {
         let next = (next as &mut dyn std::any::Any)
             .downcast_mut::<crate::elements::VariableList>()
@@ -178,7 +182,10 @@ impl AnyElement {
         let is_view = TypeId::of::<E>() == TypeId::of::<crate::elements::ViewElement>();
         let mut inner = ElementBox::new(element);
         // Read from the box: reading the element before boxing copies it.
-        let keyed = is_view || inner.id().is_some_and(|id| !id.is_ephemeral());
+        let keyed = is_view
+            || TypeId::of::<E>() == TypeId::of::<crate::elements::VirtualList>()
+            || TypeId::of::<E>() == TypeId::of::<crate::elements::VariableList>()
+            || inner.id().is_some_and(|id| !id.is_ephemeral());
         debug_assert_eq!(
             inner.children().len(),
             inner.children_mut().len(),
@@ -389,11 +396,15 @@ impl AnyElement {
             reach.origin.x += dx;
             reach.origin.y += dy;
             let seen = cx.viewport.is_none_or(|viewport| {
-                let visible = match cx.scene.current_clip() {
-                    Some(clip) => clip.intersection(&viewport),
-                    None => Some(viewport),
-                };
-                visible.is_some_and(|visible| reach.intersects(&visible))
+                // With no visible intersection a full paint still emits nested
+                // clip pairs. Keep those unbounded records in the replay while
+                // still culling draws outside the window.
+                let visible = cx
+                    .scene
+                    .current_clip()
+                    .and_then(|clip| clip.intersection(&viewport))
+                    .unwrap_or(viewport);
+                reach.intersects(&visible)
             });
             let replayed = if !seen {
                 Some(0..0)
@@ -561,7 +572,7 @@ impl AnyElement {
             .map(|target| self.contains_id(target))
             .unwrap_or(false);
 
-        // Outside the viewport clip: never start new presses, but still forward
+        // Outside the viewport clip: block new presses on clipped content, but forward
         // Move/Up (and focused Downs for blur) so unregistered pressed/hovered
         // controls can clear state even when Presenter filters to an unrelated
         // scene hit_target. In-viewport Move/Up filtered to an unrelated
@@ -593,7 +604,16 @@ impl AnyElement {
         }
 
         if outside_hit_region && !is_cleanup {
-            return false;
+            // An overlay paints outside its owner's clip. Only let an actual
+            // hit follow the branch to that owner, which resets the clip with
+            // for_overlay. Ordinary descendants still see the original clip.
+            let overlay_hit = matches_current
+                && cx.overlays().iter().any(|overlay| {
+                    overlay.bounds.contains(event.position) && self.contains_id(overlay.owner)
+                });
+            if !overlay_hit {
+                return false;
+            }
         }
 
         // Force outside containment for overlay focus blur and for filtered
@@ -709,6 +729,10 @@ impl AnyElement {
 
     pub fn children(&self) -> &[AnyElement] {
         self.inner.children()
+    }
+
+    pub(in crate::elements) fn children_mut(&mut self) -> &mut [AnyElement] {
+        self.inner.children_mut()
     }
 
     pub(crate) fn accessibility_nodes(

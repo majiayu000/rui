@@ -8,7 +8,7 @@ use crate::core::{
     style::{Background, Style},
 };
 use crate::elements::{
-    div,
+    Input, TextArea, VirtualList, div,
     element::{
         AnyElement, Element, EventContext, LayoutContext, PaintContext, PointerEvent,
         PointerEventKind, StableId, dispatch_action_to_children, style_to_taffy,
@@ -65,7 +65,8 @@ impl VariableListHandle {
         self.0.borrow().total
     }
     /// Rebuild and remeasure this row at its next visible layout.
-    /// If focused, cancel its active composition and clear focus before replacing it.
+    /// If focused, cancel the composition locally and clear focus. A removed or
+    /// invalidated editor no longer writes to the model through its old callback.
     pub fn invalidate(&self, id: ElementId) {
         let mut s = self.0.borrow_mut();
         s.heights.remove(&id);
@@ -93,10 +94,13 @@ pub struct VariableList {
     row: Box<dyn Fn(ElementId) -> AnyElement>,
     rows: Vec<AnyElement>,
     row_ids: Vec<ElementId>,
-    geometry: Vec<(f32, f32)>,
+    // Last layout position tells whether a retained callback captured a stale index.
+    geometry: Vec<(f32, f32, usize)>,
+    pending_rows: Vec<(ElementId, AnyElement)>,
     width: f32,
     height: f32,
     reset_rows: bool,
+    parent_moved: bool,
 }
 
 pub fn variable_list<E: Into<AnyElement>>(
@@ -119,20 +123,110 @@ pub fn variable_list<E: Into<AnyElement>>(
         rows: Vec::new(),
         row_ids: Vec::new(),
         geometry: Vec::new(),
+        pending_rows: Vec::new(),
         width: 0.0,
         height: 0.0,
         reset_rows: false,
+        parent_moved: false,
     }
 }
 impl VariableList {
+    pub(super) fn handle_key(&self) -> *const () {
+        Rc::as_ptr(&self.handle.0).cast()
+    }
+
     // Called only by reconciliation: transfer live instances, never old props or handle.
     pub(crate) fn take_rows_from(&mut self, previous: &mut Self) {
-        self.reset_rows = !Rc::ptr_eq(&self.handle.0, &previous.handle.0)
+        self.reset_rows = self.handle_key() != previous.handle_key()
             || ((self.id.is_explicit() || previous.id.is_explicit())
                 && self.id.get() != previous.id.get());
         self.rows = std::mem::take(&mut previous.rows);
         self.row_ids = std::mem::take(&mut previous.row_ids);
         self.geometry = std::mem::take(&mut previous.geometry);
+        // Closing an overlay can skip layout. Only expose still-current handlers
+        // to the native input method when it cancels the previous focus.
+        for i in (0..self.rows.len()).rev() {
+            let id = self.row_ids[i];
+            let invalid = self.reset_rows || self.handle.0.borrow().invalid.contains(&id);
+            if !invalid && !self.parent_moved && self.ids.get(self.geometry[i].2) == Some(&id) {
+                continue;
+            }
+            if invalid {
+                Self::discard_editors(&mut self.rows[i]);
+            } else if let Some(deferred) = Self::mark_needs_layout(&self.rows[i]) {
+                // Only an editor with a live mark needs an ID lookup before
+                // layout. A large prepend must not rescan the list per row.
+                if let Some(index) = self.ids.iter().position(|&key| key == id) {
+                    if !deferred {
+                        let mut next = self.make_row(id);
+                        Self::prepare_move(&mut next, true);
+                        next.reconcile(&mut self.rows[i]);
+                        self.rows[i] = next;
+                        self.geometry[i].2 = index;
+                        continue;
+                    }
+                } else {
+                    Self::discard_editors(&mut self.rows[i]);
+                }
+            }
+            self.geometry.swap_remove(i);
+            self.pending_rows
+                .push((self.row_ids.swap_remove(i), self.rows.swap_remove(i)));
+        }
+    }
+
+    // A nested row can capture a new outer position even if its own index
+    // did not change. Variable rows retain their content until invalidate;
+    // fixed rows accept a new controlled value on each rebuild.
+    pub(super) fn prepare_move(row: &mut AnyElement, keep_value: bool) {
+        if let Some(list) = row.downcast_mut::<Self>() {
+            list.parent_moved = true;
+        } else if let Some(list) = row.downcast_mut::<VirtualList>() {
+            list.parent_moved = true;
+        } else if keep_value && let Some(input) = row.downcast_mut::<Input>() {
+            input.value_supplied = false;
+        } else if keep_value && let Some(area) = row.downcast_mut::<TextArea>() {
+            area.value_supplied = false;
+        } else {
+            for child in row.children_mut() {
+                Self::prepare_move(child, keep_value);
+            }
+        }
+    }
+
+    fn discard_editors(row: &mut AnyElement) {
+        if let Some(input) = row.downcast_mut::<Input>() {
+            input.discard_composition();
+        } else if let Some(area) = row.downcast_mut::<TextArea>() {
+            area.discard_composition();
+        } else {
+            row.children_mut()
+                .iter_mut()
+                .for_each(Self::discard_editors);
+        }
+    }
+
+    // Fixed lists cannot reconcile their focused editor until layout chooses
+    // the new visible range. Keep that whole row private until then.
+    fn mark_needs_layout(row: &AnyElement) -> Option<bool> {
+        if row
+            .id()
+            .and_then(|owner| row.text_input_snapshot(owner))
+            .is_some_and(|s| s.composition().is_some())
+        {
+            return Some(false);
+        }
+        let deferred = row.children().iter().find_map(Self::mark_needs_layout)?;
+        Some(deferred || row.downcast_ref::<VirtualList>().is_some())
+    }
+
+    fn make_row(&self, id: ElementId) -> AnyElement {
+        div()
+            .id(id)
+            .w(self.width)
+            .flex_col()
+            .child((self.row)(id))
+            .into()
     }
 
     fn cancel_removed_focus(&mut self, cx: &mut LayoutContext) {
@@ -154,6 +248,8 @@ impl VariableList {
             return;
         }
         let row = &mut self.rows[index];
+        // Also cover explicit invalidation without rebuilding the list.
+        Self::discard_editors(row);
         if row
             .text_input_snapshot(owner)
             .is_some_and(|s| s.composition().is_some())
@@ -196,25 +292,30 @@ impl VariableList {
         &self.row_ids
     }
     fn row_bounds(&self, bounds: Bounds, index: usize) -> Bounds {
-        let (y, height) = self.geometry[index];
+        let (y, height, _) = self.geometry[index];
         Bounds::from_xywh(bounds.x(), bounds.y() + y, self.width, height)
     }
     fn build_measure(
         &mut self,
         cx: &mut LayoutContext,
         index: usize,
-        kept: &mut HashMap<ElementId, AnyElement>,
+        kept: &mut HashMap<ElementId, (AnyElement, bool)>,
     ) -> (AnyElement, NodeId, f32) {
         let id = self.ids[index];
         let invalid = self.handle.0.borrow_mut().invalid.remove(&id);
-        let mut row = if !invalid { kept.remove(&id) } else { None }.unwrap_or_else(|| {
-            div()
-                .id(id)
-                .w(self.width)
-                .flex_col()
-                .child((self.row)(id))
-                .into()
-        });
+        let mut row = match kept.remove(&id).filter(|_| !invalid) {
+            Some((row, true)) => row,
+            previous => {
+                let mut next = self.make_row(id);
+                // A moved row can have callbacks that captured its old position.
+                // Reconcile fresh handlers with the same editor's live session.
+                if let Some((mut previous, _)) = previous {
+                    Self::prepare_move(&mut next, true);
+                    next.reconcile(&mut previous);
+                }
+                next
+            }
+        };
         let node = cx.layout_child_at(id.0, &mut row);
         // Clear last pass's absolute placement before intrinsic measurement.
         let mut style = cx.taffy.style(node).unwrap().clone();
@@ -259,6 +360,11 @@ impl Element for VariableList {
                 && self.height > 0.0,
             "VariableList requires explicit finite positive .w() and .h()"
         );
+        let current = self.rows.len();
+        for (id, row) in self.pending_rows.drain(..) {
+            self.row_ids.push(id);
+            self.rows.push(row);
+        }
         self.cancel_removed_focus(cx);
         if self.reset_rows {
             self.rows.clear();
@@ -349,6 +455,8 @@ impl Element for VariableList {
         let mut kept: HashMap<_, _> = std::mem::take(&mut self.row_ids)
             .into_iter()
             .zip(std::mem::take(&mut self.rows))
+            .enumerate()
+            .map(|(i, (id, row))| (id, (row, i < current)))
             .collect();
         self.geometry.clear();
         let mut built = Vec::new();
@@ -436,9 +544,16 @@ impl Element for VariableList {
             cx.taffy.set_style(node, style).unwrap();
             self.rows.push(row);
             self.row_ids.push(self.ids[index]);
-            self.geometry.push((y, height));
+            self.geometry.push((y, height, index));
             nodes.push(node);
         }
+        if self.parent_moved
+            && focused_item.is_none()
+            && cx.focused.is_some_and(|id| self.contains_id(id))
+        {
+            cx.focused = None;
+        }
+        self.parent_moved = false;
         {
             let mut s = self.handle.0.borrow_mut();
             s.anchor = self.ids.get(anchor_index).map(|id| (*id, within));
@@ -462,6 +577,7 @@ impl Element for VariableList {
     }
     fn paint(&mut self, cx: &mut PaintContext) {
         let bounds = cx.bounds();
+        cx.scene.pending_scroll_layout |= self.handle.0.borrow().pending.is_some();
         if let Background::Solid(color) = &self.style.background {
             cx.paint(Primitive::Quad {
                 bounds,
@@ -529,7 +645,7 @@ impl Element for VariableList {
             };
             let edge = |id| {
                 let i = self.row_ids.iter().position(|row| *row == id)?;
-                let (y, h) = self.geometry[i];
+                let (y, h, _) = self.geometry[i];
                 (y + h > -OVERSCAN).then_some((y, h))
             };
             let min = edge(self.ids[0]).map_or(f32::MIN, |(y, _)| y);

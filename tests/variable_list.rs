@@ -291,14 +291,15 @@ fn focused_editor_survives_scroll_rebuild_and_cancels_composition_before_deletio
         caret.is_some_and(|bounds| bounds.max_y() <= 0.0),
         "offscreen editor must not expose stale visible caret: {caret:?}"
     );
+    let before_removal = changes.borrow().clone();
     replace(&mut p, make((1..100).map(id).collect()));
     p.layout(VIEW).unwrap();
     assert_eq!(p.focused_element(), None);
     assert!(p.root().text_input_snapshot(editor).is_none());
     assert_eq!(
-        changes.borrow().last().unwrap(),
-        "original",
-        "logical editor cancellation restores original text before removal"
+        *changes.borrow(),
+        before_removal,
+        "removing the editor must not call an obsolete change handler"
     );
     let n = changes.borrow().len();
     p.with_event_context(|root, cx| {
@@ -407,14 +408,75 @@ impl Element for ObserveDrop {
     fn children_mut(&mut self) -> &mut [AnyElement] {
         std::slice::from_mut(&mut self.child)
     }
-    fn handle_text_input_command(
+    fn handle_text_input_event(
         &mut self,
         cx: &mut rui::elements::element::EventContext,
-        command: &TextInputCommand,
+        event: &rui::core::text_editing::TextInputEvent,
     ) -> bool {
-        self.child.handle_text_input_command(cx, command)
+        self.child.handle_text_input_event(cx, event)
     }
 }
+
+#[test]
+fn removing_an_event_forwarder_rolls_back_before_drop_even_if_layout_is_skipped() {
+    for multiline in [false, true] {
+        for skip_layout in [false, true] {
+            let handle = VariableListHandle::new();
+            let owner = ElementId::from(9u64);
+            let observed = Rc::new(RefCell::new(None));
+            let writes = Rc::new(RefCell::new(Vec::new()));
+            let (snap, log) = (observed.clone(), writes.clone());
+            let list = variable_list(&handle, [id(0)], move |_| {
+                let calls = log.clone();
+                let record = move |text: &str| calls.borrow_mut().push(text.to_owned());
+                let child = if multiline {
+                    TextArea::new()
+                        .id(owner)
+                        .value("old")
+                        .on_change(record)
+                        .into()
+                } else {
+                    rui::elements::input()
+                        .id(owner)
+                        .value("old")
+                        .on_change(record)
+                        .into()
+                };
+                ObserveDrop {
+                    child,
+                    owner,
+                    observed: snap.clone(),
+                }
+            })
+            .w(240.)
+            .h(300.);
+            let mut p = Presenter::with_root(VIEW, list);
+            p.layout(VIEW).unwrap();
+            p.set_focused_element(Some(owner));
+            assert!(
+                p.with_event_context(|root, cx| root.handle_text_input_command(
+                    cx,
+                    &TextInputCommand::BeginComposition("pin".into())
+                ))
+                .0
+            );
+            assert_eq!(writes.borrow().len(), 1);
+            let empty = || variable_list(&handle, [], |_| div().h(40.)).w(240.).h(300.);
+            replace(&mut p, empty());
+            if skip_layout {
+                replace(&mut p, empty());
+            } else {
+                p.layout(VIEW).unwrap();
+            }
+            assert_eq!(writes.borrow().len(), 1, "no callback to an old model");
+            let snap = observed.borrow();
+            let dropped = snap.as_ref().expect("old editor was released");
+            assert_eq!(dropped.text(), "old");
+            assert_eq!(dropped.composition(), None);
+        }
+    }
+}
+
 #[test]
 fn disabled_and_read_only_editors_cancel_before_their_instance_is_dropped() {
     for multiline in [false, true] {
@@ -621,10 +683,11 @@ fn invalidating_focused_composing_row_cancels_then_rebuilds_fresh_content() {
     p.with_event_context(|root, cx| {
         root.handle_text_input_command(cx, &TextInputCommand::BeginComposition("中文".into()))
     });
+    let before_invalidation = changes.borrow().clone();
     h.invalidate(id(0));
     replace(&mut p, make("fresh"));
     p.layout(VIEW).unwrap();
-    assert_eq!(changes.borrow().last().unwrap(), "old");
+    assert_eq!(*changes.borrow(), before_invalidation);
     assert_eq!(p.focused_element(), None);
     let snapshot = p.root().text_input_snapshot(owner).unwrap();
     assert_eq!(snapshot.text(), "fresh");
@@ -658,4 +721,41 @@ fn wheel_events_accumulate_before_the_next_layout() {
     }
     p.layout(VIEW).unwrap();
     assert_eq!(h.anchor(), Some((id(1), 20.0)));
+}
+
+#[test]
+fn scrolling_from_a_row_callback_finishes_before_the_window_goes_idle() {
+    use rui::core::WindowOptions;
+
+    for (target, expected) in [
+        (Some(80), (id(80), 0.)),
+        (None, (id(1), 40.)),
+        (Some(200), (id(0), 0.)),
+    ] {
+        let mut app = rui::testing::headless_app();
+        let handle = VariableListHandle::new();
+        let h = handle.clone();
+        let window = app
+            .open_window(WindowOptions::new().size(240., 120.), move |_| {
+                let scroll = h.clone();
+                variable_list(&h, (0..100).map(id), move |key| {
+                    let scroll = scroll.clone();
+                    div()
+                        .w(240.)
+                        .h(if key.0 % 2 == 0 { 20. } else { 80. })
+                        .on_click(move || match target {
+                            Some(i) => scroll.scroll_to_item(id(i)),
+                            None => scroll.scroll_to(60.),
+                        })
+                })
+                .w(240.)
+                .h(120.)
+            })
+            .unwrap();
+        app.click(window, Point::new(40., 10.)).unwrap();
+        assert_eq!(handle.anchor(), Some((id(0), 0.)));
+        assert_eq!(app.frame().unwrap(), [window]);
+        assert_eq!(handle.anchor(), Some(expected));
+        assert!(app.frame().unwrap().is_empty());
+    }
 }

@@ -320,3 +320,83 @@ fn losing_editability_cancels_marked_text_before_the_next_composition() {
         }
     }
 }
+
+#[test]
+fn a_moved_read_only_editor_keeps_focus_after_cancelling_its_mark() {
+    use rui::elements::{AnyElement, VirtualListHandle, virtual_list};
+    use rui::testing::headless_app;
+
+    for multiline in [false, true] {
+        for (moved, replacement) in [(false, None), (true, Some("server")), (true, None)] {
+            let mut app = headless_app();
+            let handle = VirtualListHandle::new();
+            let id = ElementId::named("draft");
+            let value = Rc::new(RefCell::new(String::from("原")));
+            let model = value.clone();
+            let locked = Rc::new(Cell::new(false));
+            let read_only = locked.clone();
+            let window = app
+                .open_window(WindowOptions::new().size(240.0, 80.0), move |_| {
+                    let locked = read_only.get();
+                    let model = model.clone();
+                    virtual_list(&handle, 2, 40.0, move |index| -> AnyElement {
+                        if index != usize::from(locked && moved) {
+                            return input()
+                                .id("neighbor")
+                                .accessibility_label("Neighbor")
+                                .into();
+                        }
+                        let text = model.borrow().clone();
+                        let target = model.clone();
+                        let changed = move |s: &str| *target.borrow_mut() = s.to_owned();
+                        if multiline {
+                            text_area()
+                                .id(id)
+                                .h(40.0)
+                                .accessibility_label("Draft")
+                                .value(text)
+                                .read_only(locked)
+                                .on_change(changed)
+                                .into()
+                        } else {
+                            input()
+                                .id(id)
+                                .accessibility_label("Draft")
+                                .value(text)
+                                .read_only(locked)
+                                .on_change(changed)
+                                .into()
+                        }
+                    })
+                    .w(240.0)
+                    .h(80.0)
+                })
+                .unwrap();
+            app.click(window, Point::new(80.0, 20.0)).unwrap();
+            assert!(
+                app.dispatch_text_input_event(
+                    window,
+                    &TextInputEvent::BeginComposition("pin".into())
+                )
+                .unwrap()
+            );
+            assert_eq!(&*value.borrow(), "原pin");
+
+            if let Some(text) = replacement {
+                *value.borrow_mut() = text.to_owned();
+            }
+            locked.set(true);
+            app.app_context_mut().request_rebuild();
+            app.frame().unwrap();
+
+            let tree = app.accessibility_tree(window).unwrap();
+            let editor = tree.find(id).unwrap();
+            assert_eq!(editor.a11y_value(), Some(replacement.unwrap_or("原")));
+            assert!(editor.a11y_text_composition().is_none());
+            assert_eq!(
+                app.focused_element(window).unwrap(),
+                replacement.is_none().then_some(id)
+            );
+        }
+    }
+}

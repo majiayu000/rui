@@ -9,6 +9,10 @@ use crate::renderer::{Primitive, quad_reach};
 use taffy::TaffyTree;
 
 impl Div {
+    fn clips_children(&self) -> bool {
+        !self.children.is_empty() && self.hides_overflow()
+    }
+
     pub(super) fn paint_div(&mut self, cx: &mut PaintContext) {
         let bounds = cx.bounds();
 
@@ -63,8 +67,11 @@ impl Div {
             }
         }
 
-        // Paint children
-        // Note: In a full implementation, we'd get child bounds from the layout tree
+        // Clip descendants after drawing the div's own shadow and background.
+        let clip = self.clips_children();
+        if clip {
+            cx.scene.push_layer(bounds);
+        }
         for (child, node) in self
             .children
             .iter_mut()
@@ -74,6 +81,9 @@ impl Div {
             let mut child_cx = cx.with_bounds(child_bounds);
             child.paint(&mut child_cx);
         }
+        if clip {
+            cx.scene.pop_layer();
+        }
     }
 
     pub(super) fn unseen_div_reach(
@@ -82,8 +92,9 @@ impl Div {
         bounds: Bounds,
         visible: &Bounds,
     ) -> Option<Bounds> {
-        // How far a shadow reaches is left to its paint.
-        if self.style.shadow.is_some() {
+        // A clip emits unbounded push/pop primitives even when its contents
+        // are offscreen. Leave these and shadow reach to the paint pass.
+        if self.style.shadow.is_some() || self.clips_children() {
             return None;
         }
         // Without a background nothing of its own is painted, not even a border.

@@ -301,3 +301,234 @@ fn wheel_jumps_forward_without_building_intervening_rows() {
 fn wheel_jumps_backward_without_building_intervening_rows() {
     check_distant_wheel(90_000, -2_500_000.0, 27_501);
 }
+
+fn check_composing_rebuild(
+    mut edit: impl FnMut(&mut Vec<(u64, String)>, &VariableListHandle),
+    retained: bool,
+) {
+    use crate::{
+        core::WindowOptions,
+        elements::{TextArea, input},
+    };
+    for multiline in [false, true] {
+        let handle = VariableListHandle::new();
+        let list = handle.clone();
+        let rows = Rc::new(RefCell::new(
+            (1..=16).map(|id| (id, String::new())).collect::<Vec<_>>(),
+        ));
+        let data = rows.clone();
+        let mut app = crate::testing::headless_app();
+        let window = app
+            .open_window(WindowOptions::new().size(240., 120.), move |_| {
+                let data = data.clone();
+                let ids = data
+                    .borrow()
+                    .iter()
+                    .map(|(id, _)| ElementId(*id))
+                    .collect::<Vec<_>>();
+                variable_list(&list, ids, move |id| -> AnyElement {
+                    let i = data.borrow().iter().position(|row| row.0 == id.0).unwrap();
+                    let value = data.borrow()[i].1.clone();
+                    let target = data.clone();
+                    let change = move |text: &str| target.borrow_mut()[i].1 = text.to_owned();
+                    let owner = ElementId(100 + id.0);
+                    if multiline {
+                        TextArea::new()
+                            .id(owner)
+                            .h(40.)
+                            .value(value)
+                            .on_change(change)
+                            .into()
+                    } else {
+                        input().id(owner).value(value).on_change(change).into()
+                    }
+                })
+                .w(240.)
+                .h(120.)
+            })
+            .unwrap();
+        app.click(window, Point::new(30., 20.)).unwrap();
+        assert_eq!(app.focused_element(window).unwrap(), Some(ElementId(101)));
+        assert!(
+            app.dispatch_text_input_event(window, &TextInputEvent::BeginComposition("pin".into()))
+                .unwrap()
+        );
+        assert_eq!(rows.borrow()[0].1, "pin");
+
+        edit(&mut rows.borrow_mut(), &handle);
+        let mut expected = rows.borrow().clone();
+        app.app_context_mut().request_rebuild();
+        app.frame().unwrap();
+        assert_eq!(
+            *rows.borrow(),
+            expected,
+            "rebuild must not write through the detached editor"
+        );
+        assert_eq!(
+            app.focused_element(window).unwrap(),
+            retained.then_some(ElementId(101))
+        );
+        assert_eq!(
+            app.dispatch_text_input_event(window, &TextInputEvent::CommitComposition("拼".into()))
+                .unwrap(),
+            retained
+        );
+        if retained {
+            expected.iter_mut().find(|row| row.0 == 1).unwrap().1 = "拼".into();
+        }
+        assert_eq!(
+            *rows.borrow(),
+            expected,
+            "commit must only reach the current owner"
+        );
+    }
+}
+
+#[test]
+fn clearing_composing_rows_does_not_call_the_removed_editor() {
+    check_composing_rebuild(|rows, _| rows.clear(), false);
+}
+
+#[test]
+fn removing_a_composing_row_preserves_the_replacement_value() {
+    check_composing_rebuild(
+        |rows, _| {
+            rows.remove(0);
+            rows[0].1 = "replacement".into();
+        },
+        false,
+    );
+}
+
+#[test]
+fn invalidating_a_composing_row_preserves_the_supplied_value() {
+    check_composing_rebuild(
+        |rows, handle| {
+            rows[0].1 = "fresh".into();
+            handle.invalidate(ElementId(1));
+        },
+        false,
+    );
+}
+
+#[test]
+fn a_moved_composition_writes_to_the_new_position_even_offscreen() {
+    for target in [1, 15] {
+        check_composing_rebuild(
+            |rows, handle| {
+                rows[target].1 = "other".into();
+                rows.swap(0, target);
+                handle.scroll_to_item(ElementId(rows[0].0));
+            },
+            true,
+        );
+    }
+}
+
+#[test]
+fn reorder_only_rebuilds_moved_rows_needed_by_layout() {
+    let view = Size::new(240., 300.);
+    let handle = VariableListHandle::new();
+    let built = Rc::new(RefCell::new(Vec::new()));
+    let list = |ids: &[ElementId]| {
+        let built = built.clone();
+        variable_list(&handle, ids.iter().copied(), move |id| {
+            built.borrow_mut().push(id.0);
+            div().h(if id.0.is_multiple_of(2) { 20. } else { 80. })
+        })
+        .w(240.)
+        .h(300.)
+    };
+    let mut ids = (0..100_000).map(ElementId).collect::<Vec<_>>();
+    let mut p = Presenter::with_root(view, list(&ids));
+    p.layout(view).unwrap();
+    assert_eq!(built.take(), (0..8).collect::<Vec<_>>());
+    for (a, b, expected) in [
+        (90_000, 90_001, vec![]),
+        (1, 2, vec![2, 1]),
+        (0, 90_002, vec![90_002]),
+    ] {
+        ids.swap(a, b);
+        handle.scroll_to_item(ids[0]);
+        let mut next = list(&ids);
+        reconcile(&mut next, p.root_mut());
+        *p.root_mut() = next;
+        p.layout(view).unwrap();
+        assert_eq!(built.take(), expected);
+        p.layout(view).unwrap();
+        assert!(built.take().is_empty());
+    }
+}
+
+#[test]
+fn a_closing_dialog_exposes_only_the_current_callback_for_ime_cancellation() {
+    use crate::advanced_ui::dialog;
+    use crate::core::AppContext;
+    use crate::elements::{element::element_by_id_mut, input};
+
+    let size = Size::new(480., 300.);
+    let owner = ElementId(101);
+    for deleted in [false, true] {
+        let handle = VariableListHandle::new();
+        let data = Rc::new(RefCell::new(vec![
+            (ElementId(10), String::new()),
+            (ElementId(20), String::from("B")),
+        ]));
+        let view = |open| {
+            let data = data.clone();
+            let ids = data.borrow().iter().map(|row| row.0).collect::<Vec<_>>();
+            let list = variable_list(&handle, ids, move |id| -> AnyElement {
+                if id != ElementId(10) {
+                    return div().h(40.).into();
+                }
+                let pos = data.borrow().iter().position(|row| row.0 == id).unwrap();
+                let value = data.borrow()[pos].1.clone();
+                let rows = data.clone();
+                input()
+                    .id(owner)
+                    .value(value)
+                    .on_change(move |s| rows.borrow_mut()[pos].1 = s.to_owned())
+                    .into()
+            })
+            .w(240.)
+            .h(120.);
+            div().child(dialog("Edit", list).open(open))
+        };
+        let mut p = Presenter::with_root(size, view(true));
+        p.layout(size).unwrap();
+        p.paint();
+        p.set_focused_element(Some(owner));
+        assert!(
+            p.with_event_context(|root, cx| root
+                .handle_text_input_command(cx, &TextInputCommand::BeginComposition("pin".into())))
+                .0
+        );
+        assert_eq!(data.borrow()[0].1, "pin");
+
+        let mut app = AppContext::new();
+        if deleted {
+            data.borrow_mut().clear();
+        } else {
+            data.borrow_mut().swap(0, 1);
+        }
+        app.request_rebuild();
+        p.rebuild_if_needed(&mut app, &mut |_| view(false));
+        p.layout(size).unwrap();
+        assert!(p.focused_element().is_none());
+        // Native cancellation can find an editor behind a closed dialog even
+        // when no new row was laid out.
+        if deleted {
+            assert!(element_by_id_mut(p.root_mut(), owner).is_none());
+            assert!(data.borrow().is_empty());
+        } else {
+            p.with_event_context(|root, cx| {
+                let editor = element_by_id_mut(root, owner).unwrap();
+                let focused = cx.focused.replace(owner);
+                assert!(editor.handle_text_input_command(cx, &TextInputCommand::CancelComposition));
+                *cx.focused = focused;
+            });
+            assert_eq!(data.borrow()[0].1, "B");
+            assert_eq!(data.borrow()[1].1, "");
+        }
+    }
+}
