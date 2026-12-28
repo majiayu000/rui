@@ -188,9 +188,9 @@ pub(super) fn parse(markup: &str) -> Result<Document, SvgError> {
         }
     };
     let mut shapes = Vec::new();
-    let style = apply_style(
+    if let Some(style) = apply_style(
         &root,
-        Style::default(),
+        &Style::default(),
         &[
             "width",
             "height",
@@ -199,9 +199,10 @@ pub(super) fn parse(markup: &str) -> Result<Document, SvgError> {
             "x",
             "y",
         ],
-    )?;
-    for child in &root.children {
-        walk(child, &style, &mut shapes)?;
+    )? {
+        for child in &root.children {
+            walk(child, &style, &mut shapes)?;
+        }
     }
     Ok(Document {
         width,
@@ -225,10 +226,9 @@ fn walk(node: &Node, parent: &Style, shapes: &mut Vec<Shape>) -> Result<(), SvgE
         "polyline" | "polygon" => &["points"],
         _ => return Err(node.error("this element is not supported")),
     };
-    let style = apply_style(node, parent.clone(), own)?;
-    if node.attribute("display").map(str::trim) == Some("none") {
+    let Some(style) = apply_style(node, parent, own)? else {
         return Ok(());
-    }
+    };
     if node.name == "g" {
         for child in &node.children {
             walk(child, &style, shapes)?;
@@ -355,7 +355,10 @@ fn push_shape(
 
 /// The element's presentation attributes and `style` over the inherited ones.
 /// `own` are the element's geometry attributes, read elsewhere.
-fn apply_style(node: &Node, mut style: Style, own: &[&str]) -> Result<Style, SvgError> {
+/// A node with `display: none` omits its entire subtree.
+fn apply_style(node: &Node, parent: &Style, own: &[&str]) -> Result<Option<Style>, SvgError> {
+    let mut style = parent.clone();
+    let mut hidden = false;
     let declarations = node
         .attribute("style")
         .into_iter()
@@ -380,8 +383,19 @@ fn apply_style(node: &Node, mut style: Style, own: &[&str]) -> Result<Style, Svg
         let error = |message: String| node.error(format!("{name}: {message}"));
         let value = value.trim();
         match name.as_str() {
-            "color" | "display" => {}
-            "transform" => style.transform = style.transform.then(transform(value).map_err(error)?),
+            "color" => {}
+            "display" if value.eq_ignore_ascii_case("none") => hidden = true,
+            "display"
+                if value.eq_ignore_ascii_case("inline") || value.eq_ignore_ascii_case("block") =>
+            {
+                hidden = false;
+            }
+            "display" => return Err(error(format!("{value:?} is not none, inline or block"))),
+            // Each declaration replaces the previous one on this node. Only
+            // the parent's transform and opacity accumulate across nodes.
+            "transform" => {
+                style.transform = parent.transform.then(transform(value).map_err(error)?)
+            }
             "fill" => style.fill = paint(value).map_err(error)?,
             "stroke" => style.stroke = paint(value).map_err(error)?,
             "stroke-width" => style.stroke_width = length(value).map_err(error)?,
@@ -402,7 +416,7 @@ fn apply_style(node: &Node, mut style: Style, own: &[&str]) -> Result<Style, Svg
                 }
             }
             "stroke-miterlimit" => style.miter_limit = number(value).map_err(error)?.max(1.0),
-            "opacity" => style.opacity *= unit(value).map_err(error)?,
+            "opacity" => style.opacity = parent.opacity * unit(value).map_err(error)?,
             "fill-opacity" => style.fill_opacity = unit(value).map_err(error)?,
             "stroke-opacity" => style.stroke_opacity = unit(value).map_err(error)?,
             "fill-rule" if value == "nonzero" => {}
@@ -413,7 +427,7 @@ fn apply_style(node: &Node, mut style: Style, own: &[&str]) -> Result<Style, Svg
             _ => return Err(node.error(format!("the attribute {name} is not supported"))),
         }
     }
-    Ok(style)
+    Ok((!hidden).then_some(style))
 }
 
 fn number(value: &str) -> Result<f32, String> {

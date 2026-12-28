@@ -534,3 +534,99 @@ fn a_size_override_only_replaces_the_zero_axis_it_targets() {
     assert_eq!(drawn(zero, height), None);
     assert_eq!(drawn(zero, |icon| icon.size((24.0, 24.0))), full);
 }
+
+#[test]
+fn tint_keeps_transparent_fills_and_strokes() {
+    let icon = r#"<svg viewBox="0 0 10 10">
+        <rect width="10" height="10" fill="transparent" stroke="transparent"/>
+        <rect x="2" y="2" width="6" height="6" fill="red" fill-opacity="0.5"/>
+    </svg>"#;
+    let session = mount(Size::new(20.0, 10.0), |_| {
+        div()
+            .flex_row()
+            .child(svg(icon))
+            .child(svg(icon).color(Color::BLUE.with_alpha(0.5)))
+    })
+    .expect("mount");
+    assert_eq!(
+        paths(session.primitives()),
+        [
+            (
+                Rgba::RED.with_alpha(0.5),
+                Bounds::from_xywh(2.0, 2.0, 6.0, 6.0)
+            ),
+            (
+                Rgba::BLUE.with_alpha(0.25),
+                Bounds::from_xywh(12.0, 2.0, 6.0, 6.0)
+            ),
+        ]
+    );
+}
+
+#[test]
+fn inline_display_controls_shapes_and_groups() {
+    let icon = r#"<svg viewBox="0 0 10 10">
+        <rect width="2" height="2" style="display:none"/>
+        <g style="display:none"><rect x="2" width="2" height="2" display="inline"/></g>
+        <rect x="4" width="2" height="2" style="display:inline" display="none"/>
+        <g display="none" style="display:none; display:inline">
+            <rect x="6" width="2" height="2" display="none" style="display:BLOCK"/>
+        </g>
+        <rect x="8" width="2" height="2" display="none" style="display:NONE"/>
+    </svg>"#;
+    let session = mount(Size::new(10.0, 10.0), |_| svg(icon)).expect("mount");
+    assert_eq!(
+        paths(session.primitives()),
+        [
+            (Rgba::BLACK, Bounds::from_xywh(4.0, 0.0, 2.0, 2.0)),
+            (Rgba::BLACK, Bounds::from_xywh(6.0, 0.0, 2.0, 2.0)),
+        ]
+    );
+}
+
+#[test]
+fn inline_display_can_hide_the_svg_root() {
+    let icon =
+        r#"<svg viewBox="0 0 10 10" style="display:none"><rect width="10" height="10"/></svg>"#;
+    let session =
+        mount(Size::new(10.0, 10.0), |_| Svg::parse(icon).expect("parse")).expect("mount");
+    assert_eq!(paths(session.primitives()), []);
+}
+
+#[test]
+fn inline_display_rejects_unsupported_values() {
+    let values = ["", "unknown", "none !important"];
+    let results = values.map(|value| {
+        let icon = format!(
+            r#"<svg viewBox="0 0 10 10"><rect width="2" height="2"
+                display="none" style="display:{value}"/></svg>"#
+        );
+        parse::parse(&icon)
+            .map(|doc| doc.shapes.len())
+            .map_err(|err| err.to_string())
+    });
+    assert_eq!(
+        results,
+        values.map(|value| Err(format!(
+            "svg <rect>: display: {value:?} is not none, inline or block"
+        )))
+    );
+}
+
+#[test]
+fn inline_opacity_and_transform_override_the_node_but_keep_the_parent() {
+    let icon = r#"<svg viewBox="0 0 20 20">
+        <g opacity="0.5" transform="translate(1 2)">
+            <rect width="2" height="2" opacity="0.5" transform="scale(2)"
+                  style="opacity:0.25;opacity:1;transform:scale(3)"/>
+        </g>
+    </svg>"#;
+    let session = mount(Size::new(20.0, 20.0), |_| svg(icon)).expect("mount");
+    assert_eq!(
+        paths(session.primitives()),
+        [(
+            Rgba::BLACK.with_alpha(0.5),
+            Bounds::from_xywh(1.0, 2.0, 6.0, 6.0)
+        )]
+    );
+}
