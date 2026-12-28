@@ -7,6 +7,127 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 #[test]
+fn dead_key_text_reaches_the_editor_as_one_insertion() {
+    use winit::event::ElementState;
+    use winit::keyboard::Key;
+
+    let id = ElementId(1);
+    let edits = Rc::new(RefCell::new(Vec::new()));
+    let seen = edits.clone();
+    let field = input().id(id).value("例").on_change(move |value| {
+        seen.borrow_mut().push(value.to_owned());
+    });
+    let mut presenter = Presenter::with_root(Size::new(200.0, 100.0), field);
+    presenter.set_focused_element(Some(id));
+    let mut app = AppContext::new();
+    let state = InputState::new(1.0);
+    for (text, repeated, expected) in [("´q", false, "例´q"), ("e\u{301}", true, "例´qe\u{301}")]
+    {
+        let key = state.keyboard_input(
+            &Key::Character("q".into()),
+            Some(&text.into()),
+            ElementState::Pressed,
+            repeated,
+        );
+        let OrderedInputEvent::WinitKeyText(event, full) = key else {
+            panic!("expected a key with its full text");
+        };
+        assert_eq!(event.is_repeat, repeated);
+        assert_eq!(event.char, text.chars().next());
+        assert!(dispatch_winit_key(&mut presenter, &mut app, true, &event, Some(&full)).0);
+        assert_eq!(
+            presenter.root().text_input_snapshot(id).unwrap().text(),
+            expected
+        );
+    }
+    assert_eq!(*edits.borrow(), ["例´q", "例´qe\u{301}"]);
+    for expected in ["例´q", "例"] {
+        assert!(dispatch_text_input_event_to(&mut presenter, id, &TextInputCommand::Undo).0);
+        assert_eq!(
+            presenter.root().text_input_snapshot(id).unwrap().text(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn key_text_preserves_shortcuts_and_non_editor_bindings() {
+    use crate::core::action::ActionId;
+    use crate::core::event::KeyCode;
+    use winit::event::ElementState;
+    use winit::keyboard::{Key, ModifiersState};
+
+    let id = ElementId(1);
+    let calls = Rc::new(Cell::new(0));
+    let seen = calls.clone();
+    let action = ActionId::custom("app.q");
+    let panel = ElementId(2);
+    let root = div()
+        .id(panel)
+        .on_action(action.clone(), move || seen.set(seen.get() + 1))
+        .child(input().id(id).value("a"));
+    let mut p = Presenter::with_root(Size::new(200.0, 100.0), root);
+    let mut app = AppContext::new();
+    let mut state = InputState::new(1.0);
+    for modifiers in [Modifiers::none(), Modifiers::ctrl(), Modifiers::meta()] {
+        app.keymap_mut()
+            .bind(KeyCode::Q, modifiers, action.clone())
+            .unwrap();
+    }
+    for (native, focus, expected, value) in [
+        (ModifiersState::empty(), panel, 1, "a"),
+        (ModifiersState::CONTROL, id, 2, "a"),
+        (ModifiersState::SUPER, id, 3, "a"),
+        (ModifiersState::empty(), id, 3, "a´q"),
+    ] {
+        p.set_focused_element(Some(focus));
+        state.translate(&WindowEvent::ModifiersChanged(native.into()));
+        let key = state.keyboard_input(
+            &Key::Character("q".into()),
+            Some(&"´q".into()),
+            ElementState::Pressed,
+            false,
+        );
+        let OrderedInputEvent::WinitKeyText(event, full) = key else {
+            panic!("expected a key with its full text");
+        };
+        assert!(dispatch_winit_key(&mut p, &mut app, true, &event, Some(&full)).0);
+        assert_eq!(calls.get(), expected);
+        assert_eq!(p.root().text_input_snapshot(id).unwrap().text(), value);
+    }
+}
+
+#[test]
+fn single_scalar_and_key_release_keep_their_original_routes() {
+    use winit::event::ElementState::{Pressed, Released};
+    use winit::keyboard::{Key, NamedKey};
+
+    let id = ElementId(1);
+    let submits = Rc::new(Cell::new(0));
+    let seen = submits.clone();
+    let field = input().id(id).on_submit(move |_| seen.set(seen.get() + 1));
+    let mut p = Presenter::with_root(Size::new(200.0, 100.0), field);
+    p.set_focused_element(Some(id));
+    let mut app = AppContext::new();
+    let state = InputState::new(1.0);
+    for (logical, text, pressed, ch) in [
+        (Key::Character("💻".into()), "💻", Pressed, Some('💻')),
+        (Key::Character("q".into()), "´q", Released, Some('´')),
+        (Key::Named(NamedKey::Enter), "\r", Pressed, None),
+    ] {
+        let key = state.keyboard_input(&logical, Some(&text.into()), pressed, false);
+        let OrderedInputEvent::Key { is_down, event } = key else {
+            panic!("expected a regular key event");
+        };
+        assert_eq!(is_down, pressed.is_pressed());
+        assert_eq!(event.char, ch);
+        dispatch_winit_key(&mut p, &mut app, is_down, &event, None);
+        assert_eq!(p.root().text_input_snapshot(id).unwrap().text(), "💻");
+    }
+    assert_eq!(submits.get(), 1);
+}
+
+#[test]
 fn composition_updates_then_commits_once_in_the_focused_input() {
     let id = ElementId(1);
     let mut presenter = Presenter::with_root(Size::new(200.0, 100.0), input().id(id).value("例"));
@@ -361,13 +482,13 @@ fn text_input_stays_inside_a_new_modal_before_paint() {
                 assert!(session.release_if_focus_changed(p, Some(FIELD)).0);
                 assert_eq!(text(p, PAGE), "");
                 assert_eq!(p.focused_element(), Some(FIELD));
-                assert!(dispatch_winit_key(p, app, true, &typed).0);
+                assert!(dispatch_winit_key(p, app, true, &typed, None).0);
                 assert_eq!(text(p, FIELD), "x");
             } else {
                 assert_eq!(p.focused_element(), Some(PAGE));
                 let before = if composing { "p" } else { "" };
-                assert!(!dispatch_winit_key(p, app, true, &typed).0);
-                dispatch_winit_key(p, app, true, &paste);
+                assert!(!dispatch_winit_key(p, app, true, &typed, None).0);
+                dispatch_winit_key(p, app, true, &paste, None);
                 assert!(
                     !session
                         .dispatch(p, &Ime::Preedit("pin".into(), Some((0, 1))))
@@ -389,7 +510,7 @@ fn text_input_stays_inside_a_new_modal_before_paint() {
         assert_eq!(text(&p, FIELD), if focus_requested { "x好" } else { "好" });
         frame(&mut p, &mut app, false, |_, _| {});
         assert_eq!(p.focused_element(), Some(PAGE));
-        assert!(dispatch_winit_key(&mut p, &mut app, true, &typed).0);
+        assert!(dispatch_winit_key(&mut p, &mut app, true, &typed, None).0);
         assert_eq!(text(&p, PAGE), "x");
     }
 }
@@ -441,7 +562,7 @@ fn check_inactive_toolbar_input(read_only: bool) {
         app.queue_menu_action(StandardAction::Paste.into());
         p.dispatch_menu_actions(&mut app);
         let pasted = text(&p);
-        dispatch_winit_key(&mut p, &mut app, true, &key);
+        dispatch_winit_key(&mut p, &mut app, true, &key, None);
         let typed = text(&p);
         ime.dispatch(&mut p, &Ime::Preedit("p".into(), Some((0, 1))));
         let composing = text(&p);

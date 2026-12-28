@@ -408,6 +408,7 @@ impl NativeFileDrag {
 
 enum QueuedEvent {
     Platform(PlatformWindowEvent),
+    Key(OrderedInputEvent),
     Ime(Ime),
     FileDrag(FileDragEvent),
 }
@@ -457,6 +458,13 @@ where
         }
         if let WindowEvent::Ime(event) = event {
             self.events.push(QueuedEvent::Ime(event.clone()));
+        } else if let WindowEvent::KeyboardInput { event, .. } = event {
+            self.events.push(QueuedEvent::Key(self.input.keyboard_input(
+                &event.logical_key,
+                event.text.as_ref(),
+                event.state,
+                event.repeat,
+            )));
         } else if let Some(event) = self.input.translate(event) {
             self.events.push(QueuedEvent::Platform(event));
         }
@@ -484,6 +492,11 @@ where
         for event in std::mem::take(&mut self.events) {
             let event = match event {
                 QueuedEvent::Platform(event) => event,
+                QueuedEvent::Key(event) => {
+                    context.mark_redraw_from(RedrawSource::PlatformInput);
+                    ordered.push(event);
+                    continue;
+                }
                 QueuedEvent::Ime(event) => {
                     context.mark_redraw_from(RedrawSource::PlatformInput);
                     append_winit_ime(event, &mut ordered);
@@ -655,6 +668,7 @@ fn dispatch_winit_key<E: Element>(
     context: &mut AppContext,
     is_down: bool,
     event: &KeyEvent,
+    text: Option<&str>,
 ) -> (bool, bool) {
     // As on macOS, a typed character goes to a focused text input
     // as text instead of as a key press.
@@ -668,7 +682,7 @@ fn dispatch_winit_key<E: Element>(
         return dispatch_text_input_event_to(
             presenter,
             target,
-            &TextInputCommand::InsertText(ch.to_string()),
+            &TextInputCommand::InsertText(text.map_or_else(|| ch.to_string(), str::to_owned)),
         );
     }
     dispatch_key(presenter, context, is_down, event)
@@ -723,7 +737,12 @@ fn dispatch_events<E: Element>(
             }
             OrderedInputEvent::Key { is_down, event } => {
                 let (handled, redraw_requested) =
-                    dispatch_winit_key(presenter, context, *is_down, event);
+                    dispatch_winit_key(presenter, context, *is_down, event, None);
+                (handled, redraw_requested, RedrawSource::PlatformInput)
+            }
+            OrderedInputEvent::WinitKeyText(event, text) => {
+                let (handled, redraw_requested) =
+                    dispatch_winit_key(presenter, context, true, event, Some(text));
                 (handled, redraw_requested, RedrawSource::PlatformInput)
             }
             OrderedInputEvent::WinitFocus(focused) => {
