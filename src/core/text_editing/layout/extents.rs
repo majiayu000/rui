@@ -20,15 +20,24 @@ impl TextEditLayout {
             .filter(|cluster| cluster.line_index == line_index)
             .collect();
         clusters.sort_by_key(|cluster| cluster.byte_start);
+        let mut clusters = clusters.into_iter().peekable();
         let (line_start, line_end) = (line.range.start(), line.range.end());
         let mut extents = Vec::with_capacity(lengths.len());
         let mut start = line_start;
         let mut previous_end = 0.0;
         for length in lengths {
             let end = start + usize::from(*length);
+            // Character starts advance, but overlapping clusters can end out of order.
+            // Keep the first covering cluster until the character moves past it.
+            while clusters
+                .peek()
+                .is_some_and(|cluster| cluster.byte_end <= start)
+            {
+                clusters.next();
+            }
             let cluster = clusters
-                .iter()
-                .find(|cluster| cluster.byte_start <= start && start < cluster.byte_end);
+                .peek()
+                .filter(|cluster| cluster.byte_start <= start);
             let extent = match cluster {
                 _ if start >= line_end => (line.size.width, 0.0),
                 Some(cluster) => {
@@ -78,6 +87,53 @@ mod tests {
         assert_eq!(
             layout.character_extents(0, &[3, 2]),
             [(0.0, 12.0), (12.0, 12.0)]
+        );
+    }
+
+    #[test]
+    fn rtl_characters_share_a_cluster_in_reverse_visual_order() {
+        let mut layout = TextEditLayout::new("אבx", 10.0, 20.0);
+        let mut pair = layout.clusters[0];
+        pair.byte_end = "אב".len();
+        pair.x_offset = 30.0;
+        pair.advance_width = -20.0;
+        pair.rtl = true;
+        let mut last = layout.clusters[2];
+        last.x_offset = 0.0;
+        layout.clusters = vec![last, pair];
+
+        assert_eq!(
+            layout.character_extents(0, &[2, 2, 1]),
+            [(20.0, 10.0), (10.0, 10.0), (0.0, 10.0)]
+        );
+    }
+
+    #[test]
+    fn first_covering_cluster_wins_and_gaps_keep_the_previous_edge() {
+        let mut layout = TextEditLayout::new("abcdefg", 10.0, 20.0);
+        let mut overlapping = layout.clusters[1];
+        overlapping.byte_end = 5;
+        overlapping.x_offset = 20.0;
+        overlapping.advance_width = 40.0;
+        // Two clusters start at b. A shorter cluster for c ends inside the longer one.
+        layout.clusters = vec![
+            layout.clusters[1],
+            overlapping,
+            layout.clusters[2],
+            layout.clusters[6],
+        ];
+
+        assert_eq!(
+            layout.character_extents(0, &[1; 7]),
+            [
+                (0.0, 0.0),
+                (10.0, 10.0),
+                (30.0, 10.0),
+                (40.0, 10.0),
+                (50.0, 10.0),
+                (60.0, 0.0),
+                (60.0, 10.0),
+            ]
         );
     }
 }
