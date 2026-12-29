@@ -77,7 +77,8 @@ impl View for GridView {
             canvas(move |bounds, painter| {
                 fixed_cells::paint(bounds, painter, cell_width, baseline, sentinel);
                 let grid = painted.borrow();
-                for (row, cells) in grid.cells.chunks_exact(COLUMNS).enumerate() {
+                let (rows, _) = grid.cells.as_chunks::<COLUMNS>();
+                for (row, cells) in rows.iter().enumerate() {
                     let y = bounds.y() + FIXTURE_HEIGHT + row as f32 * CELL_HEIGHT;
                     let mut column = 0;
                     // Paint the backgrounds of a glyph and its continuation cells
