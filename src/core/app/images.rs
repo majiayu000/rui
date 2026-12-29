@@ -92,14 +92,18 @@ enum Load {
     Failed(Arc<str>),
 }
 
+enum FirstBuild {
+    Tracked,
+    Untracked,
+    Consumed,
+}
+
 struct AssetEntry {
     /// Read by whoever builds an image of it, notified when it loads.
     marker: EntityId,
     load: Load,
     last_used: u64,
-    /// A caller outside a tracked render may still need the result. When the
-    /// decode lands, protect any root or child still waiting for it too.
-    awaiting_build: bool,
+    first_build: FirstBuild,
     /// Keeps the bytes, and so the address that keys them, alive.
     _asset: ImageAsset,
 }
@@ -135,9 +139,11 @@ impl AppContext {
         if let Some(entry) = self.images.entries.get_mut(&key) {
             entry.last_used = tick;
             if matches!(entry.load, Load::Loading) {
-                entry.awaiting_build |= !self.recording;
+                if !self.recording {
+                    entry.first_build = FirstBuild::Untracked;
+                }
             } else {
-                entry.awaiting_build = false;
+                entry.first_build = FirstBuild::Consumed;
             }
             let (marker, load) = (entry.marker, entry.load.clone());
             self.record_read(marker);
@@ -157,7 +163,11 @@ impl AppContext {
                 marker,
                 load: Load::Loading,
                 last_used: tick,
-                awaiting_build: !self.recording,
+                first_build: if self.recording {
+                    FirstBuild::Tracked
+                } else {
+                    FirstBuild::Untracked
+                },
                 _asset: asset,
             },
         );
@@ -195,19 +205,9 @@ impl AppContext {
         marker: EntityId,
         decoded: Result<DecodedImage, String>,
     ) {
-        // Closing a window drops its placements before the next frame
-        // removes the corresponding views from the observer list.
-        let mut watched = self.observers.get(&marker).is_some_and(|views| {
-            views
-                .iter()
-                .filter_map(|view| self.placements.get(view))
-                .any(|placement| placement.strong_count() > 0)
-        });
-        self.for_each_window_frame(|frame| watched |= frame.root_reads.contains(&marker));
         let Some(entry) = self.images.entries.get_mut(key) else {
             return;
         };
-        entry.awaiting_build |= watched;
         entry.load = match decoded {
             Ok(image) => Load::Ready(Arc::new(image)),
             Err(error) => Load::Failed(error.into()),
@@ -215,6 +215,24 @@ impl AppContext {
         self.evict_images();
         // The next frame also releases views that lost their last placement.
         self.notify(marker);
+    }
+
+    // A view can disappear after decode but before it consumes the result.
+    // Check current readers under pressure instead of pinning a stale snapshot.
+    fn awaiting_image(&self, entry: &AssetEntry) -> bool {
+        match entry.first_build {
+            FirstBuild::Consumed => return false,
+            FirstBuild::Untracked => return true,
+            FirstBuild::Tracked => {}
+        }
+        let marker = entry.marker;
+        self.any_window_reads(marker)
+            || self.observers.get(&marker).is_some_and(|views| {
+                views
+                    .iter()
+                    .filter_map(|view| self.placements.get(view))
+                    .any(|placement| placement.strong_count() > 0)
+            })
     }
 
     fn evict_images(&mut self) {
@@ -227,7 +245,7 @@ impl AppContext {
                 .iter()
                 .filter_map(|(key, entry)| match &entry.load {
                     Load::Ready(image)
-                        if !entry.awaiting_build && Arc::strong_count(image) == 1 =>
+                        if Arc::strong_count(image) == 1 && !self.awaiting_image(entry) =>
                     {
                         Some((entry.last_used, key.clone(), image.pixels().len()))
                     }

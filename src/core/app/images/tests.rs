@@ -336,3 +336,24 @@ fn closing_a_window_protects_the_pending_image_only_for_remaining_placements() {
         );
     }
 }
+
+#[test]
+fn leaving_after_decode_before_first_rebuild_releases_the_image() {
+    let asset = ImageAsset::Bytes(png(6, 4).into());
+    let show = std::cell::Cell::new(true);
+    let mut session = crate::testing::mount(Size::new(200.0, 60.0), |cx| {
+        if show.get() {
+            div().child(cx.image(asset.clone()))
+        } else {
+            div()
+        }
+    })
+    .expect("mount");
+    session.run_until_parked();
+    assert_eq!(session.app_context().image_bytes(), 96);
+    show.set(false);
+    session.app_context_mut().request_rebuild();
+    session.frame().expect("leave before consuming the result");
+    session.app_context_mut().set_image_budget(0);
+    assert_eq!(session.app_context().image_bytes(), 0);
+}
