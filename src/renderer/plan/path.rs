@@ -154,8 +154,10 @@ impl PathGeometry {
             }
         }
         let margin = MARGIN;
+        // With no edges, all fill vertices projected to the same point.
+        let mut finite =
+            !self.edges.is_empty() || device(&vertices[0]).into_iter().all(f32::is_finite);
         // Reduce validity with the bounds so the loop need not branch per edge.
-        let mut finite = true;
         let mut bounds = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
         for &[x0, y0, x1, y1] in &self.edges {
             finite &= x0.is_finite() & x1.is_finite() & y0.is_finite() & y1.is_finite();

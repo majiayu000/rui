@@ -505,6 +505,10 @@ impl<T: Clone> FramePlanner<T> {
         clip: u32,
         scale_factor: [f32; 2],
     ) -> Result<(), RendererError> {
+        // A fill whose vertices all project to one point has no atlas cell or tiles.
+        if path.edges.is_empty() {
+            return Ok(());
+        }
         if let Some((slot, _, cell)) = self.place_path_sprite(path)? {
             return self.push_path_sprite(frame, slot, cell, color, clip, scale_factor);
         }
