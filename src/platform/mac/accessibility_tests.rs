@@ -465,6 +465,25 @@ fn tabs_and_text_areas_publish_their_native_roles() {
 }
 
 #[test]
+fn insertion_point_line_follows_the_active_caret() {
+    let value = "😀\n😀\n😀";
+    let starts = utf16_line_starts(value);
+    // Keep the selection fixed as the caret moves between UTF-8 byte offsets.
+    for (caret, expected_offset, expected_line) in [
+        (Some(4), 2, 0),
+        (Some(14), 8, 2),
+        (Some(9), 5, 1),
+        (None, 8, 2),
+    ] {
+        let (selection, offset) =
+            native_selection_and_caret(value, (4, 14), caret).expect("valid selection and caret");
+        assert_eq!(selection, NSRange::new(2, 6));
+        assert_eq!(offset, expected_offset);
+        assert_eq!(line_for_index(&starts, offset), expected_line);
+    }
+}
+
+#[test]
 fn text_area_lines_are_counted_in_utf16_units() {
     // "你好\n" is three UTF-16 units and "😀 ok\n" six (the emoji is a
     // surrogate pair): line 1 starts at 3, line 2 at 9.
