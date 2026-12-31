@@ -368,7 +368,9 @@ impl TextMeasureCache {
         !self.fonts.is_empty()
     }
 
-    #[inline]
+    // Called for every text laid out. With `#[inline]` alone, unrelated code
+    // elsewhere in the crate decided whether it was.
+    #[inline(always)]
     pub fn measure_single_line(
         &mut self,
         request: TextRequest<'_>,
