@@ -674,10 +674,8 @@ fn counted(
     body: fn(&mut BenchAppContext, bool),
 ) {
     let report = gpui::BenchReport::with_fps(120);
-    gpu_time::install();
     gpu_time::set_frame(gpu_time::OUTSIDE_SAMPLE);
     take_draws();
-    gpu_time::take();
     FRAMES_WITH_GLYPHS.store(0, Ordering::Relaxed);
     let platform = || {
         gpui::bench_platform(
@@ -691,6 +689,10 @@ fn counted(
     let mut gpu_sample = None;
     criterion.bench_function(name, |bencher| {
         if name != "startup" && gpu_sample.is_none() {
+            // Criterion visits filtered fixtures too. Only create the probe's Metal
+            // device and queue when this fixture actually samples GPU time.
+            gpu_time::install();
+            gpu_time::take();
             // A dedicated window runs the fixture once without the Criterion loop.
             let mut cx = BenchAppContext::new_with_platform_and_report(
                 platform(),
