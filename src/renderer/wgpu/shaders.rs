@@ -561,9 +561,7 @@ struct PathOut {
 @vertex
 fn path_draw_vertex(@builtin(vertex_index) vertex_id: u32,
                     @builtin(instance_index) instance_id: u32) -> PathOut {
-    // Coverage comes from the pixel's position, so a strip draws the same.
-    let unit_pos = vec2<f32>(f32(vertex_id & 1u), f32(vertex_id >> 1u));
-    let out = sprite_corner(unit_pos, refs[instance_id]);
+    let out = sprite_corner(unit_position(vertex_id), refs[instance_id]);
     return PathOut(out.position, refs[instance_id].index,
                    select(0u, out.clip, (out.kind & CROSSES_CLIP) != 0u), out.uv, out.color);
 }

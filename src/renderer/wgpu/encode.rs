@@ -1,5 +1,6 @@
 //! Encoding a planned frame into one render pass, and the retained copy.
 
+use super::path_staging::is_made;
 use super::{FRAME_UPLOAD_CHUNK_BYTES, ImageTexture};
 use super::{WgpuFrameStats, WgpuRenderer};
 use crate::core::geometry::{Bounds, Size};
@@ -241,20 +242,19 @@ impl WgpuRenderer {
         let pending = self.submitted_frame - self.completed_frame.load(Ordering::Acquire);
         let staged = pending < 3 && upload_size <= FRAME_UPLOAD_CHUNK_BYTES;
         let (paths, path_data, mut path_writes) = self.path_buffer(frame);
-        // Paths share the frame's chunk or go elsewhere, so they never make the
+        // Paths share the frame's chunk or go elsewhere, so they never make its
         // belt keep another.
         let path_bytes: usize = path_writes.parts.iter().map(|(_, bytes)| bytes.len()).sum();
         // The queue writes what stays even if the device refuses this frame's
-        // commands, a copy from either belt among them.
+        // commands, a copy from staging memory among them.
         let stage_paths = staged
             && !path_writes.queued
             && upload_size + path_bytes + 2 * wgpu::MAP_ALIGNMENT as usize
                 <= FRAME_UPLOAD_CHUNK_BYTES;
         let large = path_bytes > FRAME_UPLOAD_CHUNK_BYTES;
-        let own_belt = self.path_staging.prepare(&self.device, path_bytes, large)
-            && staged
-            && !path_writes.queued;
-        let queued = if stage_paths || own_belt {
+        let own_chunk =
+            self.path_staging.prepare(path_bytes, large) && staged && !path_writes.queued;
+        let queued = if stage_paths || own_chunk {
             path_writes.split_last()
         } else {
             std::mem::take(&mut path_writes.parts)
@@ -330,13 +330,6 @@ impl WgpuRenderer {
                 .frame_staging
                 .write_buffer(&mut encoder, &buffer, 0, size);
             write(upload.slice(..));
-            drop(upload);
-            // A lost device has no memory to map, so this one was there when
-            // the path buffer was made.
-            let most = self.device.limits().max_buffer_size;
-            if let Some(paths) = &mut self.paths {
-                paths.made = paths.buffer.size() <= most;
-            }
         } else {
             let mut upload = self
                 .queue
@@ -344,19 +337,20 @@ impl WgpuRenderer {
                 .ok_or_else(|| RendererError::render_failed("failed to stage the wgpu frame"))?;
             write(upload.slice(..));
         }
-        // After the frame's own data, as only that shows the device is there.
-        let belt = if stage_paths {
-            Some(&mut self.frame_staging)
-        } else if own_belt {
-            self.path_staging.belt()
-        } else {
-            None
-        };
-        if let Some(belt) = belt {
+        if stage_paths {
             for (offset, bytes) in path_writes.parts {
                 if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
-                    belt.write_buffer(&mut encoder, &paths, offset, size)
+                    self.frame_staging
+                        .write_buffer(&mut encoder, &paths, offset, size)
                         .copy_from_slice(bytes);
+                }
+            }
+        } else if own_chunk
+            && !(self.path_staging).write(&self.device, &mut encoder, &paths, path_writes.parts)
+        {
+            for (offset, bytes) in path_writes.parts {
+                if !bytes.is_empty() {
+                    self.queue.write_buffer(&paths, offset, bytes);
                 }
             }
         }
@@ -433,7 +427,7 @@ impl WgpuRenderer {
                         let (pipeline, vertices) = if solid {
                             (&self.solid_quad_pipeline, 4)
                         } else if !simple && frame.plan.only_paths(start, instances) {
-                            (&self.path_pipeline, 4)
+                            (&self.path_pipeline, 6)
                         } else {
                             (&self.sprite_pipeline, 6)
                         };
@@ -511,7 +505,6 @@ impl WgpuRenderer {
             copy.draw(0..3, 0..1);
         }
         self.frame_staging.finish();
-        self.path_staging.finish();
         self.queue.submit([encoder.finish()]);
         self.frame_staging.recall();
         self.path_staging.recall();
@@ -579,17 +572,18 @@ impl WgpuRenderer {
             .and_then(|mut paths| paths.keep_for(tiles, edges).then_some(paths));
         let paths = kept.unwrap_or_else(|| {
             let (tiles, edges, edges_at, size) = PathBuffer::layout(tiles, edges);
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rui paths"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             PathBuffer {
-                buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("rui paths"),
-                    size,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
+                made: is_made(&self.device, &self.queue, &buffer),
+                buffer,
                 tiles,
                 edges_at,
                 edges,
-                made: false,
                 kept: ArenaMark::default(),
                 idle_frames: 0,
             }

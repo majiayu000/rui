@@ -93,6 +93,24 @@ fn ring(center: f32, radius: f32, vertices: usize) -> std::sync::Arc<[PathVertex
         .collect()
 }
 
+/// A texture of 256 by 192 pixels.
+fn texture(renderer: &WgpuRenderer, usage: wgpu::TextureUsages) -> wgpu::Texture {
+    renderer.device().create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d {
+            width: 256,
+            height: 192,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: super::TARGET_FORMAT,
+        usage,
+        view_formats: &[],
+    })
+}
+
 #[test]
 fn a_refused_frame_leaves_the_kept_path_data_usable() {
     use std::sync::Arc;
@@ -121,20 +139,7 @@ fn a_refused_frame_leaves_the_kept_path_data_usable() {
                     .expect("control frame");
                 if frame == refused_at {
                     // It cannot be drawn into, so the submission is refused.
-                    let texture = renderer.device().create_texture(&wgpu::TextureDescriptor {
-                        label: None,
-                        size: wgpu::Extent3d {
-                            width: 256,
-                            height: 192,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format: super::TARGET_FORMAT,
-                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
-                        view_formats: &[],
-                    });
+                    let texture = texture(&renderer, wgpu::TextureUsages::TEXTURE_BINDING);
                     renderer
                         .render(&scene, &texture, viewport)
                         .expect("wgpu reports the texture itself");
@@ -174,20 +179,7 @@ fn paths_on_a_lost_device_fail_as_queue_writes_do() {
             .on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
                 *to.lock().unwrap() += &error.to_string();
             }));
-        let texture = renderer.device().create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 256,
-                height: 192,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: super::TARGET_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
+        let texture = texture(&renderer, wgpu::TextureUsages::RENDER_ATTACHMENT);
         for frame in 0..6 {
             let lost = frame >= 3;
             let paths = if lost { 1 + more } else { 1 };
@@ -276,24 +268,53 @@ fn frames_past_the_limits(adapter: &wgpu::Adapter) -> [bool; 9] {
                 });
             }
         }
-        let texture = renderer.device().create_texture(&wgpu::TextureDescriptor {
-            label: None,
-            size: wgpu::Extent3d {
-                width: 256,
-                height: 192,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: super::TARGET_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-        });
+        let texture = texture(&renderer, wgpu::TextureUsages::RENDER_ATTACHMENT);
         if frame <= 3 {
             let finished = wgpu::PollType::wait_indefinitely();
             renderer.device().poll(finished).expect("poll");
         }
         renderer.render(&scene, &texture, viewport).is_ok()
     })
+}
+
+/// While other work is still on the queue, a lost device keeps the frame's own
+/// memory mapped but makes no more, so the first chunk for paths is not there.
+#[test]
+fn a_device_lost_with_work_in_flight_leaves_the_paths_to_the_queue() {
+    let Some((_, mut renderer)) = renderers() else {
+        return;
+    };
+    let viewport = Size::new(256.0, 192.0);
+    let texture = texture(&renderer, wgpu::TextureUsages::RENDER_ATTACHMENT);
+    // One large frame: the next is the first to have a chunk of its own.
+    let scene = turning_and_kept_paths(&[], 150_000, 0);
+    renderer
+        .render(&scene, &texture, viewport)
+        .expect("a frame before the loss");
+    let finished = wgpu::PollType::wait_indefinitely();
+    renderer.device().poll(finished).expect("poll");
+    assert_eq!(renderer.path_staging.chunk(), 0);
+
+    let size = 1 << 26;
+    let buffers = [(); 2].map(|()| {
+        renderer.device().create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size,
+            usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+    });
+    let mut encoder = renderer
+        .device()
+        .create_command_encoder(&Default::default());
+    for at in 0..480 {
+        encoder.copy_buffer_to_buffer(&buffers[at % 2], 0, &buffers[1 - at % 2], 0, size);
+    }
+    renderer.queue().submit([encoder.finish()]);
+    renderer.device().destroy();
+    let scene = turning_and_kept_paths(&[], 150_000, 1);
+    renderer
+        .render(&scene, &texture, viewport)
+        .expect("a lost device refuses the frame without a word");
+    assert!(renderer.path_staging.chunk() > 0, "a chunk was asked for");
 }

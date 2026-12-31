@@ -278,7 +278,7 @@ impl WgpuRenderer {
             ("path_draw_vertex", "path_draw_fragment"),
             &[&layouts.sprites, &layouts.pages],
             blend,
-            wgpu::PrimitiveTopology::TriangleStrip,
+            wgpu::PrimitiveTopology::TriangleList,
         );
         let solid_quad_pipeline = pipeline(
             &device,
