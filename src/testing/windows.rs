@@ -12,7 +12,7 @@ use crate::core::presenter::Presenter;
 use crate::core::text_editing::TextInputEvent;
 use crate::core::view::View;
 use crate::core::window::{WindowId, WindowOptions};
-use crate::elements::element::{Element, PointerEvent, PointerEventKind};
+use crate::elements::element::{Element, PointerEvent, PointerEventKind, element_by_id};
 use crate::renderer::Scene;
 
 /// One window's presenter and build function, behind the type the runner stores.
@@ -153,8 +153,25 @@ where
         event: &TextInputEvent,
     ) -> Result<bool, HeadlessError> {
         self.dispatch_frame(cx, |presenter, cx| {
-            let (handled, redraw) = presenter
-                .with_event_context(|root, event_cx| root.handle_text_input_event(event_cx, event));
+            // A new modal can cover the focused editor before paint moves focus.
+            // Cancellation must still reach the editor that owns the marked text.
+            let overlays = if matches!(event, TextInputEvent::CancelComposition) {
+                None
+            } else {
+                presenter.with_input_scene(Scene::overlay_stack)
+            };
+            let (handled, redraw) = presenter.with_event_context(|root, event_cx| {
+                event_cx.set_overlays(overlays);
+                if let Some(modal) = event_cx.modal_scope() {
+                    let Some(target) = event_cx.focused_id() else {
+                        return false;
+                    };
+                    if !element_by_id(root, modal).is_some_and(|owner| owner.contains_id(target)) {
+                        return false;
+                    }
+                }
+                root.handle_text_input_event(event_cx, event)
+            });
             if handled || redraw {
                 cx.mark_redraw_from(RedrawSource::PlatformInput);
             }
