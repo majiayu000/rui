@@ -71,7 +71,15 @@ pub fn primitive_snapshot(
 ) -> Result<PrimitiveSnapshot, PrimitiveSnapshotError> {
     let mut lines = Vec::with_capacity(primitives.len());
     for (index, primitive) in primitives.iter().enumerate() {
-        lines.push(primitive_line(index, primitive)?);
+        let mut line = primitive_line(index, primitive, None)?;
+        // Pictures can't nest. Keep each recording's coordinates local to its offset.
+        if let Primitive::Picture { picture, .. } = primitive {
+            for (child_index, child) in picture.primitives().iter().enumerate() {
+                line.push_str("\n  ");
+                line.push_str(&primitive_line(child_index, child, Some(index))?);
+            }
+        }
+        lines.push(line);
     }
     Ok(PrimitiveSnapshot::new(lines.join("\n")))
 }
@@ -128,7 +136,11 @@ pub fn assert_primitive_snapshot_file(
     }
 }
 
-fn primitive_line(index: usize, primitive: &Primitive) -> Result<String, PrimitiveSnapshotError> {
+fn primitive_line(
+    index: usize,
+    primitive: &Primitive,
+    picture_index: Option<usize>,
+) -> Result<String, PrimitiveSnapshotError> {
     let line = match primitive {
         Primitive::Quad {
             bounds,
@@ -218,12 +230,14 @@ fn primitive_line(index: usize, primitive: &Primitive) -> Result<String, Primiti
             font_size,
             color,
         } => format!(
-            "primitive[{index}].glyph origin=({},{}) advance={} color={} font_size={}",
+            "primitive[{index}].glyph origin=({},{}) advance={} color={} font_size={} font_index={} glyph_id={}",
             f32_text(origin.x),
             f32_text(origin.y),
             f32_text(glyph.advance(*font_size)),
             rgba_text(*color),
-            f32_text(*font_size)
+            f32_text(*font_size),
+            glyph.font_index,
+            glyph.glyph_id
         ),
         Primitive::Image {
             bounds,
@@ -260,13 +274,13 @@ fn primitive_line(index: usize, primitive: &Primitive) -> Result<String, Primiti
             ),
             ImageSource::File(_) => {
                 return Err(PrimitiveSnapshotError::UnsupportedImageSource {
-                    index,
+                    index: picture_index.unwrap_or(index),
                     source: "file",
                 });
             }
             ImageSource::Texture(_) => {
                 return Err(PrimitiveSnapshotError::UnsupportedImageSource {
-                    index,
+                    index: picture_index.unwrap_or(index),
                     source: "texture",
                 });
             }
@@ -423,4 +437,33 @@ fn fnv64_text(data: &[u8]) -> String {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     format!("0x{hash:016x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::geometry::Point;
+    use crate::renderer::text::FontGlyph;
+
+    #[test]
+    fn primitive_snapshot_distinguishes_equal_width_glyphs_and_faces() {
+        let capture = |font_index, glyph_id, font_generation| {
+            primitive_snapshot(&[Primitive::Glyph {
+                glyph: FontGlyph {
+                    font_index,
+                    glyph_id,
+                    font_generation,
+                    advance: 0.5,
+                },
+                origin: Point::ZERO,
+                font_size: 16.0,
+                color: Rgba::WHITE,
+            }])
+            .expect("glyph snapshot")
+        };
+        let first = capture(2, 34, 1);
+        assert_ne!(first, capture(2, 35, 1));
+        assert_ne!(first, capture(3, 34, 1));
+        assert_eq!(first, capture(2, 34, 2));
+    }
 }
