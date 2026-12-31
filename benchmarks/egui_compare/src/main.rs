@@ -199,14 +199,12 @@ fn virtual_rows(ui: &mut egui::Ui, count: usize, selected: usize) {
 fn virtual_lists_keep_the_moving_selection_visible() {
     for count in [1_000, 100_000] {
         let ctx = egui::Context::default();
-        ctx.set_pixels_per_point(SCALE_FACTOR);
         for offset in 0..VISIBLE_ROWS {
-            let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, VIEWPORT.into())),
-                ..Default::default()
-            };
+            let input = frame_input(None);
             let selected = count / 2 + offset;
             let output = ctx.run_ui(input, |ui| virtual_rows(ui, count, selected));
+            assert_eq!(ctx.content_rect().size(), Vec2::from(VIEWPORT));
+            assert_eq!(output.pixels_per_point, SCALE_FACTOR);
             let highlight = output.shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Rect(r) if r.fill == hex(0x2d3748) => {
                     let visible = r.rect.intersect(shape.clip_rect);
@@ -268,6 +266,21 @@ fn quad_grid(ui: &mut egui::Ui, changed: usize) {
     }
 }
 
+// The window is already in points. A zoom change would resize its first frame.
+fn frame_input(time: Option<f64>) -> egui::RawInput {
+    let mut input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, VIEWPORT.into())),
+        time,
+        ..Default::default()
+    };
+    input
+        .viewports
+        .entry(input.viewport_id)
+        .or_default()
+        .native_pixels_per_point = Some(SCALE_FACTOR);
+    input
+}
+
 /// What one runtime keeps across frames: the egui context, the device and renderer.
 struct Harness {
     ctx: egui::Context,
@@ -323,11 +336,7 @@ impl Harness {
     }
 
     fn frame(&mut self, ui: impl FnMut(&mut egui::Ui)) {
-        let input = egui::RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, VIEWPORT.into())),
-            time: Some(self.start.elapsed().as_secs_f64()),
-            ..Default::default()
-        };
+        let input = frame_input(Some(self.start.elapsed().as_secs_f64()));
         let output = self.ctx.run_ui(input, ui);
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         for (id, deltas) in &output.textures_delta.set {
@@ -394,7 +403,6 @@ impl Harness {
 /// A context whose fonts are `faces`, tried in order.
 fn context(faces: &[Face]) -> egui::Context {
     let ctx = egui::Context::default();
-    ctx.set_pixels_per_point(SCALE_FACTOR);
     let mut fonts = FontDefinitions::empty();
     for &(name, path, index) in faces {
         let bytes = std::fs::read(path).unwrap_or_else(|_| panic!("{path} is a macOS system font"));
