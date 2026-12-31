@@ -147,18 +147,26 @@ where
             }
         }
 
+        let mut between_frames =
+            |context: &mut AppContext, held: &HeldEvents, window: Option<&MacWindow>| {
+                run_between_frames(
+                    context,
+                    held,
+                    iteration_started_at,
+                    || has_pending_event(&app),
+                    |cx| sync_frame_ticker(cx, &mut frame_ticker, window, profile_enabled),
+                )
+            };
+
         // Between ticks of a display-paced animation, events wait for the next
         // tick's frame. A frame drawn between ticks would reach the screen with
         // the tick's frame and one of them would be thrown away.
         if display_paced && !ticked {
             held_events.hold(windows.iter().map(|window| window.id()), polled.windows);
-            run_between_frames(
+            between_frames(
                 &mut context,
-                &mut frame_ticker,
+                &held_events,
                 windows.first().map(|window| window.mac_window()),
-                &app,
-                iteration_started_at,
-                profile_enabled,
             );
             if !context.is_running() {
                 break;
@@ -216,20 +224,24 @@ where
         if !context.is_running() {
             break;
         }
-        menus.sync(
-            &app,
-            &mut context,
-            windows.iter().map(|window| (window.id(), window.mac_window())),
-        );
+        let mut sync_menus = |context: &mut AppContext| {
+            menus.sync(
+                &app,
+                context,
+                windows
+                    .iter()
+                    .map(|window| (window.id(), window.mac_window())),
+            );
+        };
+        sync_menus(&mut context);
         run_path_prompts(&mut context);
-        run_between_frames(
+        if between_frames(
             &mut context,
-            &mut frame_ticker,
+            &held_events,
             windows.first().map(|window| window.mac_window()),
-            &app,
-            iteration_started_at,
-            profile_enabled,
-        );
+        ) {
+            sync_menus(&mut context);
+        }
         // Idle work may have quit.
         if !context.is_running() {
             break;
