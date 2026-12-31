@@ -8,8 +8,9 @@ use crate::core::accessibility::{
 };
 use crate::core::action::{ActionId, StandardAction, in_overlay};
 use crate::core::presenter::Presenter;
-use crate::core::text_editing::{TextInputCommand, TextInputEvent, TextSelection};
+use crate::core::text_editing::{TextInputCommand, TextInputEvent, TextSelection, Utf16TextRange};
 use crate::elements::element::{Element, EventContext};
+use crate::platform::frame_driver::dispatch_text_input_batch;
 
 /// What an assistive technology asked one element to do.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,16 +52,13 @@ impl AccessibilityRequest {
 /// fresh tree when none was published, and must offer the action. `platform`
 /// names the runner in the logs. Returns whether the request was handled and
 /// whether it asked for a redraw.
-pub(crate) fn dispatch_accessibility_request<E>(
+pub(crate) fn dispatch_accessibility_request<E: Element>(
     presenter: &mut Presenter<E>,
     id: ElementId,
     request: &AccessibilityRequest,
     retained_tree: Option<&AccessibilityTree>,
     platform: &str,
-) -> (bool, bool)
-where
-    E: Element,
-{
+) -> (bool, bool) {
     let Some((node, scope)) =
         current_accessibility_node(presenter, id, request, retained_tree, platform)
     else {
@@ -83,91 +81,92 @@ where
         AccessibilityRequest::SetTextSelection { anchor, focus } => {
             let command =
                 TextInputCommand::SetAccessibilitySelection(TextSelection::new(*anchor, *focus));
-            return edit_text(presenter, id, &command);
+            return edit_text(presenter, id, command);
         }
         AccessibilityRequest::ReplaceSelectedText(text) => {
-            return edit_text(presenter, id, &TextInputCommand::InsertText(text.clone()));
+            return edit_text(presenter, id, TextInputCommand::InsertText(text.clone()));
         }
     };
-    presenter.set_focused_element(Some(id));
-    let focus_redraw = sync_accessibility_focus(presenter);
-    match action {
-        AccessibilityAction::Activate => {
-            let (handled, redraw_requested) = presenter.with_event_context(|root, cx| {
-                scoped_action(root, cx, scope, &StandardAction::Activate.into())
-            });
-            (handled, focus_redraw || redraw_requested)
-        }
+    // Reject unusable values before changing focus. A focus change can end
+    // an unrelated editor's composition even if the action is then ignored.
+    let action = match action {
+        AccessibilityAction::Activate => StandardAction::Activate.into(),
         AccessibilityAction::SetValue => {
             let Some(value) = value else {
                 log::error!("{platform} accessibility SetValue request for {id:?} had no value");
                 return (false, false);
             };
-            // A range control takes a number, not text.
-            if node.a11y_numeric_value().is_some() {
-                let Some(number) = value.trim().parse::<f64>().ok().filter(|n| n.is_finite())
-                else {
-                    log::error!(
-                        "{platform} accessibility value {value:?} for {id:?} is not a number"
-                    );
-                    return (false, false);
-                };
-                let action = crate::core::action::accessibility_set_value_action(number);
-                let (handled, redraw_requested) = presenter
-                    .with_event_context(|root, cx| scoped_action(root, cx, scope, &action));
-                return (handled, focus_redraw || redraw_requested);
+            if node.a11y_numeric_value().is_none() {
+                presenter.set_focused_element(Some(id));
+                let focus_redraw = sync_accessibility_focus(presenter);
+                // Earlier events in this batch may have started or ended composition.
+                let composition_active = presenter
+                    .root()
+                    .text_input_snapshot(id)
+                    .is_some_and(|snapshot| snapshot.composition().is_some());
+                let (handled, redraw) = presenter.with_event_context(|root, cx| {
+                    (!composition_active
+                        || root.handle_text_input_event(cx, &TextInputEvent::CancelComposition))
+                        && scoped_action(root, cx, scope, &StandardAction::SelectAll.into())
+                        && root
+                            .handle_text_input_event(cx, &TextInputEvent::InsertText(value.clone()))
+                });
+                return (handled, focus_redraw || redraw);
             }
-            // Earlier events in this batch may have started or ended composition.
-            let composition_active = presenter
-                .root()
-                .text_input_snapshot(id)
-                .is_some_and(|snapshot| snapshot.composition().is_some());
-            let (handled, redraw_requested) = presenter.with_event_context(|root, cx| {
-                (!composition_active
-                    || root.handle_text_input_event(cx, &TextInputEvent::CancelComposition))
-                    && scoped_action(root, cx, scope, &StandardAction::SelectAll.into())
-                    && root.handle_text_input_event(cx, &TextInputEvent::InsertText(value.clone()))
-            });
-            (handled, focus_redraw || redraw_requested)
-        }
-        AccessibilityAction::ScrollForward
-        | AccessibilityAction::ScrollBackward
-        | AccessibilityAction::Increment
-        | AccessibilityAction::Decrement => {
-            let action = match action {
-                AccessibilityAction::ScrollForward => {
-                    crate::core::action::ACCESSIBILITY_SCROLL_FORWARD_ACTION
-                }
-                AccessibilityAction::ScrollBackward => {
-                    crate::core::action::ACCESSIBILITY_SCROLL_BACKWARD_ACTION
-                }
-                AccessibilityAction::Increment => {
-                    crate::core::action::ACCESSIBILITY_INCREMENT_ACTION
-                }
-                _ => crate::core::action::ACCESSIBILITY_DECREMENT_ACTION,
+            let Some(number) = value.trim().parse::<f64>().ok().filter(|n| n.is_finite()) else {
+                log::error!("{platform} accessibility value {value:?} for {id:?} is not a number");
+                return (false, false);
             };
-            let (handled, redraw_requested) = presenter.with_event_context(|root, cx| {
-                scoped_action(root, cx, scope, &ActionId::custom(action))
-            });
-            (handled, focus_redraw || redraw_requested)
+            crate::core::action::accessibility_set_value_action(number)
         }
-    }
-}
-
-/// Focus text input `id` and send it `command`.
-fn edit_text<E>(
-    presenter: &mut Presenter<E>,
-    id: ElementId,
-    command: &TextInputCommand,
-) -> (bool, bool)
-where
-    E: Element,
-{
+        AccessibilityAction::ScrollForward => {
+            ActionId::custom(crate::core::action::ACCESSIBILITY_SCROLL_FORWARD_ACTION)
+        }
+        AccessibilityAction::ScrollBackward => {
+            ActionId::custom(crate::core::action::ACCESSIBILITY_SCROLL_BACKWARD_ACTION)
+        }
+        AccessibilityAction::Increment => {
+            ActionId::custom(crate::core::action::ACCESSIBILITY_INCREMENT_ACTION)
+        }
+        AccessibilityAction::Decrement => {
+            ActionId::custom(crate::core::action::ACCESSIBILITY_DECREMENT_ACTION)
+        }
+    };
     presenter.set_focused_element(Some(id));
     let focus_redraw = sync_accessibility_focus(presenter);
-    let (handled, redraw_requested) =
-        presenter.with_event_context(|root, cx| root.handle_text_input_command(cx, command));
-    (handled, focus_redraw || redraw_requested)
+    let (handled, redraw) =
+        presenter.with_event_context(|root, cx| scoped_action(root, cx, scope, &action));
+    (handled, focus_redraw || redraw)
+}
+
+/// Keep ordinary insertion at the mark's end so a joined grapheme stays whole.
+fn edit_text<E: Element>(
+    presenter: &mut Presenter<E>,
+    id: ElementId,
+    mut command: TextInputCommand,
+) -> (bool, bool) {
+    presenter.set_focused_element(Some(id));
+    let focus_redraw = sync_accessibility_focus(presenter);
+    let (handled, redraw) = if let TextInputCommand::InsertText(text) = &mut command
+        && let Some(snapshot) = presenter.root().text_input_snapshot(id)
+        && let Some(mark) = snapshot.composition()
+        && snapshot.selection() != TextSelection::collapsed(mark.end())
+    {
+        let range = snapshot.selection().normalized_range();
+        let Ok(replacement_range) = Utf16TextRange::from_text_range(snapshot.text(), range) else {
+            return (false, focus_redraw);
+        };
+        let edit = TextInputCommand::InsertTextReplacing {
+            text: std::mem::take(text),
+            replacement_range,
+        };
+        // Native delivery maps the displayed range back through password masks.
+        let packet = (edit, None);
+        dispatch_text_input_batch(presenter, id, &packet.0, None, Some(&packet))
+    } else {
+        presenter.with_event_context(|root, cx| root.handle_text_input_command(cx, &command))
+    };
+    (handled, focus_redraw || redraw)
 }
 
 /// Ancestors may block the action. An ignored action must stop at the
@@ -245,17 +244,11 @@ fn current_accessibility_node<E: Element>(
     Some((node.clone(), scope))
 }
 
-fn sync_accessibility_focus<E>(presenter: &mut Presenter<E>) -> bool
-where
-    E: Element,
-{
-    let (_, redraw_requested) = presenter.with_event_context(|root, event_cx| {
-        root.dispatch_action(
-            event_cx,
-            &ActionId::custom(crate::core::action::SYNC_ACCESSIBILITY_FOCUS_ACTION),
-        )
-    });
-    redraw_requested
+fn sync_accessibility_focus<E: Element>(presenter: &mut Presenter<E>) -> bool {
+    let action = ActionId::custom(crate::core::action::SYNC_ACCESSIBILITY_FOCUS_ACTION);
+    presenter
+        .with_event_context(|root, cx| root.dispatch_action(cx, &action))
+        .1
 }
 
 #[cfg(test)]

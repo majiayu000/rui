@@ -213,3 +213,115 @@ fn a_rejected_cancellation_stops_before_select_all_or_insert() {
     assert!(!set_value(&mut ui, id, &published, "new"));
     assert!(ui.root().1);
 }
+
+#[test]
+fn replace_selected_text_uses_the_live_preedit_selection_and_keeps_one_undo() {
+    for (modal, multiline) in EDITORS {
+        let (mut ui, id) = editor(modal, multiline);
+        let original = AccessibilityRequest::SetTextSelection {
+            anchor: 4,
+            focus: 1,
+        };
+        assert!(dispatch_accessibility_request(&mut ui, id, &original, None, "test").0);
+        send_text(&mut ui, TextInputEvent::BeginComposition("中💻文".into()));
+        let published = ui.accessibility_tree().unwrap();
+        // Both requests arrive before the next publication. Select 💻 backward.
+        let select = AccessibilityRequest::SetTextSelection {
+            anchor: 8,
+            focus: 4,
+        };
+        let replace = AccessibilityRequest::ReplaceSelectedText("拼".into());
+        for request in [&select, &replace] {
+            assert!(
+                dispatch_accessibility_request(&mut ui, id, request, Some(&published), "test").0
+            );
+        }
+        let edited = ui.root().text_input_snapshot(id).unwrap();
+        assert_eq!(edited.text(), "b中拼文");
+        assert_eq!(edited.selection(), TextSelection::collapsed(7));
+        assert!(edited.composition().is_none());
+
+        let undo = TextInputCommand::Undo;
+        assert!(
+            ui.with_event_context(|root, cx| root.handle_text_input_command(cx, &undo))
+                .0
+        );
+        let restored = ui.root().text_input_snapshot(id).unwrap();
+        assert_eq!(restored.text(), "base");
+        assert_eq!(restored.selection(), TextSelection::new(4, 1));
+    }
+}
+
+#[test]
+fn replace_selected_text_uses_masked_display_offsets_during_preedit() {
+    for (end, expected) in [(3, "💻a中c"), (2, "💻a中👩‍💻c")] {
+        let id = ElementId::new();
+        let field = input()
+            .id(id)
+            .accessibility_label("Password")
+            .password()
+            .value("💻");
+        let mut ui = Presenter::with_root(SIZE, field);
+        ui.set_focused_element(Some(id));
+        ui.layout(SIZE).unwrap();
+        ui.paint();
+        ui.root_mut()
+            .apply_text_input_event(TextInputEvent::BeginComposition("a👩‍💻c".into()))
+            .unwrap();
+        let published = ui.accessibility_tree().unwrap();
+        let display = ui.root().text_input_snapshot(id).unwrap();
+        assert_eq!(display.text().chars().count(), 4);
+        let mask_bytes = display.text().len() / 4;
+        let select = AccessibilityRequest::SetTextSelection {
+            anchor: 2 * mask_bytes,
+            focus: end * mask_bytes,
+        };
+        let replace = AccessibilityRequest::ReplaceSelectedText("中".into());
+        for request in [&select, &replace] {
+            assert!(
+                dispatch_accessibility_request(&mut ui, id, request, Some(&published), "test").0
+            );
+        }
+        assert_eq!(ui.root().get_value(), expected);
+        let edited = ui.root().text_input_snapshot(id).unwrap();
+        assert!(edited.composition().is_none());
+        assert_eq!(edited.selection(), TextSelection::collapsed(3 * mask_bytes));
+    }
+}
+
+#[test]
+fn invalid_range_edits_leave_the_composing_editor_focused() {
+    let field = ElementId::new();
+    let volume = ElementId::new();
+    let level = Rc::new(Cell::new(40.0));
+    let changed = level.clone();
+    let root = div()
+        .child(input().id(field).accessibility_label("Name"))
+        .child(
+            crate::advanced_ui::Slider::new("Volume", 40.0)
+                .id(volume)
+                .on_change(move |value| changed.set(value)),
+        );
+    let mut ui = Presenter::with_root(SIZE, root);
+    ui.set_focused_element(Some(field));
+    ui.layout(SIZE).unwrap();
+    ui.paint();
+    sync_accessibility_focus(&mut ui);
+    begin_draft(&mut ui);
+    let tree = ui.accessibility_tree().unwrap();
+    for value in ["NaN", "inf", "-inf", "not a number"] {
+        assert!(!set_value(&mut ui, volume, &tree, value));
+        assert_eq!(ui.focused_element(), Some(field), "rejected {value}");
+        assert!(
+            ui.root()
+                .text_input_snapshot(field)
+                .unwrap()
+                .composition()
+                .is_some()
+        );
+        assert_eq!(level.get(), 40.0);
+    }
+    assert!(set_value(&mut ui, volume, &tree, " 75 "));
+    assert_eq!(ui.focused_element(), Some(volume));
+    assert_eq!(level.get(), 75.0);
+}
