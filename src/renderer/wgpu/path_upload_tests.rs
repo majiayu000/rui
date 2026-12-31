@@ -223,3 +223,70 @@ fn paths_on_a_lost_device_fail_as_queue_writes_do() {
         }
     }
 }
+
+/// A frame past the device's limits is refused, and so are later ones. Whether
+/// the queue or a belt takes those shows in what they return, which must not
+/// depend on how the paths among them are uploaded.
+#[test]
+fn staged_paths_leave_the_queue_as_queued_ones_do() {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else {
+        return;
+    };
+    let limits = wgpu::Limits {
+        max_buffer_size: 4 << 20,
+        max_storage_buffer_binding_size: 4 << 20,
+        ..Default::default()
+    };
+    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        required_limits: limits,
+        ..Default::default()
+    }))
+    .expect("a device of small limits");
+    device.on_uncaptured_error(std::sync::Arc::new(|_| {}));
+    let info = adapter.get_info();
+    let mut renderer =
+        WgpuRenderer::from_device(device, queue, info, Default::default()).expect("renderer");
+    let viewport = Size::new(256.0, 192.0);
+    let mut returned = Vec::new();
+    for frame in 0..9 {
+        let mut scene = Scene::new();
+        if !(3..6).contains(&frame) {
+            scene = turning_and_kept_paths(&[], 200, frame);
+        } else {
+            // No paths, so that they leave nothing in the queue themselves.
+            for at in 0..60_000 {
+                scene.insert(Primitive::Quad {
+                    bounds: Bounds::from_xywh((at % 250) as f32, (at / 250) as f32, 1.0, 1.0),
+                    background: Rgba::new(0.5, 0.3, 0.1, 0.5),
+                    border_color: Rgba::TRANSPARENT,
+                    border_widths: Edges::ZERO,
+                    corner_radii: Corners::ZERO,
+                });
+            }
+        }
+        let texture = renderer.device().create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 192,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: super::TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        if frame <= 3 {
+            let finished = wgpu::PollType::wait_indefinitely();
+            renderer.device().poll(finished).expect("poll");
+        }
+        returned.push(renderer.render(&scene, &texture, viewport).is_ok());
+    }
+    // The first small frame after them is staged; its end is never told, so
+    // the queue takes the others, and says that the frame buffer is not there.
+    let expected = [true, true, true, false, false, false, true, false, false];
+    assert_eq!(returned, expected);
+}

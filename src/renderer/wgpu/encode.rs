@@ -100,6 +100,25 @@ struct PathWrites<'a> {
     queued: bool,
 }
 
+impl<'a> PathWrites<'a> {
+    /// Splits off the end of what is to be staged, for the queue. If the device
+    /// refuses the frame, writes left in the queue are submitted without it, and
+    /// tell when earlier frames are done. That decides how later ones upload.
+    fn split_last(&mut self) -> [(u64, &'a [u8]); 2] {
+        const LAST: usize = PathBuffer::EDGE;
+        let mut split = [(0, &[][..]); 2];
+        if let Some((offset, bytes)) = (self.parts.iter_mut())
+            .rev()
+            .find(|(_, bytes)| !bytes.is_empty())
+        {
+            let (staged, last) = bytes.split_at(bytes.len() - LAST);
+            split[0] = (*offset + staged.len() as u64, last);
+            *bytes = staged;
+        }
+        split
+    }
+}
+
 /// Lay out a binding and keep its source slice for a single copy to staging.
 /// A binding may not be empty, even if no instance will read it.
 fn reserve<'a, T: Pod>(end: &mut usize, values: &'a [T]) -> ((u64, u64), &'a [u8]) {
@@ -221,7 +240,7 @@ impl WgpuRenderer {
         // those chunks can come back, so the renderer does not retain more.
         let pending = self.submitted_frame - self.completed_frame.load(Ordering::Acquire);
         let staged = pending < 3 && upload_size <= FRAME_UPLOAD_CHUNK_BYTES;
-        let (paths, path_data, path_writes) = self.path_buffer(frame);
+        let (paths, path_data, mut path_writes) = self.path_buffer(frame);
         // Paths share the frame's chunk or go elsewhere, so they never make the
         // belt keep another.
         let path_bytes: usize = path_writes.parts.iter().map(|(_, bytes)| bytes.len()).sum();
@@ -235,11 +254,14 @@ impl WgpuRenderer {
         let own_belt = self.path_staging.prepare(&self.device, path_bytes, large)
             && staged
             && !path_writes.queued;
-        if !stage_paths && !own_belt {
-            for (offset, bytes) in path_writes.parts {
-                if !bytes.is_empty() {
-                    self.queue.write_buffer(&paths, offset, bytes);
-                }
+        let queued = if stage_paths || own_belt {
+            path_writes.split_last()
+        } else {
+            std::mem::take(&mut path_writes.parts)
+        };
+        for (offset, bytes) in queued {
+            if !bytes.is_empty() {
+                self.queue.write_buffer(&paths, offset, bytes);
             }
         }
 
