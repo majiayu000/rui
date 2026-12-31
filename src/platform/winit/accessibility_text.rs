@@ -6,6 +6,7 @@
 use crate::core::accessibility::AccessibilityNode;
 use crate::core::text_editing::TextInputGeometry;
 use accesskit::{Node, NodeId, Rect, Role, TextDirection, TextPosition, TextSelection};
+use unicode_bidi::{Direction, ParagraphBidiInfo};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Mixed into an input's id before hashing it, so its runs' ids are spread
@@ -70,8 +71,8 @@ pub(super) fn text_runs(
     (nodes, selection)
 }
 
-/// Give run `line` its line's bounds and each character its left edge and
-/// width from the run's left edge.
+/// Give the run its bounds and each character its position and advance
+/// measured in the run's direction.
 fn place_characters(out: &mut Node, geometry: &TextInputGeometry, line: usize, lengths: &[u8]) {
     let layout = geometry.layout();
     let text_line = layout.lines()[line];
@@ -88,9 +89,27 @@ fn place_characters(out: &mut Node, geometry: &TextInputGeometry, line: usize, l
         f64::from(x + right),
         f64::from(y + text_line.measured_size().height),
     ));
-    // Each position is a left edge, right-to-left characters included.
-    out.set_text_direction(TextDirection::LeftToRight);
-    out.set_character_positions(extents.iter().map(|(left, _)| *left).collect::<Vec<_>>());
+    // Only a single, uniformly RTL line uses a right-edge origin. Check the
+    // initial caret first so left-to-right layouts skip the bidi pass.
+    let rtl = layout.lines().len() == 1
+        && layout
+            .caret_for_offset(0)
+            .is_ok_and(|caret| caret.position.x > text_line.origin().x)
+        && ParagraphBidiInfo::new(layout.text(), None).direction() == Direction::Rtl;
+    out.set_text_direction(if rtl {
+        TextDirection::RightToLeft
+    } else {
+        TextDirection::LeftToRight
+    });
+    let positions = extents
+        .iter()
+        .map(
+            |&(left, width)| {
+                if rtl { right - (left + width) } else { left }
+            },
+        )
+        .collect::<Vec<_>>();
+    out.set_character_positions(positions);
     out.set_character_widths(extents.iter().map(|(_, width)| *width).collect::<Vec<_>>());
 }
 
@@ -179,6 +198,69 @@ fn position(runs: &[Run], offset: usize) -> TextPosition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accesskit_carets_follow_the_shaped_input_in_both_directions() {
+        use crate::core::text_editing::TextRange;
+        use crate::core::{ElementId, Presenter, Size};
+        use crate::elements::input;
+        use crate::platform::accessibility_request::{
+            AccessibilityRequest, dispatch_accessibility_request,
+        };
+        use crate::platform::winit::accessibility::text_geometry;
+        use crate::platform::winit::accessibility_tree::tree_update;
+        use accesskit::TextDirection::{LeftToRight, RightToLeft};
+
+        for (value, direction) in [
+            ("שלום", RightToLeft),
+            ("مرحبا", RightToLeft),
+            ("א", RightToLeft),
+            ("ab", LeftToRight),
+        ] {
+            let id = ElementId(1);
+            let size = Size::new(400.0, 40.0);
+            let mut presenter = Presenter::with_root(
+                size,
+                input()
+                    .id(id)
+                    .w(360.0)
+                    .accessibility_label("Text")
+                    .value(value),
+            );
+            let focus = AccessibilityRequest::Focus(true);
+            assert!(dispatch_accessibility_request(&mut presenter, id, &focus, None, "winit").0);
+            presenter.layout(size).expect("layout");
+            presenter.paint();
+
+            let tree = presenter.accessibility_tree().expect("accessibility tree");
+            let text = text_geometry(&presenter, &tree);
+            let update = tree_update(&tree, &text, "Editing", 1.0);
+            let read = accesskit_consumer::Tree::new(update, true);
+            let field = read.state().focus().expect("focused input");
+            let run = field.children().next().expect("text run");
+            assert_eq!(run.text_direction(), Some(direction), "{value:?}");
+            let offsets = value
+                .char_indices()
+                .map(|(byte, _)| byte)
+                .chain([value.len()]);
+            for (index, byte) in offsets.enumerate() {
+                let caret = field
+                    .text_position_from_global_usv_index(index)
+                    .expect("in the input")
+                    .to_degenerate_range();
+                let (_, drawn) = text[&id]
+                    .first_bounds_for_range(TextRange::ordered(byte, byte))
+                    .expect("valid boundary")
+                    .expect("drawn caret");
+                let x = caret.bounding_boxes()[0].x0;
+                assert!(
+                    (x - f64::from(drawn.x())).abs() < 0.01,
+                    "{value:?} at {byte}: {x} vs {}",
+                    drawn.x()
+                );
+            }
+        }
+    }
 
     fn offsets(value: &str, offset: usize) -> (usize, usize) {
         let runs = lines(1, value);
