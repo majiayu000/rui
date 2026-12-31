@@ -409,6 +409,7 @@ where
                 &mut self.root,
                 &self.taffy,
                 self.root_bounds,
+                self.laid_out_viewport,
                 &self.scene,
                 &accessibility,
             );
