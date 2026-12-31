@@ -230,7 +230,7 @@ impl Splitter {
             if let Some(handler) = &self.on_change {
                 handler(position);
             }
-            cx.request_redraw();
+            cx.request_layout();
         }
         true
     }
@@ -274,7 +274,9 @@ impl Element for Splitter {
             .map(|child| child.layout(cx))
             .collect();
         let horizontal = self.axis == SplitAxis::Horizontal;
-        let at = self.current_position();
+        // Let flex layout fit the requested pane to this frame's available
+        // space. The previous paint's extent can be stale in either direction.
+        let at = self.position.clamp(self.min, self.max);
         let along = |length: Dimension| {
             if horizontal {
                 Size {
@@ -310,11 +312,15 @@ impl Element for Splitter {
             ..Default::default()
         };
         let fail = |err| panic!("failed to create splitter layout node: {err}");
+        let mut first_style = pane_style(along(Dimension::Length(at)), 0.0);
+        first_style.flex_shrink = 1.0;
+        if horizontal {
+            first_style.min_size.width = Dimension::Length(self.min);
+        } else {
+            first_style.min_size.height = Dimension::Length(self.min);
+        }
         let first = cx
-            .new_with_children(
-                pane_style(along(Dimension::Length(at)), 0.0),
-                &contents[..1],
-            )
+            .new_with_children(first_style, &contents[..1])
             .unwrap_or_else(fail);
         let divider = cx
             .new_leaf(pane_style(along(Dimension::Length(DIVIDER)), 0.0))
@@ -353,7 +359,9 @@ impl Element for Splitter {
                 .content_node(index)
                 .and_then(|node| pane_cx.child_bounds(node))
                 .unwrap_or(pane);
+            pane_cx.scene.push_layer(pane);
             self.children[index].paint(&mut pane_cx.with_bounds(content));
+            pane_cx.scene.pop_layer();
         }
 
         let divider = self.divider_bounds(bounds);
@@ -498,13 +506,31 @@ impl Element for Splitter {
         let is_move = matches!(event.kind, PointerEventKind::Move);
         let mut handled = false;
         for index in (0..2).rev() {
-            let mut pane_cx = cx.with_bounds(panes[index]);
+            let pane = panes[index];
+            let mut pane_cx = cx.with_bounds(pane);
             let content = self
                 .content_node(index)
                 .and_then(|node| pane_cx.child_bounds(node))
-                .unwrap_or(panes[index]);
-            handled |=
-                self.children[index].handle_pointer_event(&mut pane_cx.with_bounds(content), event);
+                .unwrap_or(pane);
+            let child = &mut self.children[index];
+            // A press on blank space has no window dismiss pass. Let a popup
+            // see it as outside without making the clipped anchor clickable.
+            if matches!(event.kind, PointerEventKind::Down)
+                && pane_cx.hit_target().is_none()
+                && !pane.contains(event.position)
+                && pane_cx
+                    .overlays()
+                    .iter()
+                    .any(|overlay| overlay.light_dismiss && child.contains_id(overlay.owner))
+            {
+                child.handle_pointer_event(
+                    &mut pane_cx.with_bounds(content).for_blur_dispatch(),
+                    event,
+                );
+                continue;
+            }
+            handled |= child
+                .handle_pointer_event(&mut pane_cx.with_bounds_and_hit_clip(content, pane), event);
             if handled && !is_move {
                 break;
             }
@@ -513,9 +539,9 @@ impl Element for Splitter {
     }
 
     fn handle_scroll_event(&mut self, cx: &mut EventContext, event: &ScrollEvent) -> bool {
-        let panes = self.pane_bounds(cx.bounds(), |node| cx.child_bounds(node));
+        let panes = self.pane_bounds(cx.layout_bounds(), |node| cx.child_bounds(node));
         (0..2).rev().any(|index| {
-            let mut pane_cx = cx.with_bounds(panes[index]);
+            let mut pane_cx = cx.with_bounds_and_hit_clip(panes[index], panes[index]);
             let content = self
                 .content_node(index)
                 .and_then(|node| pane_cx.child_bounds(node))
