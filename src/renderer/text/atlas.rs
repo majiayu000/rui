@@ -195,7 +195,7 @@ impl GlyphAtlas {
         Self::check_size(width, height)?;
         match self.allocate_in_pages(width, height) {
             Some(slot) => Ok(slot),
-            None => self.add_page(width, height),
+            None => self.add_page(width, height, 0),
         }
     }
 
@@ -223,11 +223,16 @@ impl GlyphAtlas {
     }
 
     /// A new page sized for the allocation, within the byte budget.
-    fn add_page(&mut self, width: u32, height: u32) -> Result<AtlasSlot, RendererResourceError> {
+    fn add_page(
+        &mut self,
+        width: u32,
+        height: u32,
+        other_bytes: usize,
+    ) -> Result<AtlasSlot, RendererResourceError> {
         let page_width = self.page_size.max(width + ATLAS_PADDING);
         let page_height = self.page_size.max(height + ATLAS_PADDING);
         let requested_bytes = page_width as usize * page_height as usize * self.bytes_per_pixel;
-        let active_bytes = self.byte_size();
+        let active_bytes = self.byte_size() + other_bytes;
         if active_bytes
             .checked_add(requested_bytes)
             .is_none_or(|bytes| bytes > self.max_bytes)
@@ -261,20 +266,12 @@ impl GlyphAtlas {
         }
     }
 
-    /// The least recently drawn page that no frame after `completed`, nor the
-    /// current `frame`, drew from, emptied for reuse.
-    fn evict(&mut self, completed: u64, frame: u64) -> Option<usize> {
-        let (index, page) = self
-            .pages
-            .iter_mut()
-            .enumerate()
-            .filter(|(_, page)| page.last_used <= completed && page.last_used < frame)
-            .min_by_key(|(_, page)| page.last_used)?;
+    fn clear_page(&mut self, index: usize) {
+        let page = &mut self.pages[index];
         page.shelves.clear();
         page.next_y = 0;
         page.generation += 1;
         self.cleared.push(index);
-        Some(index)
     }
 
     fn clear(&mut self) {
@@ -493,7 +490,9 @@ impl TextGlyphCache {
             evicted_entries: self.evicted_shapes + self.evicted_glyphs,
             cache_hits: self.glyph_hits,
             cache_misses: self.glyph_misses,
-            pressure_events: self.glyph_pressure_events + self.atlas.pressure_events,
+            pressure_events: self.glyph_pressure_events
+                + self.atlas.pressure_events
+                + self.color_atlas.pressure_events,
         }
     }
 
@@ -592,12 +591,8 @@ impl TextGlyphCache {
         if let Some(&entry) = self.glyphs.get(&key).or_else(|| self.cached_bitmap(key)) {
             self.glyph_hits += 1;
             if let Some(glyph) = entry {
-                let atlas = if glyph.color {
-                    &mut self.color_atlas
-                } else {
-                    &mut self.atlas
-                };
-                atlas.touch(glyph.slot.page, self.frame);
+                let frame = self.frame;
+                self.atlas_mut(glyph.color).touch(glyph.slot.page, frame);
             }
             return Ok(entry);
         }
@@ -618,7 +613,9 @@ impl TextGlyphCache {
         let position = Vec2::new(f32::from(subpixel) / f32::from(SUBPIXEL_VARIANTS), 0.0);
         let Some((bounds, pixels)) = coverage(font, glyph.glyph_id, device_font_size, position)
         else {
-            self.glyphs.insert(key, None);
+            if self.glyphs.len() < self.max_glyphs {
+                self.glyphs.insert(key, None);
+            }
             return Ok(None);
         };
         let (width, height) = (bounds.width() as u32, bounds.height() as u32);
@@ -646,17 +643,15 @@ impl TextGlyphCache {
         height: u32,
         pixels: Vec<u8>,
     ) -> Result<Option<AtlasGlyph>, TextError> {
-        if self.glyphs.len() >= self.max_glyphs && !self.evict_page(color) {
+        if self.glyphs.len() >= self.max_glyphs && !self.evict(None) {
             self.glyph_pressure_events += 1;
-            let atlas = self.atlas_mut(color);
-            return Err(TextError::Resource(
-                RendererResourceError::ResourcePressure {
-                    kind: RendererResourceKind::Glyph,
-                    requested_bytes: pixels.len(),
-                    max_bytes: atlas.max_bytes,
-                    active_bytes: atlas.byte_size(),
-                },
-            ));
+            return Err(RendererResourceError::ResourcePressure {
+                kind: RendererResourceKind::Glyph,
+                requested_bytes: pixels.len(),
+                max_bytes: self.atlas.max_bytes,
+                active_bytes: self.atlas.byte_size() + self.color_atlas.byte_size(),
+            }
+            .into());
         }
 
         let slot = self.place(color, width, height)?;
@@ -678,10 +673,7 @@ impl TextGlyphCache {
         Ok(Some(entry))
     }
 
-    /// Room for a bitmap drawn this frame, in the color atlas if `color`: in a
-    /// page there is, else in an idle page once the atlas has
-    /// [`SOFT_ATLAS_PAGES`], else in a new page, else in an idle page when a new
-    /// one is over budget.
+    /// Use an existing page, reusing idle pages at the soft or shared byte limit.
     fn place(
         &mut self,
         color: bool,
@@ -692,23 +684,21 @@ impl TextGlyphCache {
         let mut slot = self.atlas_mut(color).allocate_in_pages(width, height);
         if slot.is_none()
             && self.atlas_mut(color).page_count() >= SOFT_ATLAS_PAGES
-            && self.evict_page(color)
+            && self.evict(Some(color))
         {
             slot = self.atlas_mut(color).allocate_in_pages(width, height);
         }
-        let slot = match slot {
-            Some(slot) => slot,
-            None => match self.atlas_mut(color).add_page(width, height) {
-                Ok(slot) => slot,
-                Err(err) if err.is_pressure() && self.evict_page(color) => {
-                    let atlas = self.atlas_mut(color);
-                    match atlas.allocate_in_pages(width, height) {
-                        Some(slot) => slot,
-                        None => atlas.add_page(width, height)?,
-                    }
-                }
-                Err(err) => return Err(err),
-            },
+        let slot = if let Some(slot) = slot {
+            slot
+        } else {
+            let other_bytes = self.atlas_mut(!color).byte_size();
+            match self.atlas_mut(color).add_page(width, height, other_bytes) {
+                Err(err) if err.is_pressure() && self.evict(Some(color)) => self
+                    .atlas_mut(color)
+                    .allocate_in_pages(width, height)
+                    .ok_or(err)?,
+                result => result?,
+            }
         };
         let frame = self.frame;
         self.atlas_mut(color).touch(slot.page, frame);
@@ -723,14 +713,36 @@ impl TextGlyphCache {
         }
     }
 
-    /// Empties the least recently drawn page, of the color atlas if `color`,
-    /// that the GPU is done with, forgetting its glyphs. False when every page
-    /// is still in use.
-    fn evict_page(&mut self, color: bool) -> bool {
-        let (completed, frame) = (self.completed_frame, self.frame);
-        let Some(page) = self.atlas_mut(color).evict(completed, frame) else {
+    /// Packing needs an idle page in the requested atlas. At the shared entry
+    /// limit, drop a blank first, then look for glyphs in either atlas.
+    fn evict(&mut self, kind: Option<bool>) -> bool {
+        if kind.is_none()
+            && let Some((&key, _)) = self.glyphs.iter().find(|(_, entry)| entry.is_none())
+        {
+            self.glyphs.remove(&key);
+            self.evicted_glyphs += 1;
+            return true;
+        }
+        let atlases = [&self.atlas, &self.color_atlas];
+        let idle = |color, page: usize| {
+            let used = atlases[color as usize].pages[page].last_used;
+            (used <= self.completed_frame && used < self.frame).then_some((used, color, page))
+        };
+        let oldest = match kind {
+            Some(color) => (0..atlases[color as usize].page_count())
+                .filter_map(|p| idle(color, p))
+                .min(),
+            None => self
+                .glyphs
+                .values()
+                .flatten()
+                .filter_map(|g| idle(g.color, g.slot.page))
+                .min(),
+        };
+        let Some((_, color, page)) = oldest else {
             return false;
         };
+        self.atlas_mut(color).clear_page(page);
         let before = self.glyphs.len();
         self.glyphs.retain(|_, entry| {
             entry.is_none_or(|glyph| glyph.color != color || glyph.slot.page != page)
