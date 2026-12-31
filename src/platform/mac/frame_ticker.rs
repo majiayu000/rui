@@ -116,6 +116,7 @@ pub(crate) struct FrameTicker {
     last_display_link_attempt: Option<Instant>,
     display_link_failure_logged: bool,
     running: Option<TickSourceKind>,
+    running_display: Option<u32>,
 }
 
 impl FrameTicker {
@@ -142,6 +143,7 @@ impl FrameTicker {
             last_display_link_attempt: None,
             display_link_failure_logged: false,
             running: None,
+            running_display: None,
         }
     }
 
@@ -175,10 +177,16 @@ impl FrameTicker {
     ) -> Result<(), PlatformWindowError> {
         if !animating {
             self.stop_all();
+            self.tick_handled();
             return Ok(());
         }
         if self.running == Some(TickSourceKind::DisplayLink) {
-            return Ok(());
+            if display.is_none() || display == self.running_display {
+                return Ok(());
+            }
+            // A running link ignores start. Stop it to select the new display,
+            // keeping any tick already queued for this animation pending.
+            self.stop_all();
         }
         // A link that started before is reused at once; a failed one is retried
         // at most once per retry interval.
@@ -186,6 +194,7 @@ impl FrameTicker {
         if try_display_link && self.start_display_link(display) {
             self.timer = None;
             self.running = Some(TickSourceKind::DisplayLink);
+            self.running_display = display;
             return Ok(());
         }
         if self.timer.is_none() {
@@ -240,7 +249,7 @@ impl FrameTicker {
             self.display_link = None;
         }
         self.running = None;
-        self.tick_handled();
+        self.running_display = None;
     }
 }
 
@@ -252,10 +261,20 @@ mod tests {
 
     struct FakeLink {
         started: Arc<AtomicBool>,
+        asleep: Arc<AtomicBool>,
+        display: Option<u32>,
     }
 
     impl TickSource for FakeLink {
-        fn start(&mut self, _display: Option<u32>) -> Result<(), PlatformWindowError> {
+        fn start(&mut self, display: Option<u32>) -> Result<(), PlatformWindowError> {
+            // As in DisplayLink, starting an already running link is a no-op.
+            if self.started.load(Ordering::SeqCst) {
+                return Ok(());
+            }
+            if self.asleep.load(Ordering::SeqCst) {
+                return Err(asleep_display());
+            }
+            self.display = display;
             self.started.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -266,7 +285,10 @@ mod tests {
         }
 
         fn refresh_interval(&self) -> Option<Duration> {
-            Some(Duration::from_micros(8_333))
+            Some(Duration::from_micros(match self.display {
+                Some(1) => 16_667,
+                _ => 8_333,
+            }))
         }
     }
 
@@ -293,6 +315,8 @@ mod tests {
                 }
                 Ok(Box::new(FakeLink {
                     started: Arc::clone(&link_started),
+                    asleep: Arc::clone(&display_asleep),
+                    display: None,
                 }) as Box<dyn TickSource>)
             }),
         );
@@ -306,6 +330,57 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
             ticker.tick_handled();
         }
+    }
+
+    #[test]
+    fn running_link_follows_the_window_between_displays() {
+        let (mut ticker, posted) = ticker(Arc::new(AtomicBool::new(false)), Arc::default());
+        let slow = Duration::from_micros(16_667);
+        let fast = Duration::from_micros(8_333);
+        ticker.update(true, Some(1), slow).unwrap();
+        assert_eq!(ticker.refresh_interval(), Some(slow));
+        let started = ticker.last_display_link_attempt;
+        ticker.update(true, Some(1), slow).unwrap();
+        ticker.update(true, None, slow).unwrap();
+        assert_eq!(ticker.last_display_link_attempt, started);
+
+        ticker.sink.tick();
+        ticker.update(true, Some(2), slow).unwrap();
+        assert_eq!(ticker.refresh_interval(), Some(fast));
+        ticker.sink.tick();
+        assert_eq!(
+            posted.load(Ordering::SeqCst),
+            1,
+            "one tick is still pending"
+        );
+        ticker.tick_handled();
+        ticker.update(true, Some(1), fast).unwrap();
+        assert_eq!(ticker.refresh_interval(), Some(slow));
+        assert_eq!(ticker.source(), Some(TickSourceKind::DisplayLink));
+    }
+
+    #[test]
+    fn failed_display_move_ticks_on_a_timer_until_retry() {
+        let asleep = Arc::new(AtomicBool::new(false));
+        let (mut ticker, posted) = ticker(Arc::clone(&asleep), Arc::default());
+        let interval = Duration::from_micros(16_667);
+        ticker.update(true, Some(1), interval).unwrap();
+        asleep.store(true, Ordering::SeqCst);
+        ticker.update(true, Some(2), interval).unwrap();
+        assert_eq!(ticker.source(), Some(TickSourceKind::Timer));
+
+        asleep.store(false, Ordering::SeqCst);
+        ticker.update(true, Some(2), interval).unwrap();
+        assert_eq!(ticker.source(), Some(TickSourceKind::Timer));
+        wait_for_ticks(&ticker, &posted, 2);
+        ticker.last_display_link_attempt = Some(Instant::now() - DISPLAY_LINK_RETRY_INTERVAL);
+        ticker.update(true, Some(2), interval).unwrap();
+        assert_eq!(ticker.source(), Some(TickSourceKind::DisplayLink));
+        assert!(ticker.timer.is_none());
+        assert_eq!(
+            ticker.refresh_interval(),
+            Some(Duration::from_micros(8_333))
+        );
     }
 
     #[test]
