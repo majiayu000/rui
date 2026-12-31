@@ -318,9 +318,8 @@ impl LeafGeometry {
         Self { lines }
     }
 
-    /// The byte offset closest to `point`: on the line it is level with, or
-    /// the nearest line above or below.
-    pub fn offset_at(&self, point: Point) -> usize {
+    /// The nearest caret, or the byte under the pointer when selecting words.
+    pub fn offset_at(&self, point: Point, by_word: bool) -> usize {
         let Some(line) = self
             .lines
             .iter()
@@ -352,6 +351,10 @@ impl LeafGeometry {
         }
         for cluster in &line.clusters {
             if point.x < cluster.x + cluster.width {
+                // A trailing caret can be in the next word, in either direction.
+                if by_word && point.x >= cluster.x {
+                    return cluster.bytes.0;
+                }
                 return if point.x < cluster.x + cluster.width * 0.5 {
                     leading(cluster)
                 } else {
