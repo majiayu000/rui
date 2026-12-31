@@ -89,6 +89,16 @@ pub fn reconcile(next: &mut dyn Element, previous: &mut dyn Element) -> bool {
     ) {
         next.reconcile_editing_state(previous);
     }
+    // A root canvas skips child layout. Keep its generated capture target,
+    // but let layout derive a child's ID from its current parent.
+    if kind == TypeId::of::<crate::elements::Canvas>()
+        && let Some(old) = previous.stable_id_mut()
+        && !old.is_explicit()
+        && old.get().is_ephemeral()
+        && let Some(new) = next.stable_id_mut()
+    {
+        new.adopt(old.get());
+    }
     let pure = next.capabilities().pure;
     // What a pure element shows never depends on events, so it has no
     // transient state to carry.

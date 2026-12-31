@@ -278,3 +278,158 @@ fn hit_refresh_registers_the_canvas_without_running_its_painter() {
         "the real frame includes the pointer handler's new paint"
     );
 }
+
+fn check_rebuilt_drag<E: rui::elements::Element>(place: impl Fn(Canvas) -> E, inset: f32) {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&events);
+    let mut session = mount(Size::new(400.0, 300.0), move |_| {
+        let revision = seen.borrow().len();
+        let seen = Rc::clone(&seen);
+        place(canvas(|_, _| {}).w(100.0).h(50.0).on_pointer(move |event| {
+            seen.borrow_mut()
+                .push((revision, event.kind, event.position));
+        }))
+    })
+    .expect("mount");
+
+    let inside = Point::new(inset + 5.0, inset + 15.0);
+    let outside = Point::new(inset + 150.0, inset + 100.0);
+    let id = session.scene().hit_test(inside).expect("canvas hit");
+    assert!(session.pointer_down(inside));
+    session.app_context_mut().request_rebuild();
+    session.frame().expect("rebuild after press");
+    let rebuilt = session.scene().hit_test(inside);
+    session.pointer_move(outside);
+    session.app_context_mut().request_rebuild();
+    session.frame().expect("rebuild after move");
+    let released = session.pointer_up(outside);
+    session.pointer_move(outside);
+
+    assert_eq!(
+        *events.borrow(),
+        [
+            (0, PointerEventKind::Down, Point::new(5.0, 15.0)),
+            (1, PointerEventKind::Move, Point::new(150.0, 100.0)),
+            (2, PointerEventKind::Up, Point::new(150.0, 100.0)),
+        ],
+        "canvas id {id:?} became {rebuilt:?}"
+    );
+    assert!(released);
+    assert_eq!(rebuilt, Some(id));
+}
+
+#[test]
+fn a_rebuilt_canvas_uses_its_new_handler_for_the_rest_of_a_drag() {
+    check_rebuilt_drag(|c| framed(c.id(canvas_id())), PADDING);
+    check_rebuilt_drag(framed, PADDING);
+    check_rebuilt_drag(|c| c, 0.0);
+    check_rebuilt_drag(|c| c.id(canvas_id()), 0.0);
+    check_rebuilt_drag(
+        |c| rui::advanced_ui::Tooltip::new(c.cache_key(7), "draw"),
+        0.0,
+    );
+}
+
+#[test]
+fn replacing_the_canvas_or_blurring_the_window_cancels_a_drag() {
+    use rui::core::event::{Event, FocusEvent};
+    for blur in [false, true] {
+        let id = Rc::new(Cell::new(canvas_id()));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = Rc::clone(&events);
+        let key = Rc::clone(&id);
+        let mut session = mount(Size::new(400.0, 300.0), move |_| {
+            let seen = Rc::clone(&seen);
+            framed(canvas(|_, _| {}).id(key.get()).on_pointer(move |event| {
+                seen.borrow_mut().push(event.kind);
+            }))
+        })
+        .expect("mount");
+        assert!(session.pointer_down(Point::new(30.0, 30.0)));
+        if blur {
+            session.dispatch_window_event(&Event::Blur(FocusEvent { focused: false }));
+            session.dispatch_window_event(&Event::Focus(FocusEvent { focused: true }));
+        } else {
+            id.set(ElementId::named("replacement"));
+            session.app_context_mut().request_rebuild();
+            session.frame().expect("replace canvas");
+        }
+        session.pointer_move(Point::new(300.0, 200.0));
+        session.pointer_up(Point::new(300.0, 200.0));
+        assert_eq!(*events.borrow(), [PointerEventKind::Down], "blur={blur}");
+    }
+}
+
+#[test]
+fn a_canvas_that_missed_its_release_cannot_steal_its_siblings_release() {
+    use PointerEventKind::{Down, Up};
+    let blocked = Rc::new(Cell::new(false));
+    let flag = Rc::clone(&blocked);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&events);
+    let mut session = mount(Size::new(400.0, 300.0), move |_| {
+        let board = |id: &'static str| {
+            let seen = Rc::clone(&seen);
+            canvas(|_, _| {})
+                .id(id)
+                .w(100.0)
+                .h(50.0)
+                .on_pointer(move |e| seen.borrow_mut().push((id, e.kind)))
+        };
+        div()
+            .flex_col()
+            .child(board("b"))
+            .child(rui::advanced_ui::Tooltip::new(board("a"), "draw").disabled(flag.get()))
+    })
+    .unwrap();
+    let a = Point::new(5.0, 65.0);
+    let b = Point::new(5.0, 15.0);
+    assert!(session.pointer_down(a));
+    for disabled in [true, false] {
+        blocked.set(disabled);
+        session.app_context_mut().request_rebuild();
+        session.frame().unwrap();
+        if disabled {
+            session.pointer_up(Point::new(150.0, 150.0));
+        }
+    }
+    assert!(session.pointer_down(b));
+    session.pointer_up(b);
+    assert_eq!(*events.borrow(), [("a", Down), ("b", Down), ("b", Up)]);
+}
+
+#[test]
+fn a_canvas_does_not_inherit_a_press_handled_by_an_ancestor() {
+    let disabled = Rc::new(Cell::new(true));
+    let flag = Rc::clone(&disabled);
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let seen = Rc::clone(&events);
+    let mut session = mount(Size::new(400.0, 300.0), move |_| {
+        let seen = Rc::clone(&seen);
+        let c = canvas(|_, _| {})
+            .id(canvas_id())
+            .w(100.0)
+            .h(50.0)
+            .on_pointer(move |e| seen.borrow_mut().push(e.kind));
+        div()
+            .child(rui::advanced_ui::Tooltip::new(c, "draw").disabled(flag.get()))
+            .on_context_menu(|_| {})
+    })
+    .unwrap();
+
+    let inside = Point::new(5.0, 15.0);
+    let outside = Point::new(150.0, 100.0);
+    let right = |kind, position| PointerEvent {
+        kind,
+        position,
+        button: Some(MouseButton::Right),
+    };
+    assert_eq!(session.scene().hit_test(inside), Some(canvas_id()));
+    assert!(session.dispatch_pointer_event(right(PointerEventKind::Down, inside)));
+    disabled.set(false);
+    session.app_context_mut().request_rebuild();
+    session.frame().unwrap();
+    session.pointer_move(outside);
+    assert!(!session.dispatch_pointer_event(right(PointerEventKind::Up, outside)));
+    assert!(events.borrow().is_empty());
+}

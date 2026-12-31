@@ -11,6 +11,7 @@ use crate::elements::element::{
 use crate::renderer::text::FontGlyph;
 use crate::renderer::{Picture, Primitive, Scene};
 use std::any::Any;
+use std::cell::Cell;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use taffy::prelude::*;
 
@@ -93,7 +94,6 @@ pub struct Canvas {
     style: Style,
     paint: PaintFn,
     on_pointer: Option<PointerFn>,
-    pressed: bool,
     cache_key: Option<u64>,
     /// What the closure painted under the cache key, at these bounds.
     recorded: Option<(u64, Bounds, Picture)>,
@@ -106,7 +106,6 @@ pub fn canvas(paint: impl FnMut(Bounds, &mut Painter) + 'static) -> Canvas {
         style: Style::default(),
         paint: Box::new(paint),
         on_pointer: None,
-        pressed: false,
         cache_key: None,
         recorded: None,
     }
@@ -260,17 +259,15 @@ impl Element for Canvas {
         let Some(handler) = &self.on_pointer else {
             return false;
         };
-        let inside = cx.contains_pointer(event.position);
-        let deliver = match event.kind {
-            PointerEventKind::Down => {
-                self.pressed = inside;
-                inside
-            }
-            PointerEventKind::Move => inside || self.pressed,
-            PointerEventKind::Up => std::mem::take(&mut self.pressed) || inside,
-        };
-        if !deliver {
+        let captured = event.kind != PointerEventKind::Down
+            && cx.pointer_capture.and_then(Cell::get) == Some(self.id.get());
+        if !captured && !cx.contains_pointer(event.position) {
             return false;
+        }
+        if event.kind == PointerEventKind::Down
+            && let Some(capture) = cx.pointer_capture
+        {
+            capture.set(Some(self.id.get()));
         }
         let origin = cx.layout_bounds();
         handler(&PointerEvent {
