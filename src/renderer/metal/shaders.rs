@@ -512,16 +512,16 @@ fragment float4 sprite_fragment(VertexOut in [[stage_in]],
         // The most frequent kinds come first: on Apple GPUs a branch costs
         // more the further down the chain it is.
         color = glyph_fragment(in, atlas, samp);
+    } else if (kind == KIND_PATH) {
+        color = float4(in.color.rgb, in.color.a * path_coverage(in, edges, paths));
+    } else if (kind == KIND_PATH_SPRITE) {
+        color = float4(in.color.rgb, in.color.a * atlas.sample(samp, in.uv).r);
     } else if ((in.kind & PLAIN_QUAD) != 0) {
         color = plain_quad_fragment(in, quads[in.index].bounds.zw);
     } else if (kind == KIND_QUAD) {
         color = quad_fragment(in, quads[in.index]);
     } else if (kind == KIND_SHADOW) {
         color = shadow_fragment(in, shadows[in.index]);
-    } else if (kind == KIND_PATH) {
-        color = float4(in.color.rgb, in.color.a * path_coverage(in, edges, paths));
-    } else if (kind == KIND_PATH_SPRITE) {
-        color = float4(in.color.rgb, in.color.a * atlas.sample(samp, in.uv).r);
     } else {
         // A color glyph keeps its own colors, read as linear from the sRGB
         // page, and takes only the text's opacity.
@@ -534,6 +534,30 @@ fragment float4 sprite_fragment(VertexOut in [[stage_in]],
         float2 pixel = in.position.xy;
         float4 clip = clips[in.clip];
         if (pixel.x < clip.x || pixel.y < clip.y || pixel.x >= clip.z || pixel.y >= clip.w) {
+            discard_fragment();
+        }
+    }
+    return color;
+}
+
+// The path pipeline's fragment function, for draws of nothing but paths. The
+// index with its kind and the clip are all it reads flat.
+fragment float4 path_fragment(VertexOut in [[stage_in]],
+                              texture2d<float> atlas [[texture(0)]],
+                              sampler samp [[sampler(0)]],
+                              constant float4* edges [[buffer(0)]],
+                              constant PathInstance* paths [[buffer(1)]],
+                              constant float4* clips [[buffer(5)]]) {
+    float4 color;
+    if ((in.kind & KIND_MASK) == KIND_PATH) {
+        color = float4(in.color.rgb, in.color.a * path_coverage(in, edges, paths));
+    } else {
+        color = float4(in.color.rgb, in.color.a * atlas.sample(samp, in.uv).r);
+    }
+    if ((in.kind & CROSSES_CLIP) != 0) {
+        float2 pixel = in.position.xy;
+        float4 clip = clips[in.clip];
+        if (any(pixel < clip.xy) || any(pixel >= clip.zw)) {
             discard_fragment();
         }
     }

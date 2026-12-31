@@ -69,6 +69,7 @@ fn embed(out: &Path, compile: Compile) -> Result<(), String> {
             &[
                 ("sprite_vertex", "sprite_fragment", true),
                 ("sprite_vertex", "simple_fragment", true),
+                ("sprite_vertex", "path_fragment", true),
             ],
         ),
         (

@@ -33,7 +33,7 @@ const EDGE_LEVELS: u8 = 2;
 /// Share of a frame's pixels that may differ by more than [`EDGE_LEVELS`].
 const MAX_EDGE_SHARE: f64 = 0.01;
 
-fn renderers() -> Option<(MetalRenderer, WgpuRenderer)> {
+pub(super) fn renderers() -> Option<(MetalRenderer, WgpuRenderer)> {
     let metal = match MetalRenderer::new() {
         Ok(renderer) => renderer,
         Err(RendererError::BackendUnavailable(_)) => return None,

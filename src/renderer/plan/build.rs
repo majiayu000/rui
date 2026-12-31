@@ -1,8 +1,8 @@
 //! Planning a frame: the scene becomes instance data and a plan of draws.
 
 use super::frame::{ItemKind, Pages};
-use super::order::{Rect, overlaps};
-use super::path_cache::PathPrimitive;
+use super::order::{Rect, outset, overlaps, union};
+use super::path_cache::{Ahead, PathPrimitive};
 use super::retained::{damage_scissor, intersect_scissors};
 use super::*;
 use crate::core::geometry::Bounds;
@@ -123,19 +123,6 @@ pub(super) fn bounds_rect(bounds: [f32; 4]) -> Rect {
     ]
 }
 
-pub(super) fn outset(rect: Rect, by: f32) -> Rect {
-    [rect[0] - by, rect[1] - by, rect[2] + by, rect[3] + by]
-}
-
-pub(super) fn union(a: Rect, b: Rect) -> Rect {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[2].max(b[2]),
-        a[3].max(b[3]),
-    ]
-}
-
 /// The device pixels `clip` keeps, or the whole drawable without one.
 fn scissor_rect(clip: Option<Bounds>, [sx, sy]: [f32; 2], drawable_size: Size) -> ScissorRect {
     let Some(bounds) = clip else {
@@ -202,7 +189,7 @@ fn partial_damage(
 pub(super) struct Walk {
     pub viewport: Bounds,
     /// What the current clip and damage leave visible to the planner.
-    visible: Option<Bounds>,
+    pub visible: Option<Bounds>,
     /// Pictures and images can introduce a separately rounded clip.
     nested: Option<Bounds>,
     pub scale_factor: f32,
@@ -302,8 +289,13 @@ impl<T: Clone> FramePlanner<T> {
             clip: 0,
         };
         walk.set_clip(frame);
-        for primitive in scene.primitives() {
+        let mut rest = scene.primitives();
+        while let Some((primitive, after)) = rest.split_first() {
             self.build_primitive(frame, primitive, &mut walk, upload)?;
+            rest = after;
+            if self.path_ahead.missed {
+                rest = self.build_ahead(frame, rest, &mut walk, upload)?;
+            }
         }
         frame.clip_stack = walk.clip_stack;
 
@@ -557,7 +549,7 @@ impl<T: Clone> FramePlanner<T> {
                     stroke_width: *stroke_width,
                 };
                 let scale = [walk.scale_factor, frame.vertical_scale];
-                self.build_path_primitive(frame, path, visible, walk.clip, scale)?;
+                self.build_path_primitive(frame, path, Ahead::Nothing, visible, walk.clip, scale)?;
             }
             Primitive::Picture { picture, offset } => {
                 self.build_picture(frame, picture, *offset, walk, upload)?;

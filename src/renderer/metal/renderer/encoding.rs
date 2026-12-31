@@ -220,7 +220,7 @@ impl MetalRenderer {
         #[derive(PartialEq)]
         enum Pipeline {
             Unset,
-            Sprites(bool),
+            Sprites { simple: bool, paths: bool },
             Image,
         }
         let mut pipeline = Pipeline::Unset;
@@ -240,16 +240,20 @@ impl MetalRenderer {
                         continue;
                     }
                     // Buffer 0 switches between sprite references and image instances.
-                    if !matches!(pipeline, Pipeline::Sprites(_)) {
+                    if !matches!(pipeline, Pipeline::Sprites { .. }) {
                         bind(true, 0, refs_at);
                     }
-                    if pipeline != Pipeline::Sprites(simple) {
+                    let paths = !simple && frame.plan.only_paths(start, count);
+                    let needed = Pipeline::Sprites { simple, paths };
+                    if pipeline != needed {
                         encoder.setRenderPipelineState(if simple {
                             &self.simple_pipeline
+                        } else if paths {
+                            &self.path_pipeline
                         } else {
                             &self.sprite_pipeline
                         });
-                        pipeline = Pipeline::Sprites(simple);
+                        pipeline = needed;
                     }
                     if scissor != 0 {
                         encoder.setScissorRect(full);

@@ -7,6 +7,9 @@
 
 mod atlas;
 mod encode;
+mod path_staging;
+#[cfg(all(test, target_os = "macos", feature = "metal"))]
+mod path_upload_tests;
 mod shaders;
 mod surface;
 mod target;
@@ -132,6 +135,8 @@ pub struct WgpuRenderer {
     adapter_info: wgpu::AdapterInfo,
     layouts: Layouts,
     sprite_pipeline: wgpu::RenderPipeline,
+    /// Draws of nothing but paths.
+    path_pipeline: wgpu::RenderPipeline,
     solid_quad_pipeline: wgpu::RenderPipeline,
     image_pipeline: wgpu::RenderPipeline,
     copy_pipeline: wgpu::RenderPipeline,
@@ -152,6 +157,7 @@ pub struct WgpuRenderer {
     /// GPU storage for the frame's uniforms and instance data.
     frame_buffer: Option<wgpu::Buffer>,
     frame_staging: wgpu::util::StagingBelt,
+    path_staging: path_staging::PathStaging,
     /// Shared picture quads already uploaded at this byte offset.
     kept_quad_offset: usize,
     uploaded_quads: Vec<Arc<[crate::renderer::primitives::GpuQuad]>>,
@@ -222,10 +228,25 @@ impl WgpuRenderer {
                 source: wgpu::ShaderSource::Wgsl(source.concat().into()),
             })
         };
-        let sprite = module(
-            "rui sprite shader",
-            &[shaders::COLOR_SHADER, shaders::SPRITE_SHADER],
-        );
+        // Checking every edge a path pixel reads is a tenth of a frame of paths.
+        let sprite = |checks| {
+            let source = [shaders::COLOR_SHADER, shaders::SPRITE_SHADER].concat();
+            let sprite = wgpu::ShaderModuleDescriptor {
+                label: Some("rui sprite shader"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            };
+            // SAFETY: the shader reads by indices the planner made from the
+            // lengths of the slices bound, and loops only over a path tile's
+            // edges and a fixed number of a shadow's rows.
+            unsafe { device.create_shader_module_trusted(sprite, checks) }
+        };
+        let path = sprite(wgpu::ShaderRuntimeChecks::unchecked());
+        // Without the bound the compiler unrolls the shadow's loop and rounds
+        // its sum differently.
+        let sprite = sprite(wgpu::ShaderRuntimeChecks {
+            force_loop_bounding: true,
+            ..wgpu::ShaderRuntimeChecks::unchecked()
+        });
         let image = module(
             "rui image shader",
             &[shaders::COLOR_SHADER, shaders::IMAGE_SHADER],
@@ -250,6 +271,14 @@ impl WgpuRenderer {
             &[&layouts.sprites, &layouts.pages],
             blend,
             wgpu::PrimitiveTopology::TriangleList,
+        );
+        let path_pipeline = pipeline(
+            &device,
+            &path,
+            ("path_draw_vertex", "path_draw_fragment"),
+            &[&layouts.sprites, &layouts.pages],
+            blend,
+            wgpu::PrimitiveTopology::TriangleStrip,
         );
         let solid_quad_pipeline = pipeline(
             &device,
@@ -323,6 +352,7 @@ impl WgpuRenderer {
             adapter_info,
             layouts,
             sprite_pipeline,
+            path_pipeline,
             solid_quad_pipeline,
             image_pipeline,
             copy_pipeline,
@@ -338,6 +368,7 @@ impl WgpuRenderer {
             frame: FrameData::default(),
             frame_buffer: None,
             frame_staging,
+            path_staging: path_staging::PathStaging::default(),
             kept_quad_offset: 0,
             uploaded_quads: Vec::new(),
             paths: None,
@@ -566,10 +597,10 @@ impl Layouts {
                 &[
                     buffer(0, Stages::VERTEX, true),
                     buffer(1, Stages::VERTEX, false),
-                    buffer(2, Stages::VERTEX, false),
-                    buffer(3, Stages::VERTEX, false),
+                    buffer(2, Stages::VERTEX_FRAGMENT, false),
+                    buffer(3, Stages::VERTEX_FRAGMENT, false),
                     buffer(4, Stages::VERTEX, false),
-                    buffer(5, Stages::VERTEX, false),
+                    buffer(5, Stages::VERTEX_FRAGMENT, false),
                     buffer(6, Stages::VERTEX_FRAGMENT, false),
                     buffer(7, Stages::FRAGMENT, false),
                 ],

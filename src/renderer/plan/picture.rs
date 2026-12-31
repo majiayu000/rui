@@ -450,7 +450,7 @@ fn merge(last: &mut Item, next: &Item) {
         *count += next_count;
     }
     last.rect = match (last.rect, next.rect) {
-        (Some(a), Some(b)) => Some(super::build::union(a, b)),
+        (Some(a), Some(b)) => Some(super::order::union(a, b)),
         _ => None,
     };
 }
