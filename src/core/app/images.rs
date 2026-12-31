@@ -92,14 +92,18 @@ enum Load {
     Failed(Arc<str>),
 }
 
+enum FirstBuild {
+    Tracked,
+    Untracked,
+    Consumed,
+}
+
 struct AssetEntry {
     /// Read by whoever builds an image of it, notified when it loads.
     marker: EntityId,
     load: Load,
     last_used: u64,
-    /// Built since it loaded. Until then its builder has not seen it, and
-    /// evicting it would load it again when that builder runs.
-    built: bool,
+    first_build: FirstBuild,
     /// Keeps the bytes, and so the address that keys them, alive.
     _asset: ImageAsset,
 }
@@ -134,7 +138,13 @@ impl AppContext {
         let tick = self.images.tick;
         if let Some(entry) = self.images.entries.get_mut(&key) {
             entry.last_used = tick;
-            entry.built = true;
+            if matches!(entry.load, Load::Loading) {
+                if !self.recording {
+                    entry.first_build = FirstBuild::Untracked;
+                }
+            } else {
+                entry.first_build = FirstBuild::Consumed;
+            }
             let (marker, load) = (entry.marker, entry.load.clone());
             self.record_read(marker);
             return match load {
@@ -153,14 +163,18 @@ impl AppContext {
                 marker,
                 load: Load::Loading,
                 last_used: tick,
-                built: false,
+                first_build: if self.recording {
+                    FirstBuild::Tracked
+                } else {
+                    FirstBuild::Untracked
+                },
                 _asset: asset,
             },
         );
         let decoded = self.background_spawn(async move { decode.decode() });
         self.spawn(move |cx| async move {
             let decoded = decoded.await;
-            cx.update(|cx| cx.finish_image(&key, decoded));
+            cx.update(|cx| cx.finish_image(&key, marker, decoded));
         })
         .detach();
         Image::loading()
@@ -185,31 +199,54 @@ impl AppContext {
             .sum()
     }
 
-    fn finish_image(&mut self, key: &AssetKey, decoded: Result<DecodedImage, String>) {
+    fn finish_image(
+        &mut self,
+        key: &AssetKey,
+        marker: EntityId,
+        decoded: Result<DecodedImage, String>,
+    ) {
         let Some(entry) = self.images.entries.get_mut(key) else {
             return;
         };
-        entry.built = false;
         entry.load = match decoded {
             Ok(image) => Load::Ready(Arc::new(image)),
             Err(error) => Load::Failed(error.into()),
         };
-        let marker = entry.marker;
         self.evict_images();
+        // The next frame also releases views that lost their last placement.
         self.notify(marker);
+    }
+
+    // A view can disappear after decode but before it consumes the result.
+    // Check current readers under pressure instead of pinning a stale snapshot.
+    fn awaiting_image(&self, entry: &AssetEntry) -> bool {
+        match entry.first_build {
+            FirstBuild::Consumed => return false,
+            FirstBuild::Untracked => return true,
+            FirstBuild::Tracked => {}
+        }
+        let marker = entry.marker;
+        self.any_window_reads(marker)
+            || self.observers.get(&marker).is_some_and(|views| {
+                views
+                    .iter()
+                    .filter_map(|view| self.placements.get(view))
+                    .any(|placement| placement.strong_count() > 0)
+            })
     }
 
     fn evict_images(&mut self) {
         let mut bytes = self.image_bytes();
         while bytes > self.images.budget {
-            // Only what was built and nothing holds now: no element or scene
-            // shows it.
+            // Keep first builds and images still held by an element or scene.
             let victim = self
                 .images
                 .entries
                 .iter()
                 .filter_map(|(key, entry)| match &entry.load {
-                    Load::Ready(image) if entry.built && Arc::strong_count(image) == 1 => {
+                    Load::Ready(image)
+                        if Arc::strong_count(image) == 1 && !self.awaiting_image(entry) =>
+                    {
                         Some((entry.last_used, key.clone(), image.pixels().len()))
                     }
                     _ => None,

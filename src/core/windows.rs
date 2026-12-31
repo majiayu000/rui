@@ -258,6 +258,15 @@ impl AppContext {
         }
     }
 
+    pub(crate) fn any_window_reads(&self, marker: EntityId) -> bool {
+        self.frame.root_reads.contains(&marker)
+            || self
+                .windows
+                .inactive_frames
+                .values()
+                .any(|frame| frame.root_reads.contains(&marker))
+    }
+
     pub(crate) fn for_each_window_frame(&mut self, mut apply: impl FnMut(&mut WindowFrameState)) {
         apply(&mut self.frame);
         for frame in self.windows.inactive_frames.values_mut() {
