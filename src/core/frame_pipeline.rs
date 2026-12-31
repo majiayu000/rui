@@ -332,14 +332,12 @@ pub enum FramePresentation {
     Unchanged,
 }
 
-/// What a runner wants to happen when [`FrameStage::Prepare`] leaves nothing to
-/// draw.
+/// Whether to draw a live window when [`FrameStage::Prepare`] leaves it idle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdlePolicy {
-    /// Always produce the requested frame, including when driving a headless window.
+    /// Draw even when idle, as a headless runner does.
     AlwaysDraw,
-    /// Stop after `Prepare` and report no frame. The native runner waits for the
-    /// next platform event instead of redrawing.
+    /// Skip idle frames and wait for the next platform event.
     SkipWhenIdle,
 }
 
@@ -415,7 +413,7 @@ impl FramePipeline {
     }
 
     /// Runs [`FrameStage::ORDER`] with the runner's event and presentation hooks.
-    /// Returns `Ok(None)` only when idle under [`IdlePolicy::SkipWhenIdle`].
+    /// Returns `Ok(None)` if preparation closed this window or an idle frame was skipped.
     pub fn run_frame<E, F, D, P>(
         context: &mut AppContext,
         presenter: &mut Presenter<E>,
@@ -444,8 +442,10 @@ impl FramePipeline {
             match stage {
                 FrameStage::Prepare => {
                     let started_at = Instant::now();
+                    let window = context.active_window();
                     Self::prepare_frame(context);
-                    if matches!(idle_policy, IdlePolicy::SkipWhenIdle) && !context.has_frame_work()
+                    if (window.is_some() && context.active_window() != window)
+                        || (idle_policy == IdlePolicy::SkipWhenIdle && !context.has_frame_work())
                     {
                         return Ok(None);
                     }
