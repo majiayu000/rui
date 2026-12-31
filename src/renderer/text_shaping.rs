@@ -677,44 +677,59 @@ fn distribute_cluster_advances(
     glyphs: &[GlyphDraft],
     content: &str,
 ) -> f32 {
+    if glyphs.is_empty() {
+        clusters.iter_mut().for_each(|c| c.x_offset = start_x);
+        return 0.0;
+    }
     let shaped_advance = glyphs.iter().map(|glyph| glyph.advance_width).sum::<f32>();
-    if apply_exact_cluster_positions(clusters, glyphs) {
+    if glyphs.len() >= clusters.len() && apply_exact_cluster_positions(clusters, glyphs) {
         return shaped_advance;
     }
 
-    let simple_advances = clusters
-        .iter()
-        .map(|cluster| simple_cluster_advance(font, size, cluster.text(content)))
-        .collect::<Vec<_>>();
-    let simple_total = simple_advances.iter().sum::<f32>();
-    let fallback_advance = if clusters.is_empty() {
-        0.0
-    } else {
-        shaped_advance / clusters.len() as f32
-    };
-    let advance_widths = simple_advances
-        .iter()
-        .map(|simple_advance| {
-            if simple_total > 0.0 {
-                simple_advance / simple_total * shaped_advance
-            } else {
-                fallback_advance
-            }
-        })
-        .collect::<Vec<_>>();
-
-    let mut cursor_x = start_x;
+    // A ligature has one glyph start for several graphemes. Position those
+    // ranges just as usual, so their neighbours keep the font's kerning.
+    let mut ranges = Vec::with_capacity(glyphs.len().min(clusters.len()));
+    for group in glyphs.chunk_by(|a, b| a.byte_start == b.byte_start) {
+        ranges.push(ClusterDraft {
+            byte_start: group[0].byte_start,
+            byte_end: group[0].byte_end,
+            ..clusters[0].clone()
+        });
+    }
     if rtl {
-        for index in (0..clusters.len()).rev() {
-            clusters[index].x_offset = cursor_x;
-            clusters[index].advance_width = advance_widths[index];
-            cursor_x += clusters[index].advance_width;
+        ranges.reverse();
+    }
+    let exact = apply_exact_cluster_positions(&mut ranges, glyphs);
+    debug_assert!(exact);
+    let mut rest = clusters;
+    for range in ranges {
+        let n = rest
+            .iter()
+            .take_while(|c| c.byte_start < range.byte_end)
+            .count();
+        let (part, tail) = rest.split_at_mut(n);
+        rest = tail;
+        let mut total = 0.0;
+        if n > 1 {
+            for c in &mut *part {
+                c.advance_width = simple_cluster_advance(font, size, c.text(content));
+                total += c.advance_width;
+            }
         }
-    } else {
-        for (cluster, advance_width) in clusters.iter_mut().zip(advance_widths) {
-            cluster.x_offset = cursor_x;
-            cluster.advance_width = advance_width;
-            cursor_x += cluster.advance_width;
+        let mut x = range.x_offset;
+        let mut visual = part.iter_mut();
+        while let Some(c) = if rtl {
+            visual.next_back()
+        } else {
+            visual.next()
+        } {
+            c.x_offset = x;
+            c.advance_width = if total > 0.0 {
+                c.advance_width / total * range.advance_width
+            } else {
+                range.advance_width / n as f32
+            };
+            x += c.advance_width;
         }
     }
     shaped_advance
@@ -760,25 +775,4 @@ fn text_run(clusters: &[TextCluster], run: &ShapedRun) -> TextRun {
 }
 
 #[cfg(test)]
-#[test]
-fn ordinary_lines_reuse_drafts_and_an_oversized_line_releases_them() {
-    let bytes = include_bytes!("../../tests/fonts/JetBrainsMono-subset.ttf");
-    let font = TextShapingFont::new("JetBrains Mono", 0, Arc::new(FontBytes::Static(bytes)))
-        .expect("fixture face");
-    let fonts = [font];
-    let mut scratch = ShapingScratch::default();
-    let content = "x".repeat(MAX_RETAINED_SHAPING_ITEMS + 1);
-    let request = |n| TextRequest::new(&content[..n], 16.0, 400, None, 1.2);
-
-    let first = shape_parts(&fonts, 0, request(32), &mut scratch);
-    let buffers = (first.clusters.as_ptr(), first.glyphs.as_ptr());
-    let second = shape_parts(&fonts, 0, request(1), &mut scratch);
-    assert_eq!((second.clusters.len(), second.glyphs.len()), (1, 1));
-    assert_eq!((second.clusters.as_ptr(), second.glyphs.as_ptr()), buffers);
-
-    let long = shape_parts(&fonts, 0, request(content.len()), &mut scratch);
-    assert_eq!(long.clusters.len(), content.len());
-    assert_eq!(long.glyphs.len(), content.len());
-    assert_eq!(scratch.clusters.capacity(), 0);
-    assert_eq!(scratch.glyphs.capacity(), 0);
-}
+mod tests;
