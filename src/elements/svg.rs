@@ -149,11 +149,12 @@ fn shape(document: &Document, size: Size, tint: Option<Rgba>) -> Vec<Primitive> 
     }
     let fit = Transform::translate(dx - x * sx, dy - y * sy).then(Transform::scale(sx, sy));
     let color = |paint: parse::Paint| {
-        let base = tint.unwrap_or(match paint.color {
+        let source = match paint.color {
             ColorValue::Rgba(rgba) => rgba,
             ColorValue::Current => Rgba::BLACK,
-        });
-        let color = base.with_alpha(base.a * paint.opacity);
+        };
+        let alpha = source.a * paint.opacity * tint.map_or(1.0, |color| color.a);
+        let color = tint.unwrap_or(source).with_alpha(alpha);
         (color.a > 0.0).then_some(color)
     };
     let mut primitives = Vec::new();

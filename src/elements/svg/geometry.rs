@@ -596,7 +596,17 @@ pub(super) fn stroke_outline(
     out: &mut Vec<Vec<Point>>,
 ) {
     let half = stroke.width * 0.5;
-    if polyline.len() < 2 || half <= 0.0 {
+    if polyline.is_empty() || half <= 0.0 {
+        return;
+    }
+    if let [center] = polyline {
+        // A bare move has no segments and was discarded by PathBuilder.
+        // A zero-length segment still has caps, even after flattening.
+        if !closed && stroke.cap == LineCap::Round {
+            let mut dot = PathBuilder::default();
+            dot.ellipse(*center, half, half);
+            out.extend(dot.finish().iter().map(|path| path.flatten(tolerance)));
+        }
         return;
     }
     let count = polyline.len();
@@ -732,4 +742,35 @@ fn signed_area(contour: &[Point]) -> f32 {
 #[cfg(test)]
 pub(super) fn area(contour: &[Point]) -> f32 {
     signed_area(contour)
+}
+
+#[test]
+fn zero_length_round_strokes_draw_dots_but_moves_do_not() {
+    let outline = |data: &str, cap: &str| -> Vec<Point> {
+        let markup = format!(
+            r#"<svg viewBox="0 0 10 10"><path d="{data}" fill="none"
+                stroke="black" stroke-width="2" stroke-linecap="{cap}"/></svg>"#
+        );
+        let doc = super::parse::parse(&markup).expect("parse");
+        match super::shape(&doc, super::Size::new(10.0, 10.0), None).as_slice() {
+            [] => Vec::new(),
+            [super::Primitive::Path { vertices, .. }] => vertices
+                .iter()
+                .map(|v| Point::new(v.position[0], v.position[1]))
+                .collect(),
+            _ => panic!("unexpected drawing for {data}"),
+        }
+    };
+    assert!(outline("M5 5", "round").is_empty());
+    assert!(outline("M5 5h0", "butt").is_empty());
+    assert_eq!(outline("M2 5h0H8v0", "round"), outline("M2 5H8", "round"));
+    let dots = ["M5 5h0", "M5 5L5 5", "M5 5h0v0"].map(|d| outline(d, "round"));
+    let areas = dots.each_ref().map(|dot| area(dot));
+    assert!(
+        areas.iter().all(|a| (a - std::f32::consts::PI).abs() < 0.2),
+        "areas: {areas:?}"
+    );
+    for point in dots.iter().flatten() {
+        assert!((point.sub(Point::new(5.0, 5.0)).length() - 1.0).abs() < super::TOLERANCE);
+    }
 }
