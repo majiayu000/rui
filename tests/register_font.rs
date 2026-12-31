@@ -47,6 +47,35 @@ fn a_font_registered_from_a_file_returns_its_families() {
     assert!(register_font_file(std::env::temp_dir().join("rui-no-such-font.ttf")).is_err());
 }
 
+#[cfg(unix)]
+#[test]
+fn non_utf8_font_path_does_not_open_its_lossy_name() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut name = std::ffi::OsString::from(format!("rui-register-{}-", std::process::id()));
+    name.push(std::ffi::OsStr::from_bytes(b"\xff.ttf"));
+    let path = std::env::temp_dir().join(&name);
+    let other = std::env::temp_dir().join(name.to_string_lossy().as_ref());
+    std::fs::write(&other, JETBRAINS_MONO).expect("write font with replacement character");
+    let result = register_font_file(&path);
+    let existing = register_font_file(&other);
+    std::fs::remove_file(&other).expect("remove font");
+    assert!(result.is_err(), "registered a different file: {result:?}");
+    assert_eq!(
+        existing.expect("register replacement name"),
+        ["JetBrains Mono"]
+    );
+
+    // A Linux filesystem can also store the original byte name.
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::write(&path, JETBRAINS_MONO).expect("write non-UTF-8 font path");
+        let families = register_font_file(&path);
+        std::fs::remove_file(&path).expect("remove font");
+        assert_eq!(families.expect("register"), ["JetBrains Mono"]);
+    }
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn installed_families_outside_the_table_are_found_by_name() {

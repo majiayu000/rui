@@ -9,6 +9,7 @@
 use crate::renderer::font_registry::{add_installed_family, added_faces};
 use crate::renderer::text_shaping::{FontBytes, TextShapingFont};
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -414,12 +415,12 @@ fn load_font_faces(
 }
 
 #[cfg(unix)]
-pub(crate) fn read_font_file(path: &str) -> std::io::Result<FontBytes> {
+pub(crate) fn read_font_file(path: &Path) -> std::io::Result<FontBytes> {
     MappedFile::open(path).map(FontBytes::Mapped)
 }
 
 #[cfg(not(unix))]
-pub(crate) fn read_font_file(path: &str) -> std::io::Result<FontBytes> {
+pub(crate) fn read_font_file(path: &Path) -> std::io::Result<FontBytes> {
     std::fs::read(path).map(FontBytes::Owned)
 }
 
@@ -455,7 +456,7 @@ impl MappedFile {
     const PROT_READ: i32 = 0x1;
     const MAP_PRIVATE: i32 = 0x2;
 
-    fn open(path: &str) -> std::io::Result<Self> {
+    fn open(path: &Path) -> std::io::Result<Self> {
         use std::os::fd::AsRawFd;
 
         let file = std::fs::File::open(path)?;
@@ -508,9 +509,9 @@ fn load_font_faces_with(
     family: &str,
     path: &str,
     fonts: &mut Vec<TextShapingFont>,
-    read: impl FnOnce(&str) -> std::io::Result<FontBytes>,
+    read: impl FnOnce(&Path) -> std::io::Result<FontBytes>,
 ) -> Result<(), FontLoadError> {
-    let bytes = match read(path) {
+    let bytes = match read(Path::new(path)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(FontLoadError::new(path, error)),
@@ -644,15 +645,15 @@ mod tests {
         let bytes: Vec<u8> = (0..10_000u32).map(|n| (n % 251) as u8).collect();
         std::fs::write(&path, &bytes).expect("write temp file");
 
-        let mapped = MappedFile::open(path.to_str().expect("utf-8 temp path"));
+        let mapped = MappedFile::open(&path);
         std::fs::remove_file(&path).expect("remove temp file");
         let mapped = mapped.expect("map temp file");
         assert_eq!(mapped.as_slice(), bytes.as_slice());
 
         let empty = path.with_extension("empty");
         std::fs::write(&empty, b"").expect("write empty file");
-        let error = MappedFile::open(empty.to_str().expect("utf-8 temp path"))
-            .expect_err("an empty font file must be an explicit error");
+        let error =
+            MappedFile::open(&empty).expect_err("an empty font file must be an explicit error");
         std::fs::remove_file(&empty).expect("remove empty file");
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     }
@@ -750,7 +751,7 @@ mod tests {
             (words[8], words[9], words[31])
         };
         let files: Vec<Arc<FontBytes>> = font_candidates()
-            .filter_map(|(_, path)| read_font_file(&path).ok().map(Arc::new))
+            .filter_map(|(_, path)| read_font_file(Path::new(path.as_ref())).ok().map(Arc::new))
             .collect();
         let before = usage();
         let started = std::time::Instant::now();
