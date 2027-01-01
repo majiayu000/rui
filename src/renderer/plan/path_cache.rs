@@ -128,6 +128,31 @@ pub(super) struct PathCache {
 }
 
 impl PathCache {
+    /// Whether `path` was drawn on an earlier frame from the same vertices.
+    pub(super) fn knows(&self, path: &PathPrimitive<'_>, scale_factor: [f32; 2]) -> bool {
+        let key = PathKey::new(path.vertices, path.offset, path.stroke_width, scale_factor);
+        let hash = key.hash();
+        let kept = self.kept.get(&hash);
+        let seen = self.seen.get(&hash);
+        kept.is_some_and(|paths| paths.iter().any(|path| path.key == key))
+            || seen.is_some_and(|paths| {
+                (paths.iter()).any(|(seen, _, last)| *seen == key && *last < self.frame)
+            })
+    }
+
+    /// What is noted of paths not kept, for tests.
+    #[cfg(test)]
+    pub(super) fn noted(&self) -> Vec<(u64, u64)> {
+        let seen = self.seen.iter();
+        let kept = self.kept.iter();
+        let mut noted: Vec<_> = seen
+            .flat_map(|(hash, paths)| paths.iter().map(|(_, _, frame)| (*hash, *frame)))
+            .chain(kept.map(|(hash, paths)| (*hash, paths.len() as u64)))
+            .collect();
+        noted.sort_unstable();
+        noted
+    }
+
     pub(super) fn begin_frame(&mut self) {
         self.frame += 1;
         let frame = self.frame;
@@ -150,6 +175,7 @@ impl PathCache {
 }
 
 /// The path primitive's fields.
+#[derive(Clone, Copy)]
 pub(super) struct PathPrimitive<'a> {
     pub vertices: &'a Arc<[PathVertex]>,
     pub offset: Point,
@@ -157,19 +183,59 @@ pub(super) struct PathPrimitive<'a> {
     pub stroke_width: Option<f32>,
 }
 
+impl PathPrimitive<'_> {
+    /// Whether it can draw on anything within `visible`, device pixels.
+    pub(super) fn is_seen(&self, visible: Option<Rect>, [sx, sy]: [f32; 2]) -> bool {
+        let reach = path_reach(self.vertices, self.offset, self.stroke_width);
+        match (reach, visible) {
+            (Reach::Within(reach), Some(visible)) => {
+                let rect = [
+                    reach.x() * sx,
+                    reach.y() * sy,
+                    (reach.x() + reach.width()) * sx,
+                    (reach.y() + reach.height()) * sy,
+                ];
+                overlaps(rect, visible)
+            }
+            (Reach::Nothing, _) | (_, None) => false,
+            (Reach::Unbounded, Some(_)) => true,
+        }
+    }
+}
+
+/// A path's tiles worked out before its turn: see [`super::path_ahead`].
+pub(super) struct PlannedPath<'a> {
+    /// Its hashes in [`PathSprites`], unless it is too large, and [`PathTiles`].
+    pub sprite: Option<u64>,
+    pub hash: u64,
+    pub tiles: &'a [GpuPathTile],
+    /// The edges the tiles list, from 0.
+    pub edges: &'a [[f32; 4]],
+    pub covered: Option<[f32; 4]>,
+}
+
+/// What is known of a path before it is built.
+pub(super) enum Ahead<'a> {
+    Nothing,
+    /// It can be seen, and maybe its tiles.
+    Seen(Option<PlannedPath<'a>>),
+}
+
 impl<T: Clone> FramePlanner<T> {
     /// Draws `path` within `visible`, logical pixels, from what was kept for it
-    /// if it was drawn before with the same vertices.
+    /// if it was drawn before with the same vertices. Returns whether what was
+    /// worked out `ahead` was used.
     // Out of line, so the loop over every primitive stays small.
     #[inline(never)]
     pub(super) fn build_path_primitive(
         &mut self,
         frame: &mut FrameData<T>,
         path: PathPrimitive<'_>,
+        ahead: Ahead<'_>,
         visible: Option<Bounds>,
         clip: u32,
         scale_factor: [f32; 2],
-    ) -> Result<(), RendererError> {
+    ) -> Result<bool, RendererError> {
         // A separately rounded clip origin and size can keep a pixel past
         // the logical edge. Test both fresh and kept paths against that clip.
         let visible = visible.map(|_| frame.clip_edges[clip as usize]);
@@ -183,23 +249,8 @@ impl<T: Clone> FramePlanner<T> {
         let index = match found {
             Some(index) => index,
             None => {
-                let reach = path_reach(path.vertices, path.offset, path.stroke_width);
-                let seen = match (reach, visible) {
-                    (Reach::Within(reach), Some(visible)) => {
-                        let [sx, sy] = scale_factor;
-                        let rect = [
-                            reach.x() * sx,
-                            reach.y() * sy,
-                            (reach.x() + reach.width()) * sx,
-                            (reach.y() + reach.height()) * sy,
-                        ];
-                        overlaps(rect, visible)
-                    }
-                    (Reach::Nothing, _) | (_, None) => false,
-                    (Reach::Unbounded, Some(_)) => true,
-                };
-                if !seen {
-                    return Ok(());
+                if matches!(ahead, Ahead::Nothing) && !path.is_seen(visible, scale_factor) {
+                    return Ok(false);
                 }
                 let frame_number = cache.frame;
                 let seen = cache.seen.entry(hash).or_default();
@@ -218,6 +269,15 @@ impl<T: Clone> FramePlanner<T> {
                 };
                 if !returning {
                     seen.push((key, Arc::downgrade(path.vertices), frame_number));
+                    match ahead {
+                        Ahead::Nothing => self.path_ahead.missed = true,
+                        Ahead::Seen(Some(planned)) => {
+                            if self.place_planned(frame, planned, clip, scale_factor) {
+                                return Ok(true);
+                            }
+                        }
+                        Ahead::Seen(None) => {}
+                    }
                     let mut geometry = std::mem::take(&mut frame.path);
                     let built = geometry
                         .set(
@@ -230,7 +290,7 @@ impl<T: Clone> FramePlanner<T> {
                             self.build_path(frame, &geometry, path.color, clip, scale_factor)
                         });
                     frame.path = geometry;
-                    return built;
+                    return built.map(|()| false);
                 }
                 let mut geometry = PathGeometry::default();
                 geometry.set(
@@ -254,7 +314,53 @@ impl<T: Clone> FramePlanner<T> {
                 paths.len() - 1
             }
         };
-        self.draw_kept(frame, hash, index, path.color, visible, clip, scale_factor)
+        self.draw_kept(frame, hash, index, path.color, visible, clip, scale_factor)?;
+        Ok(false)
+    }
+
+    /// Draws a path from tiles worked out ahead, leaving the caches as building it
+    /// would. Returns false, having done nothing, when they may know the path.
+    fn place_planned(
+        &mut self,
+        frame: &mut FrameData<T>,
+        path: PlannedPath<'_>,
+        clip: u32,
+        scale_factor: [f32; 2],
+    ) -> bool {
+        // As `place_path_sprite` does before it looks a path up.
+        self.path_sprites.sync_epoch(self.text_cache.epoch());
+        let sprite_known = path
+            .sprite
+            .is_some_and(|hash| self.path_sprites.knows(hash));
+        if sprite_known || self.path_tiles.knows(path.hash) {
+            return false;
+        }
+        if let Some(hash) = path.sprite {
+            self.path_sprites.note(hash);
+        }
+        self.path_tiles.note(path.hash);
+        let start = frame.path_tiles.len() as u32;
+        let base = frame.path_edges.len() as u32;
+        frame.path_edges.extend_from_slice(path.edges);
+        frame.path_tiles.extend(path.tiles.iter().map(|tile| {
+            // A tile without edges lists them from 0.
+            let first = if tile.edges[1] == 0 { 0 } else { base };
+            GpuPathTile {
+                edges: [tile.edges[0] + first, tile.edges[1]],
+                ..*tile
+            }
+        }));
+        if let Some(rect) = path.covered {
+            let kind = ItemKind::Sprites {
+                kind: KIND_PATH,
+                start,
+                count: path.tiles.len() as u32,
+                pages: Pages::default(),
+                simple: false,
+            };
+            frame.push_item(kind, clip, rect, scale_factor[0]);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -560,6 +666,7 @@ fn retaining_an_interleaved_solid_path_keeps_local_edges() {
                         color,
                         stroke_width: None,
                     },
+                    Ahead::Nothing,
                     Some(Bounds::from_xywh(0., 0., 300., 300.)),
                     0,
                     [1.; 2],

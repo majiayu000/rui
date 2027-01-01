@@ -88,6 +88,19 @@ pub(crate) fn overlaps(a: Rect, b: Rect) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
+pub(super) fn outset(rect: Rect, by: f32) -> Rect {
+    [rect[0] - by, rect[1] - by, rect[2] + by, rect[3] + by]
+}
+
+pub(super) fn union(a: Rect, b: Rect) -> Rect {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

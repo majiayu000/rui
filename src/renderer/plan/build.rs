@@ -1,8 +1,8 @@
 //! Planning a frame: the scene becomes instance data and a plan of draws.
 
 use super::frame::{ItemKind, Pages};
-use super::order::{Rect, overlaps};
-use super::path_cache::PathPrimitive;
+use super::order::{Rect, outset, overlaps, union};
+use super::path_cache::{Ahead, PathPrimitive};
 use super::retained::{damage_scissor, intersect_scissors};
 use super::*;
 use crate::core::geometry::Bounds;
@@ -123,19 +123,6 @@ pub(super) fn bounds_rect(bounds: [f32; 4]) -> Rect {
     ]
 }
 
-pub(super) fn outset(rect: Rect, by: f32) -> Rect {
-    [rect[0] - by, rect[1] - by, rect[2] + by, rect[3] + by]
-}
-
-pub(super) fn union(a: Rect, b: Rect) -> Rect {
-    [
-        a[0].min(b[0]),
-        a[1].min(b[1]),
-        a[2].max(b[2]),
-        a[3].max(b[3]),
-    ]
-}
-
 /// The device pixels `clip` keeps, or the whole drawable without one.
 fn scissor_rect(clip: Option<Bounds>, [sx, sy]: [f32; 2], drawable_size: Size) -> ScissorRect {
     let Some(bounds) = clip else {
@@ -202,7 +189,7 @@ fn partial_damage(
 pub(super) struct Walk {
     pub viewport: Bounds,
     /// What the current clip and damage leave visible to the planner.
-    visible: Option<Bounds>,
+    pub visible: Option<Bounds>,
     /// Pictures and images can introduce a separately rounded clip.
     nested: Option<Bounds>,
     pub scale_factor: f32,
@@ -302,8 +289,12 @@ impl<T: Clone> FramePlanner<T> {
             clip: 0,
         };
         walk.set_clip(frame);
-        for primitive in scene.primitives() {
-            self.build_primitive(frame, primitive, &mut walk, upload)?;
+        let mut rest = scene.primitives().iter();
+        while let Some(primitive) = rest.next() {
+            if self.build_primitive(frame, primitive, &mut walk, upload)? {
+                let ahead = self.build_ahead(frame, rest.as_slice(), &mut walk, upload)?;
+                rest = ahead.iter();
+            }
         }
         frame.clip_stack = walk.clip_stack;
 
@@ -344,9 +335,12 @@ impl<T: Clone> FramePlanner<T> {
         upload: &impl TextureUpload<Texture = T>,
     ) -> Result<(), RendererError> {
         self.build_primitive(frame, primitive, walk, upload)
+            .map(|_| ())
     }
 
-    /// Plans one primitive of the walk through a scene.
+    /// Plans one primitive of the walk through a scene. Returns whether it had a
+    /// path not kept from earlier; known to be false for other kinds, so that the
+    /// loop asks nothing more after each quad.
     // Inlined into the loop over the scene, which every quad goes through.
     #[inline(always)]
     fn build_primitive(
@@ -355,7 +349,7 @@ impl<T: Clone> FramePlanner<T> {
         primitive: &Primitive,
         walk: &mut Walk,
         upload: &impl TextureUpload<Texture = T>,
-    ) -> Result<(), RendererError> {
+    ) -> Result<bool, RendererError> {
         let visible = match primitive {
             Primitive::Picture { .. }
             | Primitive::Image {
@@ -381,20 +375,20 @@ impl<T: Clone> FramePlanner<T> {
                 || visible.is_none()
                 || walk.clip_stack.is_empty()
             {
-                return Ok(());
+                return Ok(false);
             }
             // Paths test device pixels. A clip inside the picture can
             // round its origin and size up separately, extending the
             // parent's right or bottom edge by one pixel.
             let Reach::Within(b) = primitive.reach() else {
-                return Ok(());
+                return Ok(false);
             };
             let sx = walk.scale_factor;
             let sy = frame.vertical_scale;
             let reach = [b.x() * sx, b.y() * sy, b.max_x() * sx, b.max_y() * sy];
             let [x, y, right, bottom] = frame.clip_edges[walk.clip as usize];
             if !overlaps(reach, [x, y, right + 1., bottom + 1.]) {
-                return Ok(());
+                return Ok(false);
             }
         }
         match primitive {
@@ -428,7 +422,7 @@ impl<T: Clone> FramePlanner<T> {
                 corner_radii,
             } => {
                 if !visible.is_some_and(|visible| quad_reach(*bounds).intersects(&visible)) {
-                    return Ok(());
+                    return Ok(false);
                 }
                 let quad = GpuQuad::solid(
                     *bounds,
@@ -557,10 +551,12 @@ impl<T: Clone> FramePlanner<T> {
                     stroke_width: *stroke_width,
                 };
                 let scale = [walk.scale_factor, frame.vertical_scale];
-                self.build_path_primitive(frame, path, visible, walk.clip, scale)?;
+                self.build_path_primitive(frame, path, Ahead::Nothing, visible, walk.clip, scale)?;
+                return Ok(self.path_ahead.missed);
             }
             Primitive::Picture { picture, offset } => {
                 self.build_picture(frame, picture, *offset, walk, upload)?;
+                return Ok(self.path_ahead.missed);
             }
             Primitive::PushClip { bounds, .. } => {
                 let new_clip = if let Some(prev) = walk.clip_stack.last() {
@@ -577,7 +573,7 @@ impl<T: Clone> FramePlanner<T> {
                 walk.set_clip(frame);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]

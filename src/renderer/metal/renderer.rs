@@ -96,6 +96,8 @@ pub struct MetalRenderer {
     sprite_pipeline: Retained<PipelineState>,
     /// Glyphs and aligned plain quads inside their clips: see `simple_fragment`.
     simple_pipeline: Retained<PipelineState>,
+    /// Draws of nothing but paths.
+    path_pipeline: Retained<PipelineState>,
     image_pipeline: Retained<PipelineState>,
     retained_pipelines: RetainedPipelines,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
@@ -264,6 +266,7 @@ impl MetalRenderer {
                     [
                         ("sprite_vertex", "sprite_fragment"),
                         ("sprite_vertex", "simple_fragment"),
+                        ("sprite_vertex", "path_fragment"),
                     ],
                 )
             });
@@ -286,7 +289,7 @@ impl MetalRenderer {
             (sprite, image, retained)
         });
         let (
-            ([sprite_pipeline, simple_pipeline], sprite),
+            ([sprite_pipeline, simple_pipeline, path_pipeline], sprite),
             ([image_pipeline], image),
             (retained_pipelines, retained),
         ) = (sprite?, image?, retained?);
@@ -312,6 +315,7 @@ impl MetalRenderer {
             command_queue,
             sprite_pipeline,
             simple_pipeline,
+            path_pipeline,
             image_pipeline,
             retained_pipelines,
             sampler,

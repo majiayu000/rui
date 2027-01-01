@@ -47,6 +47,45 @@ impl PathTiles {
             .retain(|_, last_seen| *last_seen + UNUSED_TILE_FRAMES >= frame);
     }
 
+    /// What is noted of paths not kept, for tests.
+    #[cfg(test)]
+    pub(super) fn noted(&self) -> Vec<(u64, u64)> {
+        let seen = self.seen.iter().map(|(hash, frame)| (*hash, *frame));
+        let kept = self.entries.iter();
+        let kept = kept.map(|(hash, paths)| (*hash, paths.len() as u64));
+        let mut noted: Vec<_> = seen.chain(kept).collect();
+        noted.sort_unstable();
+        noted
+    }
+
+    /// The hash of `geometry` tiled for `visible`.
+    pub(super) fn key(geometry: &PathGeometry, visible: [f32; 4], scale_factor: [f32; 2]) -> u64 {
+        // Four parallel FNV-style lanes, one per coordinate, seeded by the clip.
+        // Fold the high bits down so pairs of sign changes don't cancel.
+        let mut lanes = visible.map(f32::to_bits);
+        for edge in &geometry.edges {
+            for i in 0..4 {
+                let bits = edge[i].to_bits();
+                lanes[i] = (lanes[i] ^ bits ^ (bits >> 16)).wrapping_mul(0x0100_0193);
+            }
+        }
+        hash_edges([lanes.map(f32::from_bits)])
+            ^ u64::from(scale_factor[0].to_bits())
+            ^ (u64::from(scale_factor[1].to_bits()) << 32)
+    }
+
+    /// Whether a path of this hash was seen on an earlier frame, so its tiles
+    /// are kept, or will be.
+    pub(super) fn knows(&self, hash: u64) -> bool {
+        let earlier = |seen: &u64| *seen < self.frame;
+        self.entries.contains_key(&hash) || self.seen.get(&hash).is_some_and(earlier)
+    }
+
+    /// Notes a path of a hash not known, as `push` does.
+    pub(super) fn note(&mut self, hash: u64) {
+        self.seen.insert(hash, self.frame);
+    }
+
     /// `PathGeometry::push_tiles`, from the kept tiles when there are some.
     pub(super) fn push(
         &mut self,
@@ -57,18 +96,7 @@ impl PathTiles {
         tiles: &mut Vec<GpuPathTile>,
         edges: &mut Vec<[f32; 4]>,
     ) -> Option<[f32; 4]> {
-        // Four parallel FNV-style lanes, one per coordinate, seeded by the clip.
-        // Fold the high bits down so pairs of sign changes don't cancel.
-        let mut lanes = visible.map(f32::to_bits);
-        for edge in &geometry.edges {
-            for i in 0..4 {
-                let bits = edge[i].to_bits();
-                lanes[i] = (lanes[i] ^ bits ^ (bits >> 16)).wrapping_mul(0x0100_0193);
-            }
-        }
-        let hash = hash_edges(&[lanes.map(f32::from_bits)])
-            ^ u64::from(scale_factor[0].to_bits())
-            ^ (u64::from(scale_factor[1].to_bits()) << 32);
+        let hash = Self::key(geometry, visible, scale_factor);
         let frame = self.frame;
         let kept = self.entries.get_mut(&hash).and_then(|paths| {
             paths.iter().position(|path| {

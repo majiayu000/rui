@@ -5,10 +5,10 @@ use crate::renderer::text::AtlasSlot;
 
 /// A hash of `edges`' exact coordinates, in two lanes, one point of each edge
 /// each, so the multiplies of a long path overlap.
-pub(super) fn hash_edges(edges: &[[f32; 4]]) -> u64 {
+pub(super) fn hash_edges(edges: impl IntoIterator<Item = [f32; 4]>) -> u64 {
     let word = |x: f32, y: f32| (u64::from(x.to_bits()) << 32) | u64::from(y.to_bits());
     let (mut a, mut b) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
-    for &[ax, ay, bx, by] in edges {
+    for [ax, ay, bx, by] in edges {
         a = (a ^ word(ax, ay))
             .wrapping_mul(0x0000_0100_0000_01b3)
             .rotate_left(29);
@@ -99,6 +99,31 @@ impl PathSprites {
         x1.ceil() - x0.floor() <= MAX_SPRITE_SIZE && y1.ceil() - y0.floor() <= MAX_SPRITE_SIZE
     }
 
+    /// The hash `lookup` finds `geometry` by; `None` when it is too large for the
+    /// atlas.
+    pub(super) fn key(geometry: &PathGeometry) -> Option<u64> {
+        let [x0, y0, x1, y1] = geometry.bounds;
+        let [x, y] = [x0.floor(), y0.floor()];
+        if x1.ceil() - x > MAX_SPRITE_SIZE || y1.ceil() - y > MAX_SPRITE_SIZE {
+            return None;
+        }
+        let edges = geometry.edges.iter();
+        Some(hash_edges(
+            edges.map(|&[ax, ay, bx, by]| [ax - x, ay - y, bx - x, by - y]),
+        ))
+    }
+
+    /// Whether `lookup` may find a path of this hash seen on an earlier frame.
+    pub(super) fn knows(&self, hash: u64) -> bool {
+        let earlier = |seen: &u64| *seen < self.frame;
+        self.entries.contains_key(&hash) || self.seen.get(&hash).is_some_and(earlier)
+    }
+
+    /// Notes a path of a hash not known, as `lookup` does.
+    pub(super) fn note(&mut self, hash: u64) {
+        self.seen.insert(hash, self.frame);
+    }
+
     pub(super) fn lookup(&mut self, geometry: &PathGeometry) -> SpriteLookup {
         let [x0, y0, x1, y1] = geometry.bounds;
         let origin = [x0.floor(), y0.floor()];
@@ -121,7 +146,7 @@ impl PathSprites {
                     by - origin[1],
                 ]
             }));
-        let hash = hash_edges(&self.relative);
+        let hash = hash_edges(self.relative.iter().copied());
         let frame = self.frame;
         let relative = &self.relative;
         if let Some(entry) = self
@@ -147,6 +172,23 @@ impl PathSprites {
             }
             _ => SpriteLookup::Analytic,
         }
+    }
+
+    /// What is noted of paths not kept, for tests.
+    #[cfg(test)]
+    pub(super) fn noted(&self) -> Vec<(u64, u64)> {
+        let mut noted: Vec<_> = self
+            .seen
+            .iter()
+            .map(|(hash, frame)| (*hash, *frame))
+            .collect();
+        noted.extend(
+            self.entries
+                .iter()
+                .map(|(hash, paths)| (*hash, paths.len() as u64)),
+        );
+        noted.sort_unstable();
+        noted
     }
 
     /// How many paths have a slot.

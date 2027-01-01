@@ -1,9 +1,11 @@
 //! WGSL ports of the Metal shaders in `renderer/metal/shaders.rs`. Each function
 //! keeps the Metal one's name and arithmetic, so a change to one set is easy to
-//! mirror in the other. Two things differ because WGSL requires them:
-//! derivatives (`fwidth`) are taken before any branch on the sprite's kind, and
-//! textures are sampled with `textureSampleLevel` at level 0, which is what
-//! `sample` reads from the single-level atlas pages and images.
+//! mirror in the other. Two things differ because of WGSL: textures are sampled
+//! with `textureSampleLevel` at level 0, which is what `sample` reads from the
+//! single-level atlas pages and images, and the functions that take derivatives
+//! (`fwidth`) inside a branch turn off the rule against it. Those branches are on
+//! a sprite's kind, which every fragment of a triangle shares, helpers included,
+//! so the derivatives are as defined as in the Metal ones.
 
 /// Color helpers placed ahead of every shader, as `COLOR_SHADER` is in Metal.
 pub(super) const COLOR_SHADER: &str = r#"
@@ -162,23 +164,21 @@ struct PathInstance {
 @group(1) @binding(1) var color_atlas: texture_2d<f32>;
 @group(1) @binding(2) var samp: sampler;
 
-// Fields are shared between kinds where their meaning matches.
+// Fields are shared between kinds where their meaning matches. The fragment
+// reads everything else from the instance at `index`: every vertex output is
+// written to memory for each of an instance's vertices, which dominates small
+// sprites such as glyphs and path tiles.
 struct VertexOut {
     @builtin(position) position: vec4<f32>,
     @location(0) @interpolate(flat) kind: u32,     // kind and flags
-    @location(1) @interpolate(flat) clip: vec4<f32>, // x0, y0, x1, y1 in device pixels
-    @location(2) uv: vec2<f32>,          // quad: unit position; glyph: atlas position
-    @location(3) color: vec4<f32>,       // quad: background; shadow and glyph: color
-    @location(4) border_color: vec4<f32>,
-    @location(5) border_widths: vec4<f32>,
-    @location(6) corner_radii: vec4<f32>,
-    @location(7) gradient_start: vec4<f32>,
-    @location(8) gradient_end: vec4<f32>,
-    @location(9) gradient_params: vec4<f32>,
-    @location(10) size: vec2<f32>,       // quad: size; shadow: half size
-    @location(11) point: vec2<f32>,      // shadow: position relative to the rectangle's center
-    @location(12) scalar: f32,           // shadow: sigma; glyph: luma
-    @location(13) @interpolate(flat) path: u32,    // path: index of the tile
+    @location(1) @interpolate(flat) index: u32,    // index into the kind's buffer
+    @location(2) @interpolate(flat) clip: u32,     // index of the clip rectangle
+    @location(3) uv: vec2<f32>,          // quad: unit position; shadow: position relative to
+                                         // the rectangle's center; glyph: atlas position
+    @location(4) color: vec4<f32>,       // linear: quad background; shadow and glyph color
+    @location(5) scalar: f32,            // shadow: sigma; glyph: luma
+    @location(6) border_widths: vec4<f32>, // interpolated: read from the instance they
+                                         // round differently in the last bit
 };
 
 // The corner `unit_pos` of the rectangle at `origin` of `size`. Marks the sprite
@@ -210,16 +210,7 @@ fn quad_vertex(out: ptr<function, VertexOut>, instance: QuadInstance, unit_pos: 
             (*out).kind |= ALIGNED_QUAD;
         }
     }
-    (*out).border_color = linear_color(instance.border_color);
     (*out).border_widths = instance.border_widths;
-    (*out).corner_radii = instance.corner_radii;
-    // Gradient stops go to the fragment shader as premultiplied oklab.
-    let start = linear_color(instance.gradient_start);
-    let end = linear_color(instance.gradient_end);
-    (*out).gradient_start = vec4<f32>(linear_to_oklab(start.rgb) * start.a, start.a);
-    (*out).gradient_end = vec4<f32>(linear_to_oklab(end.rgb) * end.a, end.a);
-    (*out).gradient_params = instance.gradient_params;
-    (*out).size = size;
 }
 
 fn shadow_vertex(out: ptr<function, VertexOut>, instance: ShadowInstance, unit_pos: vec2<f32>,
@@ -234,10 +225,8 @@ fn shadow_vertex(out: ptr<function, VertexOut>, instance: ShadowInstance, unit_p
                            instance.bounds.zw + 2.0 * margin, unit_pos, clip);
 
     (*out).position = to_clip_space(pixel_pos, viewport_size);
-    (*out).point = pixel_pos - center;
-    (*out).size = half_size;
+    (*out).uv = pixel_pos - center;
     (*out).color = linear_color(instance.color);
-    (*out).corner_radii = instance.corner_radii;
     (*out).scalar = sigma;
 }
 
@@ -256,22 +245,26 @@ fn path_vertex(out: ptr<function, VertexOut>, index: u32, unit_pos: vec2<f32>,
     (*out).position = to_clip_space(
         corner(out, bounds.xy, bounds.zw, unit_pos, clip), viewport_size);
     (*out).color = linear_color(paths[index].color);
-    (*out).path = index;
 }
 
 @vertex
 fn sprite_vertex(@builtin(vertex_index) vertex_id: u32,
                  @builtin(instance_index) instance_id: u32) -> VertexOut {
-    let sprite = refs[instance_id];
+    // Six vertices: a strip of four interpolates `uv` differently in the last
+    // bit, which moves the edges of rounded corners.
+    return sprite_corner(unit_position(vertex_id), refs[instance_id]);
+}
+
+fn sprite_corner(unit_pos: vec2<f32>, sprite: SpriteRef) -> VertexOut {
     let kind = sprite.index >> 29u;
     let index = sprite.index & 0x1fffffffu;
-    let unit_pos = unit_position(vertex_id);
 
     var out: VertexOut;
     out.kind = kind;
-    out.clip = clips[sprite.clip];
+    out.index = index;
+    out.clip = sprite.clip;
     let viewport_size = uniforms.viewport_size;
-    let clip = out.clip * (viewport_size / uniforms.drawable_size).xyxy;
+    let clip = clips[sprite.clip] * (viewport_size / uniforms.drawable_size).xyxy;
     if (kind == KIND_QUAD) {
         quad_vertex(&out, quads[index], unit_pos, clip, viewport_size,
                     uniforms.drawable_size / viewport_size);
@@ -317,34 +310,41 @@ fn mix_oklab(start: vec4<f32>, end: vec4<f32>, t: f32) -> vec4<f32> {
     return vec4<f32>(saturate(oklab_to_linear(lab.xyz / lab.a)), lab.a);
 }
 
+// A gradient stop as premultiplied oklab.
+fn oklab_stop(srgb: vec4<f32>) -> vec4<f32> {
+    let color = linear_color(srgb);
+    return vec4<f32>(linear_to_oklab(color.rgb) * color.a, color.a);
+}
+
 fn resolve_fill(in: VertexOut) -> vec4<f32> {
-    let fill_type = in.gradient_params.x;
+    let fill_type = quads[in.index].gradient_params.x;
     if (fill_type < 0.5) {
         return in.color;
     } else if (fill_type < 1.5) {
-        let angle = in.gradient_params.y;
+        let angle = quads[in.index].gradient_params.y;
         let dir = vec2<f32>(cos(angle), sin(angle));
         let uv = in.uv - vec2<f32>(0.5, 0.5);
         let t = clamp(dot(uv, dir) + 0.5, 0.0, 1.0);
-        return mix_oklab(in.gradient_start, in.gradient_end, t);
+        return mix_oklab(oklab_stop(quads[in.index].gradient_start),
+                         oklab_stop(quads[in.index].gradient_end), t);
     } else {
         let uv = in.uv - vec2<f32>(0.5, 0.5);
         let t = clamp(length(uv) * 2.0, 0.0, 1.0);
-        return mix_oklab(in.gradient_start, in.gradient_end, t);
+        return mix_oklab(oklab_stop(quads[in.index].gradient_start),
+                         oklab_stop(quads[in.index].gradient_end), t);
     }
 }
 
-// The quad's outer distance: `plain_quad_fragment` and `quad_fragment` in Metal
-// compute the same value (a plain quad's radii are all zero).
-fn quad_distance(in: VertexOut) -> f32 {
-    let half_size = in.size / 2.0;
-    let rel_point = in.uv * in.size - half_size;
-    let corner_radius = min(pick_corner_radius(in.uv, in.corner_radii), min(half_size.x, half_size.y));
-    return rounded_rect_sdf(rel_point, half_size, corner_radius);
-}
-
-// `plain_quad_fragment` for a PLAIN_QUAD.
-fn plain_quad_fragment(in: VertexOut, dist: f32, aa: f32) -> vec4<f32> {
+// `quad_fragment` for a PLAIN_QUAD: the same arithmetic, without the work its
+// corners, border and gradient would need.
+@diagnostic(off, derivative_uniformity)
+fn plain_quad_fragment(in: VertexOut) -> vec4<f32> {
+    let size = quads[in.index].bounds.zw;
+    let half_size = size / 2.0;
+    let rel_point = in.uv * size - half_size;
+    let corner_radius = min(0.0, min(half_size.x, half_size.y));
+    let dist = rounded_rect_sdf(rel_point, half_size, corner_radius);
+    let aa = fwidth(dist);
     let alpha = coverage(dist, aa);
     if (alpha < 0.001) {
         discard;
@@ -352,10 +352,15 @@ fn plain_quad_fragment(in: VertexOut, dist: f32, aa: f32) -> vec4<f32> {
     return vec4<f32>(in.color.rgb, in.color.a * alpha);
 }
 
-fn quad_fragment(in: VertexOut, dist: f32, aa: f32) -> vec4<f32> {
-    let half_size = in.size / 2.0;
-    let rel_point = in.uv * in.size - half_size;
-    let corner_radius = min(pick_corner_radius(in.uv, in.corner_radii), min(half_size.x, half_size.y));
+@diagnostic(off, derivative_uniformity)
+fn quad_fragment(in: VertexOut) -> vec4<f32> {
+    let size = quads[in.index].bounds.zw;
+    let half_size = size / 2.0;
+    let rel_point = in.uv * size - half_size;
+    let corner_radius = min(pick_corner_radius(in.uv, quads[in.index].corner_radii),
+                            min(half_size.x, half_size.y));
+    let dist = rounded_rect_sdf(rel_point, half_size, corner_radius);
+    let aa = fwidth(dist);
     let alpha = coverage(dist, aa);
 
     if (alpha < 0.001) {
@@ -365,8 +370,9 @@ fn quad_fragment(in: VertexOut, dist: f32, aa: f32) -> vec4<f32> {
     let fill_color = resolve_fill(in);
 
     // Border handling
-    let border_width = max(max(in.border_widths.x, in.border_widths.y),
-                           max(in.border_widths.z, in.border_widths.w));
+    let border_widths = in.border_widths;
+    let border_width = max(max(border_widths.x, border_widths.y),
+                           max(border_widths.z, border_widths.w));
 
     if (border_width > 0.0) {
         // Inner edge for border
@@ -378,7 +384,8 @@ fn quad_fragment(in: VertexOut, dist: f32, aa: f32) -> vec4<f32> {
         let in_border = alpha - border_alpha;
 
         // Mix border and background
-        let color = mix(fill_color, in.border_color, clamp(in_border / alpha, 0.0, 1.0));
+        let border_color = linear_color(quads[in.index].border_color);
+        let color = mix(fill_color, border_color, clamp(in_border / alpha, 0.0, 1.0));
         return vec4<f32>(color.rgb, color.a * alpha);
     }
 
@@ -412,13 +419,14 @@ fn blur_along_x(x: f32, y: f32, sigma: f32, corner: f32, half_size: vec2<f32>) -
 }
 
 fn shadow_fragment(in: VertexOut) -> vec4<f32> {
-    let point = in.point;
-    let half_size = in.size;
+    let point = in.uv;
+    let half_size = shadows[in.index].bounds.zw * 0.5;
     let sigma = in.scalar;
 
+    let radii = shadows[in.index].corner_radii;
     var corner = select(
-        select(in.corner_radii.z, in.corner_radii.y, point.y < 0.0),
-        select(in.corner_radii.w, in.corner_radii.x, point.y < 0.0),
+        select(radii.z, radii.y, point.y < 0.0),
+        select(radii.w, radii.x, point.y < 0.0),
         point.x < 0.0);
     corner = clamp(corner, 0.0, min(half_size.x, half_size.y));
 
@@ -479,9 +487,9 @@ fn path_coverage(in: VertexOut) -> f32 {
     let left = in.position.x - 0.5;
     let top = in.position.y - 0.5;
     let bottom = in.position.y + 0.5;
-    var area = paths[in.path].backdrop[clamp(i32(top - paths[in.path].top), 0, 15)];
-    let first = paths[in.path].edges.x;
-    let end = first + paths[in.path].edges.y;
+    var area = paths[in.index].backdrop[clamp(i32(top - paths[in.index].top), 0, 15)];
+    let first = paths[in.index].edges.x;
+    let end = first + paths[in.index].edges.y;
     for (var i = first; i < end; i++) {
         let edge = edges[i];
         if (edge.y == edge.w) {
@@ -505,26 +513,24 @@ fn path_coverage(in: VertexOut) -> f32 {
 
 @fragment
 fn sprite_fragment(in: VertexOut) -> @location(0) vec4<f32> {
-    // Derivatives first, while every fragment of the quad runs them.
-    let dist = quad_distance(in);
-    let aa = fwidth(dist);
-
     var color: vec4<f32>;
     let kind = in.kind & KIND_MASK;
     if ((in.kind & ALIGNED_QUAD) != 0u) {
         color = in.color;
-    } else if ((in.kind & PLAIN_QUAD) != 0u) {
-        color = plain_quad_fragment(in, dist, aa);
-    } else if (kind == KIND_QUAD) {
-        color = quad_fragment(in, dist, aa);
-    } else if (kind == KIND_SHADOW) {
-        color = shadow_fragment(in);
     } else if (kind == KIND_GLYPH) {
+        // The most frequent kinds come first: on Apple GPUs a branch costs
+        // more the further down the chain it is.
         color = glyph_fragment(in);
     } else if (kind == KIND_PATH) {
         color = vec4<f32>(in.color.rgb, in.color.a * path_coverage(in));
     } else if (kind == KIND_PATH_SPRITE) {
         color = vec4<f32>(in.color.rgb, in.color.a * textureSampleLevel(atlas, samp, in.uv, 0.0).r);
+    } else if ((in.kind & PLAIN_QUAD) != 0u) {
+        color = plain_quad_fragment(in);
+    } else if (kind == KIND_QUAD) {
+        color = quad_fragment(in);
+    } else if (kind == KIND_SHADOW) {
+        color = shadow_fragment(in);
     } else {
         // A color glyph keeps its own colors, read as linear from the sRGB
         // page, and takes only the text's opacity.
@@ -533,10 +539,52 @@ fn sprite_fragment(in: VertexOut) -> @location(0) vec4<f32> {
     }
     // Pixel centers sit on half pixels, so this keeps exactly the pixels a
     // scissor rectangle of the same integer edges would.
-    let pixel = in.position.xy;
-    if ((in.kind & CROSSES_CLIP) != 0u &&
-        (pixel.x < in.clip.x || pixel.y < in.clip.y || pixel.x >= in.clip.z || pixel.y >= in.clip.w)) {
-        discard;
+    if ((in.kind & CROSSES_CLIP) != 0u) {
+        let pixel = in.position.xy;
+        let clip = clips[in.clip];
+        if (pixel.x < clip.x || pixel.y < clip.y || pixel.x >= clip.z || pixel.y >= clip.w) {
+            discard;
+        }
+    }
+    return color;
+}
+
+// A draw of paths alone, whole or as sprites, passes less between its stages.
+struct PathOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) tagged: u32,   // `SpriteRef::index`
+    @location(1) @interpolate(flat) clip: u32,     // the clip it crosses, or 0
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+};
+
+@vertex
+fn path_draw_vertex(@builtin(vertex_index) vertex_id: u32,
+                    @builtin(instance_index) instance_id: u32) -> PathOut {
+    let out = sprite_corner(unit_position(vertex_id), refs[instance_id]);
+    return PathOut(out.position, refs[instance_id].index,
+                   select(0u, out.clip, (out.kind & CROSSES_CLIP) != 0u), out.uv, out.color);
+}
+
+@fragment
+fn path_draw_fragment(path: PathOut) -> @location(0) vec4<f32> {
+    var in: VertexOut;
+    in.position = path.position;
+    in.index = path.tagged & 0x1fffffffu;
+    in.uv = path.uv;
+    in.color = path.color;
+    var color: vec4<f32>;
+    let kind = path.tagged >> 29u;
+    if (kind == KIND_PATH) {
+        color = vec4<f32>(in.color.rgb, in.color.a * path_coverage(in));
+    } else {
+        color = vec4<f32>(in.color.rgb, in.color.a * textureSampleLevel(atlas, samp, in.uv, 0.0).r);
+    }
+    if (path.clip != 0u) {
+        let clip = clips[path.clip];
+        if (any(in.position.xy < clip.xy) || any(in.position.xy >= clip.zw)) {
+            discard;
+        }
     }
     return color;
 }

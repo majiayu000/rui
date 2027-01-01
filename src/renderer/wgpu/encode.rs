@@ -1,5 +1,6 @@
 //! Encoding a planned frame into one render pass, and the retained copy.
 
+use super::path_staging::is_made;
 use super::{FRAME_UPLOAD_CHUNK_BYTES, ImageTexture};
 use super::{WgpuFrameStats, WgpuRenderer};
 use crate::core::geometry::{Bounds, Size};
@@ -40,6 +41,8 @@ pub(super) struct PathBuffer {
     tiles: usize,
     edges_at: u64,
     edges: usize,
+    /// The device is known to have made the buffer.
+    made: bool,
     /// The arena this buffer holds.
     kept: ArenaMark,
     /// Frames in a row that needed at most a quarter of the buffer.
@@ -86,6 +89,35 @@ pub(super) struct Retained<'a> {
     /// What to draw again, in logical pixels; `None` draws everything.
     pub damage: Option<Bounds>,
     pub copy_to: &'a wgpu::TextureView,
+}
+
+/// Bytes to copy into the path buffer.
+struct PathWrites<'a> {
+    /// Tiles and edges, at their offsets.
+    parts: [(u64, &'a [u8]); 2],
+    /// They must not depend on this frame's commands: some stay for later
+    /// frames, which will not write them again, or the device may not have made
+    /// the buffer and is to report it as the queue does.
+    queued: bool,
+}
+
+impl<'a> PathWrites<'a> {
+    /// Splits off the end of what is to be staged, for the queue. If the device
+    /// refuses the frame, writes left in the queue are submitted without it, and
+    /// tell when earlier frames are done. That decides how later ones upload.
+    fn split_last(&mut self) -> [(u64, &'a [u8]); 2] {
+        const LAST: usize = PathBuffer::EDGE;
+        let mut split = [(0, &[][..]); 2];
+        if let Some((offset, bytes)) = (self.parts.iter_mut())
+            .rev()
+            .find(|(_, bytes)| !bytes.is_empty())
+        {
+            let (staged, last) = bytes.split_at(bytes.len() - LAST);
+            split[0] = (*offset + staged.len() as u64, last);
+            *bytes = staged;
+        }
+        split
+    }
 }
 
 /// Lay out a binding and keep its source slice for a single copy to staging.
@@ -204,7 +236,34 @@ impl WgpuRenderer {
         };
 
         let quads = (quads_at as u64, quad_bytes as u64);
-        let (paths, path_data) = self.write_paths(frame);
+        // A fixed-size belt can reuse up to three mapped chunks. Let the queue
+        // handle unusually large writes or a caller submitting faster than
+        // those chunks can come back, so the renderer does not retain more.
+        let pending = self.submitted_frame - self.completed_frame.load(Ordering::Acquire);
+        let staged = pending < 3 && upload_size <= FRAME_UPLOAD_CHUNK_BYTES;
+        let (paths, path_data, mut path_writes) = self.path_buffer(frame);
+        // Paths share the frame's chunk or go elsewhere, so they never make its
+        // belt keep another.
+        let path_bytes: usize = path_writes.parts.iter().map(|(_, bytes)| bytes.len()).sum();
+        // The queue writes what stays even if the device refuses this frame's
+        // commands, a copy from staging memory among them.
+        let stage_paths = staged
+            && !path_writes.queued
+            && upload_size + path_bytes + 2 * wgpu::MAP_ALIGNMENT as usize
+                <= FRAME_UPLOAD_CHUNK_BYTES;
+        let large = path_bytes > FRAME_UPLOAD_CHUNK_BYTES;
+        let own_chunk =
+            self.path_staging.prepare(path_bytes, large) && staged && !path_writes.queued;
+        let queued = if stage_paths || own_chunk {
+            path_writes.split_last()
+        } else {
+            std::mem::take(&mut path_writes.parts)
+        };
+        for (offset, bytes) in queued {
+            if !bytes.is_empty() {
+                self.queue.write_buffer(&paths, offset, bytes);
+            }
+        }
 
         let sprites = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("rui sprites"),
@@ -265,12 +324,8 @@ impl WgpuRenderer {
             }
             dst.slice(end..).fill(0);
         };
-        // A fixed-size belt can reuse up to three mapped chunks. Let the queue
-        // handle unusually large writes or a caller submitting faster than
-        // those chunks can come back, so the renderer does not retain more.
-        let pending = self.submitted_frame - self.completed_frame.load(Ordering::Acquire);
         let size = wgpu::BufferSize::new(upload_size as u64).expect("frame contains uniforms");
-        if pending < 3 && upload_size <= FRAME_UPLOAD_CHUNK_BYTES {
+        if staged {
             let mut upload = self
                 .frame_staging
                 .write_buffer(&mut encoder, &buffer, 0, size);
@@ -281,6 +336,23 @@ impl WgpuRenderer {
                 .write_buffer_with(&buffer, 0, size)
                 .ok_or_else(|| RendererError::render_failed("failed to stage the wgpu frame"))?;
             write(upload.slice(..));
+        }
+        if stage_paths {
+            for (offset, bytes) in path_writes.parts {
+                if let Some(size) = wgpu::BufferSize::new(bytes.len() as u64) {
+                    self.frame_staging
+                        .write_buffer(&mut encoder, &paths, offset, size)
+                        .copy_from_slice(bytes);
+                }
+            }
+        } else if own_chunk
+            && !(self.path_staging).write(&self.device, &mut encoder, &paths, path_writes.parts)
+        {
+            for (offset, bytes) in path_writes.parts {
+                if !bytes.is_empty() {
+                    self.queue.write_buffer(&paths, offset, bytes);
+                }
+            }
         }
         let mut stats = WgpuFrameStats::default();
         {
@@ -352,14 +424,19 @@ impl WgpuRenderer {
                     } => {
                         // In a simple draw, only glyphs have an atlas page.
                         let solid = simple && pages == Default::default() && uniform_scale;
-                        if sprites_bound != Some(solid) {
-                            pass.set_pipeline(if solid {
-                                &self.solid_quad_pipeline
-                            } else {
-                                &self.sprite_pipeline
-                            });
-                            pass.set_bind_group(0, &sprites, &[]);
-                            sprites_bound = Some(solid);
+                        let (pipeline, vertices) = if solid {
+                            (&self.solid_quad_pipeline, 4)
+                        } else if !simple && frame.plan.only_paths(start, instances) {
+                            (&self.path_pipeline, 6)
+                        } else {
+                            (&self.sprite_pipeline, 6)
+                        };
+                        if sprites_bound != Some(pipeline) {
+                            pass.set_pipeline(pipeline);
+                            if sprites_bound.is_none() {
+                                pass.set_bind_group(0, &sprites, &[]);
+                            }
+                            sprites_bound = Some(pipeline);
                         }
                         if clip != 0 {
                             scissor(&mut pass, full);
@@ -370,7 +447,6 @@ impl WgpuRenderer {
                             &self.page_groups[&(pages.coverage, pages.color)],
                             &[],
                         );
-                        let vertices = if solid { 4 } else { 6 };
                         pass.draw(0..vertices, start..start + instances);
                         count(&mut stats, instances);
                     }
@@ -431,6 +507,7 @@ impl WgpuRenderer {
         self.frame_staging.finish();
         self.queue.submit([encoder.finish()]);
         self.frame_staging.recall();
+        self.path_staging.recall();
         if !same_quads {
             self.kept_quad_offset = kept_at;
             self.uploaded_quads.clone_from(&frame.kept_quads);
@@ -479,9 +556,12 @@ impl WgpuRenderer {
         Ok(())
     }
 
-    /// Writes the frame's path tiles and edges into the path buffer, all but
-    /// the arena it already holds, and returns it with their bindings.
-    fn write_paths(&mut self, frame: &FrameData<ImageTexture>) -> (wgpu::Buffer, [(u64, u64); 2]) {
+    /// The path buffer, sized for the frame's path tiles and edges, with their
+    /// bindings and what to write: all but the arena it already holds.
+    fn path_buffer<'a>(
+        &mut self,
+        frame: &'a FrameData<ImageTexture>,
+    ) -> (wgpu::Buffer, [(u64, u64); 2], PathWrites<'a>) {
         const TILE: usize = PathBuffer::TILE;
         const EDGE: usize = PathBuffer::EDGE;
         // A binding may not be empty.
@@ -492,13 +572,15 @@ impl WgpuRenderer {
             .and_then(|mut paths| paths.keep_for(tiles, edges).then_some(paths));
         let paths = kept.unwrap_or_else(|| {
             let (tiles, edges, edges_at, size) = PathBuffer::layout(tiles, edges);
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rui paths"),
+                size,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
             PathBuffer {
-                buffer: self.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("rui paths"),
-                    size,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }),
+                made: is_made(&self.device, &self.queue, &buffer),
+                buffer,
                 tiles,
                 edges_at,
                 edges,
@@ -514,9 +596,9 @@ impl WgpuRenderer {
             } else {
                 (0, 0)
             };
-        // Queue writes are ordered after earlier submissions, which may still
+        // These writes are ordered after earlier submissions, which may still
         // read what follows the arena.
-        let written = [
+        let parts = [
             (
                 (from_tiles * TILE) as u64,
                 bytemuck::cast_slice(&frame.path_tiles[from_tiles..]),
@@ -526,11 +608,10 @@ impl WgpuRenderer {
                 bytemuck::cast_slice(&frame.path_edges[from_edges..]),
             ),
         ];
-        for (offset, bytes) in written {
-            if !bytes.is_empty() {
-                self.queue.write_buffer(&paths.buffer, offset, bytes);
-            }
-        }
+        let writes = PathWrites {
+            parts,
+            queued: (from_tiles, from_edges) != (mark.tiles, mark.edges) || !paths.made,
+        };
         let bindings = [
             (0, (tiles * TILE) as u64),
             (paths.edges_at, (edges * EDGE) as u64),
@@ -540,7 +621,7 @@ impl WgpuRenderer {
             kept: mark,
             ..paths
         });
-        (buffer, bindings)
+        (buffer, bindings, writes)
     }
 
     /// The frame buffer, grown to hold at least `bytes`. Each frame's copy is

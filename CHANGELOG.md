@@ -14,6 +14,14 @@ All notable project changes should be recorded here.
   without inserting the text again. `TextInputEvent` callbacks still
   receive `CommitComposition`.
 
+### Rendering
+
+- Frames with many large paths that were not drawn before are tiled on up to
+  four threads. Such frames take fewer milliseconds, with the same pixels.
+  Smaller frames, and WebAssembly, still use one thread.
+- Draws of nothing but paths use a smaller shader on Metal and wgpu, and the
+  wgpu backend keeps its staging memory while frames upload megabytes of paths.
+
 ## 0.3.0-rc.2
 
 ### Installation

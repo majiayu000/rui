@@ -15,7 +15,7 @@
 //! too, as its fragment function draws every kind, so draws never split more
 //! often than they would without it.
 
-use super::order::{OverlapOrder, Rect};
+use super::order::{OverlapOrder, Rect, overlaps};
 
 pub(crate) const KIND_QUAD: u32 = 0;
 pub(crate) const KIND_SHADOW: u32 = 1;
@@ -116,7 +116,13 @@ pub(crate) struct FramePlan {
     pub scene_order: bool,
     pages: Pages,
     order: OverlapOrder,
+    /// The orders of `items` once planned by overlap, in a frame of `size`.
     orders: Vec<u32>,
+    size: [f32; 2],
+    ordered: bool,
+    /// The items `orders` was for until these are planned, if `kept`.
+    previous: Vec<Item>,
+    kept: bool,
     by_order: Vec<u32>,
     pending: Vec<u32>,
     pub refs: Vec<SpriteRef>,
@@ -125,6 +131,10 @@ pub(crate) struct FramePlan {
 
 impl FramePlan {
     pub(crate) fn clear(&mut self) {
+        if std::mem::take(&mut self.ordered) {
+            std::mem::swap(&mut self.items, &mut self.previous);
+            self.kept = true;
+        }
         self.items.clear();
         self.mixed = false;
         self.pages = Pages::default();
@@ -184,18 +194,23 @@ impl FramePlan {
             return;
         }
 
-        self.order.reset(width, height);
-        self.orders.clear();
-        let mut levels = 0;
-        for item in &self.items {
-            let rect = item
-                .rect
-                .or_else(|| rect_of(item.kind, item.clip))
-                .unwrap_or_default();
-            let order = self.order.insert(rect);
-            levels = levels.max(order);
-            self.orders.push(order);
+        for item in &mut self.items {
+            if item.rect.is_none() {
+                item.rect = Some(rect_of(item.kind, item.clip).unwrap_or_default());
+            }
         }
+        let kept = std::mem::take(&mut self.kept) && self.size == [width, height];
+        if !kept || self.reorder().is_none() {
+            self.order.reset(width, height);
+            self.orders.clear();
+            for item in &self.items {
+                let order = self.order.insert(item.rect.unwrap_or_default());
+                self.orders.push(order);
+            }
+        }
+        self.size = [width, height];
+        self.ordered = true;
+        let levels = self.orders.iter().copied().max().unwrap_or(0);
         // Counting sort by order, keeping scene order within a level.
         let mut starts = vec![0u32; levels as usize + 2];
         for &order in &self.orders {
@@ -237,6 +252,72 @@ impl FramePlan {
             }
         }
         self.pending = pending;
+    }
+
+    /// Brings `orders` from the previous items to the present ones, if only a
+    /// few of them moved. An item's order is one more than the highest among
+    /// the earlier ones it overlaps, so only moved items and those that gain or
+    /// lose the one that decided theirs are compared with all before them.
+    fn reorder(&mut self) -> Option<()> {
+        const MOST_MOVED: usize = 4;
+        const MOST_COMPARED: usize = 16;
+        let moving = (self.items.iter().zip(&self.previous))
+            .filter(|(item, previous)| item.rect != previous.rect)
+            .take(MOST_MOVED + 1);
+        if self.items.len() != self.previous.len() || moving.count() > MOST_MOVED {
+            return None;
+        }
+        // Rectangle and order of each earlier item that changed, before and now.
+        let mut moved = [[(Rect::default(), 0); 2]; MOST_MOVED];
+        let mut moves = 0;
+        let mut compared = 0;
+        for (index, (item, previous)) in self.items.iter().zip(&self.previous).enumerate() {
+            let (rect, before) = (item.rect?, previous.rect?);
+            // The index does not find every overlap of any other rectangle.
+            if !(rect[0] <= rect[2] && rect[1] <= rect[3]) {
+                return None;
+            }
+            let order = self.orders[index];
+            let decided = |change: &[(Rect, u32); 2]| {
+                let [was, is] =
+                    change.map(|(other, order)| if overlaps(rect, other) { order } else { 0 });
+                was != is && (was + 1 == order || is + 1 > order)
+            };
+            if rect == before && !moved[..moves].iter().any(decided) {
+                continue;
+            }
+            compared += 1;
+            if compared > MOST_COMPARED {
+                return None;
+            }
+            let below = (self.items[..index].iter().zip(&self.orders))
+                .filter(|(other, _)| other.rect.is_some_and(|other| overlaps(rect, other)))
+                .map(|(_, &order)| order)
+                .max();
+            let new = below.unwrap_or(0) + 1;
+            if rect != before || new != order {
+                if moves == MOST_MOVED {
+                    return None;
+                }
+                moved[moves] = [(before, order), (rect, new)];
+                moves += 1;
+                self.orders[index] = new;
+            }
+        }
+        Some(())
+    }
+
+    /// Whether the `count` sprites drawn from `start` are all paths, which have
+    /// a smaller pipeline of their own.
+    pub(crate) fn only_paths(&self, start: u32, count: u32) -> bool {
+        // Whole chunks at a time, so the compiler can test several at once.
+        let path = |sprite: &SpriteRef| {
+            sprite.index.wrapping_sub(KIND_PATH << 29)
+                <= (KIND_PATH_SPRITE - KIND_PATH) << 29 | 0x1fff_ffff
+        };
+        self.refs[start as usize..][..count as usize]
+            .chunks(64)
+            .all(|sprites| sprites.iter().fold(true, |all, sprite| all & path(sprite)))
     }
 
     /// Adds the item to the open draw if it can share it.
@@ -517,5 +598,73 @@ mod tests {
         quad(&mut plan, 0, rect(0.0, 0.0, 10.0, 10.0));
         plan.plan(100.0, 100.0, |_, _| None);
         assert_eq!(plan.draws.len(), 1);
+    }
+
+    #[test]
+    fn orders_of_a_few_moved_items_match_a_fresh_plan() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut random = |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) % below
+        };
+        let mut kept = FramePlan::default();
+        let mut rects: Vec<Option<Rect>> = Vec::new();
+        for frame in 0..3000 {
+            if frame % 60 == 0 {
+                rects = vec![None; random(90) as usize + 2];
+            }
+            let moves = if frame % 60 == 0 {
+                rects.len()
+            } else {
+                random(7) as usize
+            };
+            for at in 0..moves {
+                let index = if frame % 60 == 0 {
+                    at
+                } else {
+                    random(rects.len() as u64) as usize
+                };
+                let size = if random(9) == 0 { 300 } else { 40 };
+                let mut side = || random(300) as f32 - 10.0;
+                let (x, y) = (side(), side());
+                rects[index] = match random(24) {
+                    0 => None,
+                    1 => Some([x, y, x - 3.0, y + 9.0]),
+                    2 => Some([f32::NAN, y, x, y + 9.0]),
+                    _ => Some(rect(x, y, random(size) as f32, random(size) as f32)),
+                };
+            }
+            // Now and then another size, or one page and so no order at all.
+            let width = if random(20) == 0 { 200.0 } else { 280.0 };
+            let one_page = random(20) == 0;
+            let mut fresh = FramePlan::default();
+            kept.clear();
+            if random(10) == 0 {
+                // A frame that failed before it was planned.
+                quad(&mut kept, 0, rect(0.0, 0.0, 9.0, 9.0));
+                kept.clear();
+            }
+            for plan in [&mut kept, &mut fresh] {
+                for (index, &rect) in rects.iter().enumerate() {
+                    let page = if one_page { 0 } else { index as u32 % 3 };
+                    let kind = ItemKind::Sprites {
+                        kind: KIND_GLYPH,
+                        start: index as u32,
+                        count: 1,
+                        pages: Pages::coverage(page),
+                        simple: false,
+                    };
+                    plan.push(kind, 0, rect);
+                }
+                plan.plan(width, 280.0, |_, _| Some([5.0, 5.0, 60.0, 60.0]));
+            }
+            assert_eq!(kept.draws, fresh.draws, "frame {frame}");
+            assert_eq!(kept.refs, fresh.refs, "frame {frame}");
+            if !one_page && rects.len() > 2 {
+                assert_eq!(kept.orders, fresh.orders, "frame {frame}");
+            }
+        }
     }
 }
