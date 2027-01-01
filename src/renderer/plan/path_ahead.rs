@@ -106,7 +106,7 @@ struct Tiled {
     /// Its hash in `PathTiles`.
     hash: u64,
     /// Its tiles and edges in the output, and the rectangle they cover; `None`
-    /// when it could not be built.
+    /// when it has no edges or could not be built.
     drawn: Option<Drawn>,
 }
 
@@ -261,7 +261,8 @@ impl<'a> Batch<'a> {
             drawn: None,
         };
         let set = geometry.set(path.vertices, offset, path.stroke_width, self.scale_factor);
-        if set.is_err() {
+        // Without edges there is nothing to draw or note: left to the walk too.
+        if set.is_err() || geometry.edges.is_empty() {
             return tiled;
         }
         tiled.sprite = PathSprites::key(geometry);

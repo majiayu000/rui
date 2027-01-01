@@ -277,6 +277,27 @@ fn the_first_invalid_path_in_view_fails_the_frame() {
 }
 
 #[test]
+fn fills_of_one_point_are_left_out_as_before() {
+    let mut pair = Pair::new();
+    for frame in 0..3 {
+        let mut primitives = mixed(frame * 1000);
+        for at in [20, 50, 90] {
+            let point = PathVertex::new(at as f32, 5.0);
+            primitives.insert(at, path(Arc::from([point; 3]), None));
+        }
+        let (error, placed) = pair.build(&scene(primitives), None);
+        assert_eq!(error, None);
+        assert!(!threaded() || placed >= 80, "{placed} in frame {frame}");
+    }
+    // One that is not finite still fails at its turn.
+    let mut primitives = mixed(9000);
+    let point = PathVertex::new(f32::INFINITY, 5.0);
+    primitives.insert(50, path(Arc::from([point; 3]), None));
+    let (error, _) = pair.build(&scene(primitives), None);
+    assert!(error.expect("an invalid path").contains("not finite"));
+}
+
+#[test]
 fn paths_of_a_lost_chunk_are_built_at_their_turn() {
     let mut pair = Pair::new();
     for (frame, lose) in [0, 1, 4, 9].into_iter().enumerate() {
